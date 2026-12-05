@@ -1035,7 +1035,12 @@ void ComfyPanel::launchRender(const std::vector<int>& shotIndices, bool freshSee
     for (int i : picked) {
         const ShowShot& shot = m_shots[static_cast<size_t>(i)];
         auto& settings = state.shots[shot.key];
-        if (freshSeeds) {
+        // A seed set on SHOTS that no render has used yet is the user's
+        // choice: keep it. Once rendered, a retake gets a fresh one.
+        const bool unusedOwnSeed = settings.seed >= 0 &&
+            std::none_of(settings.renders.begin(), settings.renders.end(),
+                         [&](const RenderVersion& r) { return r.seed == settings.seed; });
+        if (freshSeeds && !unusedOwnSeed) {
             do {
                 settings.setFreshSeed(QRandomGenerator::global()->generate(),
                                      comfy::workflowSeed(m_workflowPrompt, m_workflowTargets));

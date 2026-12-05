@@ -44,7 +44,9 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QInputDialog>
 #include <QRegularExpression>
+#include <QRegularExpressionValidator>
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -653,6 +655,27 @@ void ComfyPanel::setupUi()
         updateShotRow(m_selected);
     });
     shotRow->addWidget(m_shotPadSpin);
+    auto* seedLabel = new QLabel(QStringLiteral("Seed"));
+    seedLabel->setStyleSheet(QString("QLabel { color: %1; }").arg(Theme::hex(tc.textSecondary)));
+    shotRow->addWidget(seedLabel);
+    m_shotSeedEdit = new QLineEdit;
+    m_shotSeedEdit->setObjectName(QStringLiteral("comfyShotSeed"));
+    m_shotSeedEdit->setValidator(new QRegularExpressionValidator(QRegularExpression(QStringLiteral("\\d{0,15}")),
+                                                                 m_shotSeedEdit));
+    m_shotSeedEdit->setMaximumWidth(150);
+    m_shotSeedEdit->setToolTip(QStringLiteral(
+        "\"6. RUN SETTINGS\" seed for this shot. Empty = the seed on SETTINGS (else the workflow's). "
+        "Render All keeps a seed typed here until a render has used it."));
+    connect(m_shotSeedEdit, &QLineEdit::editingFinished, this, [this]() {
+        if (m_updatingControls || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+        const QString t = m_shotSeedEdit->text().trimmed();
+        auto& settings = m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key];
+        const int64_t seed = t.isEmpty() ? -1 : t.toLongLong();
+        if (settings.seed == seed) return;
+        settings.seed = seed;
+        loadFramingForSelection();   // seed line
+    });
+    shotRow->addWidget(m_shotSeedEdit);
     m_seedLabel = new QLabel;
     m_seedLabel->setStyleSheet(QString("QLabel { color: %1; }").arg(Theme::hex(tc.textSecondary)));
     shotRow->addWidget(m_seedLabel);
@@ -675,6 +698,7 @@ void ComfyPanel::showPage(int id)
     m_pages->setCurrentIndex(id);
     if (auto* b = m_pageButtons ? m_pageButtons->button(id) : nullptr) b->setChecked(true);
     if (id == kPageSettings) refreshRenderPage();
+    if (id == kPageShots && m_shotSeedEdit) m_shotSeedEdit->setPlaceholderText(fallbackSeedText());   // SETTINGS seed may have changed
 }
 
 std::vector<int> ComfyPanel::selectedShotIndices() const
@@ -727,6 +751,8 @@ void ComfyPanel::showShotContextMenu(const QPoint& pos)
     reroll->setToolTip(QStringLiteral("New random seed; earlier renders are kept."));
     render->setEnabled(!preparing);
     reroll->setEnabled(!preparing);
+    QAction* setSeed = menu.addAction(QStringLiteral("Set seed…"));
+    setSeed->setToolTip(QStringLiteral("Give %1 a seed of your choice.").arg(what));
     QAction* reveal = nullptr;
     const RenderVersion* active = nullptr;
     if (picked.size() == 1) {
@@ -750,9 +776,44 @@ void ComfyPanel::showShotContextMenu(const QPoint& pos)
             loadFramingForSelection();   // seed label
         }
         startRender(picked, /*includeRendered=*/true);
+    } else if (chosen == setSeed) {
+        promptSeedForShots(picked);
     } else if (active && chosen == reveal) {
         rt::revealInExplorer(QDir::toNativeSeparators(QString::fromStdString(active->file)));
     }
+}
+
+QString ComfyPanel::fallbackSeedText() const
+{
+    const int64_t showSeed = m_show ? m_show->pipeline().seed : -1;
+    if (showSeed >= 0) return QStringLiteral("SETTINGS seed (%1)").arg(showSeed);
+    const qint64 wf = comfy::workflowSeed(m_workflowPrompt, m_workflowTargets);
+    return wf >= 0 ? QStringLiteral("workflow seed (%1)").arg(wf) : QStringLiteral("workflow seed");
+}
+
+void ComfyPanel::promptSeedForShots(const std::vector<int>& shotIndices)
+{
+    if (!m_show || shotIndices.empty()) return;
+    auto& state = m_show->pipeline();
+    QString current;
+    if (shotIndices.size() == 1) {
+        const int64_t s = state.seedFor(m_shots[static_cast<size_t>(shotIndices[0])].key);
+        if (s >= 0) current = QString::number(s);
+    }
+    QInputDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Set seed"));
+    dlg.setLabelText(shotIndices.size() == 1
+        ? QStringLiteral("Seed for this shot (empty = %1):").arg(fallbackSeedText())
+        : QStringLiteral("Seed for %1 shots (empty = %2):").arg(shotIndices.size()).arg(fallbackSeedText()));
+    dlg.setTextValue(current);
+    if (auto* edit = dlg.findChild<QLineEdit*>())
+        edit->setValidator(new QRegularExpressionValidator(QRegularExpression(QStringLiteral("\\d{0,15}")), edit));
+    if (dlg.exec() != QDialog::Accepted) return;
+    const QString t = dlg.textValue().trimmed();
+    const int64_t seed = t.isEmpty() ? -1 : t.toLongLong();
+    for (int i : shotIndices)
+        state.shots[m_shots[static_cast<size_t>(i)].key].seed = seed;
+    loadFramingForSelection();   // seed field
 }
 
 void ComfyPanel::playAndTrimTake(int shotIndex)
@@ -977,11 +1038,21 @@ void ComfyPanel::showRenderMenu(int renderIndex, const QPoint& globalPos)
     use->setEnabled(!isUsed);
     QAction* open = menu.addAction(QStringLiteral("Open in video player"));
     QAction* reveal = menu.addAction(QStringLiteral("Show in folder"));
+    const int64_t renderSeed = settings.renders[static_cast<size_t>(renderIndex)].seed;
+    QAction* reuseSeed = nullptr;
+    if (renderSeed >= 0) {
+        menu.addSeparator();
+        reuseSeed = menu.addAction(QStringLiteral("Use seed %1 for this shot's next render").arg(renderSeed));
+    }
     menu.addSeparator();
     QAction* del = menu.addAction(QStringLiteral("Delete from disk…"));
     QAction* chosen = menu.exec(globalPos);
     if (!chosen) return;
-    if (chosen == use) {
+    if (reuseSeed && chosen == reuseSeed) {
+        m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key].seed = renderSeed;
+        // Deferred: rebuilding the strip deletes the thumbnail this menu came from.
+        QTimer::singleShot(0, this, [this]() { loadFramingForSelection(); });
+    } else if (chosen == use) {
         useRender(renderIndex, true);
     } else if (chosen == open) {
         QDesktopServices::openUrl(QUrl::fromLocalFile(file));
@@ -1567,7 +1638,7 @@ void ComfyPanel::loadFramingForSelection()
                        isExportable(m_shots[static_cast<size_t>(m_selected)]);
     for (QWidget* w : std::initializer_list<QWidget*>{m_framingEditor, m_recordingModeBtn, m_shotModeBtn,
                                                       m_scaleSpin, m_xSpin, m_ySpin, m_shotPadSpin,
-                                                      m_expressionEdit,
+                                                      m_expressionEdit, m_shotSeedEdit,
                                                       m_renderStrip})
         w->setEnabled(valid);
     updateFpsControl(valid ? &m_shots[static_cast<size_t>(m_selected)] : nullptr);
@@ -1610,10 +1681,9 @@ void ComfyPanel::loadFramingForSelection()
         const int64_t seed = state.seedFor(shot.key);
         const bool rerolled = settingsIt != state.shots.end() && settingsIt->second.seed >= 0;
         const int renders = settingsIt != state.shots.end() ? existingRenderCount(settingsIt->second) : 0;
-        m_seedLabel->setText(QStringLiteral("Seed %1%2 · %3 render(s)")
-            .arg(seed >= 0 ? QString::number(seed) : QStringLiteral("(workflow)"))
-            .arg(rerolled ? QStringLiteral(" (re-rolled)") : QString())
-            .arg(renders));
+        m_shotSeedEdit->setText(rerolled ? QString::number(seed) : QString());
+        m_shotSeedEdit->setPlaceholderText(fallbackSeedText());
+        m_seedLabel->setText(QStringLiteral("%1 render(s)").arg(renders));
 
         m_bigRenderIndex = -1;   // the used render, until another is clicked
         rebuildRenderStrip();

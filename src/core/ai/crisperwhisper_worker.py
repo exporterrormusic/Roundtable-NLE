@@ -44,7 +44,10 @@ def _startup_error(exc: Exception) -> str:
             f"the installed NumPy. Upgrade this environment with: {install}"
         )
     if isinstance(exc, (ImportError, ModuleNotFoundError)):
-        return f"CrisperWhisper dependencies are missing or incompatible. Run: {install}"
+        return (
+            f"CrisperWhisper dependencies are missing or incompatible ({detail}). "
+            f"Run: {install}"
+        )
     return (
         f"Unable to start CrisperWhisper 2: {detail}. The first use requires "
         "internet access to download the model from Hugging Face."

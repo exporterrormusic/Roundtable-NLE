@@ -335,6 +335,37 @@ TEST_F(ComfyPanelTest, H3ShowsFixed24FpsAndRestoresScailShotRate)
     EXPECT_EQ(fps->currentData().toInt(), 12);
 }
 
+TEST_F(ComfyPanelTest, ShotsPageSeedFieldSetsAndClearsTheShotsSeed)
+{
+    const QString video = makeRender("seed.mp4");
+    if (video.isEmpty()) GTEST_SKIP() << "bundled ffmpeg not available";
+    AudioSync sync;
+    const QString html = "<html><body><table>" + row("SHOT", "ACTION", "SCRIPT")
+        + row("WIDE", "", "First line.") + "</table></body></html>";
+    ASSERT_TRUE(sync.loadScript(html.toStdString(), "comfy-seed-test"));
+    sync.attachGeneratedAudio(video, QString::fromLatin1(kShotScriptCharacter), "First line.", 1, "INTRO", 2.0);
+    const auto shots = sync.showShots();
+    ASSERT_EQ(shots.size(), 1u);
+    sync.pipeline().seed = 77;
+    ComfyPanel panel(&sync);
+    panel.refresh();
+    auto* seed = panel.findChild<QLineEdit*>("comfyShotSeed");
+    ASSERT_TRUE(seed);
+    EXPECT_TRUE(seed->text().isEmpty());
+    EXPECT_TRUE(seed->placeholderText().contains("77"));
+
+    seed->setText("123456");
+    emit seed->editingFinished();
+    EXPECT_EQ(sync.pipeline().seedFor(shots[0].key), 123456);
+    ComfyPanel reopened(&sync);
+    reopened.refresh();
+    EXPECT_EQ(reopened.findChild<QLineEdit*>("comfyShotSeed")->text(), "123456");
+
+    seed->clear();
+    emit seed->editingFinished();
+    EXPECT_EQ(sync.pipeline().seedFor(shots[0].key), 77);
+}
+
 TEST_F(ComfyPanelTest, AssemblesChosenRendersOntoTheTimeline)
 {
     const QString render = makeRender("render.mp4");

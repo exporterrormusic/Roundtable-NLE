@@ -306,7 +306,12 @@ private:
     // Per-shot render controls (SHOTS page)
     QLineEdit*       m_expressionEdit{nullptr};
     QComboBox*       m_fpsCombo{nullptr};
-    QLabel*          m_seedLabel{nullptr};
+    QLineEdit*       m_shotSeedEdit{nullptr};   ///< this shot's seed; empty → show / workflow seed
+    QLabel*          m_seedLabel{nullptr};      ///< render count (+ "re-rolled")
+    /// Placeholder for an empty per-shot seed: the seed it falls back to.
+    [[nodiscard]] QString fallbackSeedText() const;
+    /// Ask for a seed and give it to every picked shot (shot list menu).
+    void promptSeedForShots(const std::vector<int>& shotIndices);
 
     // Assembly (SETTINGS page + action bar)
     QLineEdit*       m_backgroundEdit{nullptr};
