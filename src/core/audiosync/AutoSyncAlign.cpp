@@ -1,3 +1,4 @@
+#include "Speakers.h"
 /*
  * AutoSyncAlign.cpp — word-level forced alignment of transcript words to the
  * script.
@@ -169,6 +170,11 @@ static void refineSpeechBounds(const SampleBuffer& samples, int sr,
 bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
                         double frontPadSec, double endPadSec)
 {
+    return alignWithSpeakers(source,clips,frontPadSec,endPadSec,{});
+}
+bool alignWithSpeakers(const SyncSource& source, std::vector<SyncClip>& clips,
+                       double frontPadSec, double endPadSec,const Speakers& names)
+{
     const Script* script = source.script;
     const auto& audioPaths = source.audioPaths;
     const auto& transcriptions = source.transcriptions;
@@ -257,7 +263,8 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
             }
         if (W.empty()) continue;
 
-        const std::string charName = extractCharacterName(file);
+                const auto picked=names.find(file);
+        const std::string charName=picked==names.end()?extractCharacterName(file):picked->second;
         auto sit = scriptByChar.find(normChar(charName));
         const bool charMatched = (sit != scriptByChar.end() && !sit->second.empty());
         if (!charMatched) continue;

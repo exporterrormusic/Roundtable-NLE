@@ -94,7 +94,7 @@ void TimelineWorkspace::buildPanels()
 
     m_panelsBuilt = true;
 
-    if (m_innerMainWindow)
+    if (m_innerMainWindow && m_defaultDockState.isEmpty())
         m_defaultDockState = m_innerMainWindow->saveState(4);
 
     spdlog::info("TimelineWorkspace::buildPanels() - dockable layout with {} panels", m_dockWidgets.size());

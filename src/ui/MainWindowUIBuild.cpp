@@ -1,3 +1,5 @@
+#include "panels/audio/AppendDialog.h"
+#include <spdlog/spdlog.h>
 /*
  * MainWindowUIBuild.cpp — buildPanels() extracted from MainWindowUI.cpp.
  *
@@ -127,6 +129,9 @@ void MainWindow::buildPanels()
 
     // ── Page 1: CHARACTERS (combined CharacterBrowser + ShotComposer) ────
     m_characterShotPanel = new CharacterShotPanel(this);
+    if (auto composer = m_characterShotPanel->shotComposer()) {
+        composer->setProperty("studioDeferLibraries",true);
+    }
     if (m_modelManager) m_characterShotPanel->setModelManager(m_modelManager);
     {
         // Resolve shot presets directory relative to the application folder.
@@ -209,7 +214,10 @@ void MainWindow::buildPanels()
         // resets all track heights which the user has manually adjusted.
         if (m_timelineWorkspace && m_timelineWorkspace->timelinePanel()) {
             auto* panel = m_timelineWorkspace->timelinePanel();
-            panel->rebuildTracks();
+            if(m_audioSync->property(studio2::RetakeRole).toBool())
+                panel->refreshTrackContents();
+            else
+                panel->rebuildTracks();
             panel->notifyZoomChanged();
         }
 
@@ -256,23 +264,19 @@ void MainWindow::buildPanels()
             m_timelineWorkspace->ensureAudioSourcesLoaded();
         }
 
-        // Add synced audio clips to the bin in a single "VO" folder
+        // Keep full-length source recordings. Existing bin items (including
+        // a legacy VO folder) keep their identities and user organization.
         if (auto* bin = projectBin()) {
-            // Collect all confirmed audio file paths (deduplicated)
-            std::set<std::string> seen;
-            std::vector<std::filesystem::path> allAudioPaths;
-            for (int i = 0; i < m_audioSync->clipCount(); ++i) {
-                const auto& sc = m_audioSync->clip(i);
-                if (sc.matchState != 2 || sc.sourceFile.empty()) continue;
-                std::filesystem::path p(sc.sourceFile);
-                if (seen.insert(pathToUtf8(p)).second)
-                    allAudioPaths.push_back(p);
+            std::vector<std::filesystem::path> originals;
+            for (const auto& source : m_audioSync->audioPaths()) {
+                if (!source.empty()) originals.emplace_back(utf8ToPath(source));
             }
-            // Drop everything into a single root-level "VO" folder. Don't
-            // call ensureDefaultBins() here — the user wants just one
-            // folder created on export, not a full Premiere-style scaffold.
-            bin->addMissingFilesToNamedBin(allAudioPaths,
-                QStringLiteral("VO"), QString());
+            for (int i = 0; i < m_audioSync->clipCount(); ++i) {
+                const auto& clip = m_audioSync->clip(i);
+                if (clip.matchState == 2 && !clip.sourceFile.empty())
+                    originals.emplace_back(utf8ToPath(clip.sourceFile));
+            }
+            bin->addMissingFilesToNamedBin(originals, QStringLiteral("Raw Audio"), QString());
             bin->refreshSequences();
         }
 
@@ -302,6 +306,20 @@ void MainWindow::buildPanels()
         };
         CompositeService::setModalDialogActive(true);
         ModalGuard modalGuard;
+
+        if(m_audioSync->property(studio2::TimingRole).isValid()) {
+            auto current=m_currentProject->timeline();
+            if(!current) return;
+            if(!m_currentProject->show().empty())
+                m_audioSync->setCurrentShow(m_currentProject->show());
+            int count=m_audioSync->exportToTimeline(current);
+            if(count>0) {
+                m_audioSync->setProperty(studio2::TimingPlaced,true);
+                finishAudioSyncExport(current,count,true);
+                statusBar()->showMessage("Timing placeholder appended. Use Replace selected linked takes after recording.",6000);
+            }
+            return;
+        }
 
         // ── Show picker: choose which show's default shots to use ───────
         // Default-shot resolution is per-show, so let the user pick which
@@ -369,6 +387,20 @@ void MainWindow::buildPanels()
             }
             const int createRow = items.size();
             items << kCreateNew;
+            const auto manual = QString::fromUtf8(studio2::AppendChoice);
+            const auto retake = QString::fromUtf8(studio2::RetakeChoice);
+            int newLinesRow=-1;
+            if(auto *cut=m_currentProject->timeline();cut && audiosync::isReexport(*cut)) {
+                const auto &session=m_audioSync->audioSessions()->current();
+                const auto confirmed=audiosync::exportedClips(session.script.get(),session.clips);
+                const auto available=studio2::newLineLinks(*cut,session.script.get(),confirmed);
+                if(!available.empty()) {
+                    newLinesRow=items.size();
+                    items << tr("Add new confirmed lines to end (%1)...").arg(available.size());
+                }
+                items << retake;
+            }
+            items << manual;
 
             bool ok = false;
             QString chosen = QInputDialog::getItem(
@@ -378,6 +410,31 @@ void MainWindow::buildPanels()
             if (!ok) return;
 
             const int chosenRow = items.indexOf(chosen);
+            const bool newOnly=newLinesRow>=0 && chosenRow==newLinesRow;
+            if (newOnly || chosen == manual || chosen == retake) {
+                auto current=m_currentProject->timeline();
+                if (!current) return;
+                bool replace=chosen==retake;
+                auto lines=studio2::chooseAppend(*m_audioSync,*current,replace,newOnly);
+                if (lines.empty() || !m_currentProject || current!=m_currentProject->timeline()) return;
+                m_audioSync->setProperty(studio2::AppendRole,lines);
+                m_audioSync->setProperty(studio2::RetakeRole,replace);
+                m_audioSync->setProperty(studio2::NewLinesRole,newOnly);
+                const auto resetRoles=qScopeGuard([this]{
+                    m_audioSync->setProperty(studio2::RetakeRole,{});
+                    m_audioSync->setProperty(studio2::NewLinesRole,{});
+                    m_audioSync->setProperty(studio2::AppendRole,{});
+                });
+                int appended=m_audioSync->exportToTimeline(current);
+                if (appended>0) {
+                    finishAudioSyncExport(current,appended,true);
+                    statusBar()->showMessage((newOnly?tr("Added %1 linked lines at the end of the sequence."):replace?tr("Replaced %1 linked takes."):tr("Appended %1 audio ranges at the end of the sequence.")).arg(appended),6000);
+                } else {
+                    QMessageBox::warning(this,"Sync to Timeline",!m_audioSync->lastExportError().isEmpty()?
+                        m_audioSync->lastExportError():replace?"Could not safely replace these takes. No changes applied.":"No valid audio ranges could be added.");
+                }
+                return;
+            }
             if (chosen == kCreateNew || chosenRow == createRow) {
                 // Prompt for a name, then create + switch to a fresh sequence.
                 bool nameOk = false;
@@ -404,7 +461,9 @@ void MainWindow::buildPanels()
         }
         if (!targetTimeline) return;
 
-        int count = m_audioSync->exportToTimeline(targetTimeline);
+        int count = 0;
+        if(!studio2::confirmSync(*m_audioSync,*targetTimeline)) return;
+        count = m_audioSync->exportToTimeline(targetTimeline);
         if (count == AudioSync::kExportBlockedByLockedTrack) {
             QMessageBox::warning(this, "Locked Tracks",
                 m_audioSync->lastExportError().isEmpty()
@@ -493,7 +552,9 @@ void MainWindow::buildPanels()
         if (targetIdx != m_currentProject->activeSequenceIndex())
             switchSequence(targetIdx);
 
-        const int count = m_audioSync->exportToTimeline(targetTimeline);
+        int count = 0;
+        if(!studio2::confirmSync(*m_audioSync,*targetTimeline)) return;
+        count = m_audioSync->exportToTimeline(targetTimeline);
         if (count == AudioSync::kExportBlockedByLockedTrack) {
             QMessageBox::warning(this, "Locked Tracks",
                 m_audioSync->lastExportError().isEmpty()

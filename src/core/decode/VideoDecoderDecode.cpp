@@ -14,6 +14,7 @@ extern "C" {
 }
 
 #include "decode/VideoDecoder.h"
+#include "PresentationTime.h"
 #include <spdlog/spdlog.h>
 #include <cstring>
 
@@ -64,11 +65,12 @@ bool VideoDecoder::seek(double timeSeconds, SeekMode mode)
     AVStream* vs = m_fmtCtx->streams[m_info.videoStreamIndex];
 
     const auto seekDemuxer = [&](double seconds, bool flushDecoder = true) {
-        const int64_t targetTs = static_cast<int64_t>(seconds / av_q2d(vs->time_base));
+        const auto origin=studio2::pictureOrigin(m_fmtCtx,m_info);
+        const int64_t targetTs = origin + static_cast<int64_t>(seconds / av_q2d(vs->time_base));
         const int flags = AVSEEK_FLAG_BACKWARD;
         int ret = av_seek_frame(m_fmtCtx, m_info.videoStreamIndex, targetTs, flags);
         if (ret < 0) {
-            const int64_t tsAv = static_cast<int64_t>(seconds * AV_TIME_BASE);
+            const int64_t tsAv = static_cast<int64_t>((seconds + origin * av_q2d(vs->time_base)) * AV_TIME_BASE);
             ret = av_seek_frame(m_fmtCtx, -1, tsAv, flags);
             if (ret < 0) {
                 m_lastError = "Seek failed";
@@ -142,7 +144,7 @@ bool VideoDecoder::decodeForwardTo(double timeSeconds)
     const double pastTarget = timeSeconds + 0.5 / fps;
     bool firstPicture = true;
     bool overshot = false;
-    const AVRational timeBase = m_fmtCtx->streams[m_info.videoStreamIndex]->time_base;
+
 
     // Catch-up decode (FilmCraft's GOP cache does the same): a picture no
     // other picture references, and which is shown before the target, can
@@ -194,7 +196,7 @@ bool VideoDecoder::decodeForwardTo(double timeSeconds)
             continue;
         }
         const bool beforeTarget = m_packet->pts != AV_NOPTS_VALUE
-            && m_packet->pts * av_q2d(timeBase) < reachedAt;
+            && ptsToSeconds(m_packet->pts) < reachedAt;
         m_codecCtx->skip_frame = beforeTarget ? AVDISCARD_NONREF : defaultSkip;
         if (avcodec_send_packet(m_codecCtx, m_packet) == AVERROR(EAGAIN)) {
             // Output queue full (frame threads): collect, then resend.

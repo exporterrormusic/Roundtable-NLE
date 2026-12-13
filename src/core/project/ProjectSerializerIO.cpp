@@ -1,3 +1,4 @@
+#include "NativePath.h"
 /*
  * ProjectSerializerIO.cpp — File I/O wrappers for ProjectSerializer.
  * Split from ProjectSerializer.cpp for maintainability.
@@ -57,7 +58,7 @@ bool verifyFileContents(const std::filesystem::path& path,
                         const std::vector<uint8_t>& expected,
                         std::string& error)
 {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(studio2::fileIO(path), std::ios::binary | std::ios::ate);
     if (!file.is_open())
     {
         error = "cannot reopen the finalized file";
@@ -314,9 +315,10 @@ bool ProjectSerializer::saveSnapshot(const std::vector<uint8_t>& bytes,
 }
 
 bool ProjectSerializer::saveBytes(const std::vector<uint8_t>& data,
-                                  const std::filesystem::path& path, bool overwrite,
+                                  const std::filesystem::path& destination, bool overwrite,
                                   std::string& error)
 {
+    const auto path=studio2::fileIO(destination);
     error.clear();
     auto fail = [&](const std::string& reason) {
         error = reason;
@@ -409,13 +411,13 @@ try
     // Recovery may be probing missing files, directories or partial writes.
     // Never size an allocation from a failed tellg or read a special file.
     std::error_code statusError;
-    if (!std::filesystem::is_regular_file(path, statusError))
+    if (!std::filesystem::is_regular_file(studio2::fileIO(path), statusError))
     {
         spdlog::error("ProjectSerializer: not a readable project file: '{}'", pathToUtf8(path));
         return nullptr;
     }
 
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(studio2::fileIO(path), std::ios::binary | std::ios::ate);
     if (!file.is_open())
     {
         spdlog::error("ProjectSerializer: cannot open '{}' for reading", pathToUtf8(path));

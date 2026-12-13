@@ -1,3 +1,4 @@
+#include "timeline/DialogueClip.h"
 /*
  * ClipSchemas.cpp — see ClipSchemas.h. Field ids are append-only: add new
  * fields at the end of a table with the next id, never renumber.
@@ -175,6 +176,15 @@ const Schema<AudioClip>& audioSchema()
         field<C>(12, "essentialSound",
             [](const C& c) -> const audiofx::EssentialSoundSettings& { return c.essentialSound(); },
             [](C& c, audiofx::EssentialSoundSettings v) { c.setEssentialSound(v); }),
+        field<C>(13, "dialogueKey",
+            [](const C& c) {
+                const auto *take=dynamic_cast<const studio2::DialogueClip*>(&c);
+                return take ? take->dialogueKey : std::string{};
+            },
+            [](C& c, std::string value) {
+                if(auto *take=dynamic_cast<studio2::DialogueClip*>(&c))
+                    take->dialogueKey=std::move(value);
+            }),
     });
     return s;
 }
@@ -573,7 +583,7 @@ std::unique_ptr<Clip> makeClip(ClipType type)
     switch (type) {
     case ClipType::Spine:      return std::make_unique<SpineClip>();
     case ClipType::Video:      return std::make_unique<VideoClip>();
-    case ClipType::Audio:      return std::make_unique<AudioClip>();
+    case ClipType::Audio:      return std::make_unique<studio2::DialogueClip>();
     case ClipType::Adjustment: return std::make_unique<AdjustmentClip>();
     case ClipType::Image:      return std::make_unique<ImageClip>();
     case ClipType::Sequence:   return std::make_unique<SequenceClip>();

@@ -1,3 +1,4 @@
+#include "panels/timeline/DockRestore.h"
 /*
  * ProgramMonitor.cpp -- dependencies, render thread, display, and events.
  *
@@ -806,6 +807,12 @@ void ProgramMonitor::onFitModeChanged(int index)
 
 void ProgramMonitor::updateDisplay()
 {
+    if(studio2::DockRestore::busy()) {
+        studio2::DockRestore::defer(this,[this] {
+            if(!m_destroying.load(std::memory_order_acquire) && isVisible()) updateDisplay();
+        });
+        return;
+    }
     if (!m_controller) return;
 
     // Skip GPU compositing when a modal dialog is active (QDialog::exec

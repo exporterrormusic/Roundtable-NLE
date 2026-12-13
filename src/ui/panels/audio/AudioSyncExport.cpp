@@ -1,3 +1,4 @@
+#include "AppendDialog.h"
 /*
  * AudioSyncExport.cpp - Timeline export for AudioSync: one undoable step
  * around core audiosync/ExportPlan (what goes where, full export vs
@@ -74,36 +75,33 @@ int AudioSync::exportToTimeline(Timeline* timeline)
     }
 
     // The MATCH tab's clip for each script line, in script order.
-    const std::vector<const SyncClip*> confirmed =
+    std::vector<const SyncClip*> confirmed =
         audiosync::exportedClips(session().script.get(), session().clips);
 
-    // DIAG-EXPORT-ORDER: dump the resolved export order with each clip's
-    // line#, its position in the script (= MATCH order), character and
-    // source, so a misplaced (e.g. manually-matched) clip is traceable.
-    {
-        std::unordered_map<int, int> linePos;
-        if (session().script) {
-            int p = 0;
-            for (const auto& ln : session().script->lines) linePos[ln.lineNumber] = p++;
-        }
-        auto scriptPosOf = [&](const SyncClip* c) -> int {
-            auto it = linePos.find(c->scriptLineNumber);
-            return (it != linePos.end()) ? it->second
-                                         : std::numeric_limits<int>::max();
-        };
-        std::string seq;
-        for (const SyncClip* c : confirmed) {
-            const int pos = scriptPosOf(c);
-            seq += "\n    scriptPos=" + (pos == std::numeric_limits<int>::max()
-                                         ? std::string("MISSING")
-                                         : std::to_string(pos))
-                 + " line#=" + std::to_string(c->scriptLineNumber)
-                 + " char='" + c->character + "'"
-                 + " src='" + audiosync::fileNameOf(c->sourceFile) + "'"
-                 + " start=" + std::to_string(c->start);
-        }
-        spdlog::warn("DIAG-EXPORT-ORDER: {} confirmed clips (export order):{}",
-                     confirmed.size(), seq);
+    const auto timing=property(studio2::TimingRole);
+    SyncClip localVoice;
+    if(timing.isValid()) {
+        const auto request=timing.toMap();
+        const auto line=request.value("line",-1).toInt();
+        if(!session().script || line<0 || studio2::linkedLines(*timeline).contains(line)) return 0;
+        const auto &lines=session().script->lines;
+        auto found=std::find_if(lines.begin(),lines.end(),[&](const auto &l){return l.lineNumber==line;});
+        if(found==lines.end() || QString::fromStdString(found->dialogue)!=request.value("text").toString()) return 0;
+        for(const auto &c:session().clips) if(c.scriptLineNumber==line && c.matchState>0) return 0;
+        localVoice.scriptLineNumber=line;
+        localVoice.character=found->character;
+        localVoice.end=request.value("seconds").toDouble();
+        localVoice.sourceFile=request.value("file").toString().toStdString();
+        if(!std::isfinite(localVoice.end) || localVoice.end<0.05 || localVoice.end>3600 ||
+           !QFileInfo(request.value("file").toString()).isFile()) return 0;
+        confirmed={&localVoice};
+    }
+    const auto selected = property(studio2::AppendRole).toList();
+    if (!selected.empty()) {
+        std::set<int> wanted;
+        for(const auto &value : selected) wanted.insert(value.toInt());
+        std::erase_if(confirmed,[&](const auto *clip){return !wanted.contains(clip->scriptLineNumber);});
+        if(confirmed.size()!=wanted.size()) return 0;
     }
 
     if (confirmed.empty()) {
@@ -186,9 +184,13 @@ int AudioSync::exportToTimeline(Timeline* timeline)
 
         while (static_cast<int>(videoIndices.size()) < visibleCount) {
             Track* t = timeline->addVideoTrack("");
-            (void)t;
-            size_t newIdx = videoIndices.empty() ? 0 : videoIndices.back() + 1;
-            videoIndices.push_back(newIdx);
+            videoIndices.clear();
+            for (size_t i=0; i<timeline->trackCount(); ++i) {
+                const auto *candidate = timeline->track(i);
+                if (candidate->type()==TrackType::Video && !candidate->isDivider()
+                    && !candidate->isCaptionTrack() && !candidate->isLocked()) videoIndices.push_back(i);
+            }
+            if(!t) return 0;
         }
 
         int placedCount = 0;
@@ -368,7 +370,37 @@ int AudioSync::exportToTimeline(Timeline* timeline)
         return placedCount;
     };
 
-    // A sequence exported to before is updated in place.
+    if (!selected.empty()) {
+        // A confirmed line can have no playable ranges left after trimming.
+        std::set<int> kept;
+        for (auto &range : plan.audio) kept.insert(range.line);
+        if(kept.size()!=confirmed.size()) return 0;
+        if(property(studio2::RetakeRole).toBool()) {
+            auto report=studio2::retake(*timeline,plan,true,session().script.get());
+            if(!report) m_lastExportError=report.conflict;
+            return report.replaced;
+        }
+        if(property(studio2::NewLinesRole).toBool()) {
+            const auto additions=studio2::newLineLinks(*timeline,session().script.get(),confirmed);
+            if(additions.size()!=confirmed.size()) {
+                m_lastExportError=tr("Some selected lines are already linked or ambiguous. Review the new lines again.");
+                return 0;
+            }
+            for(const auto *take:confirmed) {
+                if(!QFileInfo(QString::fromStdString(take->sourceFile)).isFile()) {
+                    m_lastExportError=tr("The recording for line %1 is missing. Relink it before adding these lines.").arg(take->scriptLineNumber);
+                    return 0;
+                }
+            }
+            return studio2::append(*timeline,plan,placeGroupVisuals,false,&additions);
+        }
+        return studio2::append(*timeline,plan,placeGroupVisuals);
+    }
+    if(timing.isValid()) {
+        int added=studio2::append(*timeline,plan,placeGroupVisuals,true);
+        if(added>0) studio2::markDialogue(*timeline,session().script.get(),plan);
+        return added;
+    }
     const bool incremental = audiosync::isReexport(*timeline);
 
     // Nothing changes when a locked track is in the way.
@@ -387,8 +419,10 @@ int AudioSync::exportToTimeline(Timeline* timeline)
         return kExportBlockedByLockedTrack;
     }
 
-    return audiosync::applyExport(*timeline, plan, incremental, m_shotPresetManager != nullptr,
+    int placed=audiosync::applyExport(*timeline, plan, incremental, m_shotPresetManager != nullptr,
                                   placeGroupVisuals);
+    if(placed>0) studio2::markDialogue(*timeline,session().script.get(),plan);
+    return placed;
 }
 
 } // namespace rt

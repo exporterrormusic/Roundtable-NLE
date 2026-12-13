@@ -1,3 +1,5 @@
+#include "InitialLayout.h"
+#include "Settings.h"
 /*
  * TimelineWorkspacePanelsLayout.cpp — Dock layout arrangement
  * extracted from TimelineWorkspacePanels.cpp::buildPanels().
@@ -22,67 +24,13 @@ namespace rt {
 
 void TimelineWorkspace::arrangeDockLayout()
 {
-    auto* dockProjectBin      = m_dockWidgets.value("Project Bin");
-    auto* dockVoiceGenerator  = m_dockWidgets.value("Voice Generator");
-    auto* dockSourceMonitor   = m_dockWidgets.value("Source Monitor");
-    auto* dockProgramMonitor  = m_dockWidgets.value("Program Monitor");
-    auto* dockEffectControls  = m_dockWidgets.value("Effect Controls");
-    auto* dockEssentialGraphics = m_dockWidgets.value("Graphics Editor");
-    auto* dockColorGrading    = m_dockWidgets.value("Color Correction");
-    auto* dockEffects         = m_dockWidgets.value("Effects");
-    auto* dockHistory         = m_dockWidgets.value("History");
-    auto* dockScopes          = m_dockWidgets.value("Scopes");
-    auto* dockProperties      = m_dockWidgets.value("Properties");
-    auto* dockCharacters      = m_dockWidgets.value("Library");
-    auto* dockCaptions        = m_dockWidgets.value("Captions");
-    auto* dockTierList        = m_dockWidgets.value("Tier List");
-    auto* dockAudioMeters     = m_dockWidgets.value("Audio Meters");
-    auto* dockTools           = m_dockWidgets.value("Tools");
-
-    if (!dockProjectBin || !dockSourceMonitor || !dockProgramMonitor) return;
-
-    // =====================================================================
-    //  DOCK LAYOUT -- Premiere Pro default arrangement
-    //
-    //  Top row:  [Project Bin | Source Monitor | Program Monitor | Effect Controls]
-    //  Right of central: Audio Meters
-    //  Effect Controls area: Effects, Keyframes, History tabbed
-    // =====================================================================
-
-    m_innerMainWindow->addDockWidget(Qt::TopDockWidgetArea, dockProjectBin);
-    if (dockVoiceGenerator) {
-        m_innerMainWindow->tabifyDockWidget(dockProjectBin, dockVoiceGenerator);
-        dockProjectBin->raise();
-    }
-    m_innerMainWindow->splitDockWidget(dockProjectBin, dockSourceMonitor, Qt::Horizontal);
-    m_innerMainWindow->splitDockWidget(dockSourceMonitor, dockProgramMonitor, Qt::Horizontal);
-    m_innerMainWindow->splitDockWidget(dockProgramMonitor, dockEffectControls, Qt::Horizontal);
-
-    // Tab remaining panels onto Effect Controls
-    if (dockEssentialGraphics)
-        m_innerMainWindow->tabifyDockWidget(dockEffectControls, dockEssentialGraphics);
-    if (dockColorGrading)
-        m_innerMainWindow->tabifyDockWidget(dockEssentialGraphics ? dockEssentialGraphics : dockEffectControls, dockColorGrading);
-    if (dockEffects)
-        m_innerMainWindow->tabifyDockWidget(dockColorGrading ? dockColorGrading : dockEffectControls, dockEffects);
-    if (dockHistory)
-        m_innerMainWindow->tabifyDockWidget(dockEffects ? dockEffects : dockEffectControls, dockHistory);
-    if (dockScopes)
-        m_innerMainWindow->tabifyDockWidget(dockHistory ? dockHistory : dockEffectControls, dockScopes);
-    if (dockProperties)
-        m_innerMainWindow->tabifyDockWidget(dockScopes ? dockScopes : dockEffectControls, dockProperties);
-    if (dockCharacters)
-        m_innerMainWindow->tabifyDockWidget(dockProperties ? dockProperties : dockEffectControls, dockCharacters);
-    // Captions must be placed explicitly here — otherwise Qt auto-tabifies the
-    // un-positioned dock onto whatever it finds (the Source Monitor), which is
-    // what produced the "merged into the Source Monitor" tab glitch.
-    if (dockCaptions)
-        m_innerMainWindow->tabifyDockWidget(dockCharacters ? dockCharacters : dockEffectControls, dockCaptions);
-    if (dockTierList)
-        m_innerMainWindow->tabifyDockWidget(dockCaptions ? dockCaptions : dockEffectControls, dockTierList);
-
-    dockEffectControls->raise();
-
+    auto* dockProjectBin=m_dockWidgets.value("Project Bin");
+    auto* dockSourceMonitor=m_dockWidgets.value("Source Monitor");
+    auto* dockProgramMonitor=m_dockWidgets.value("Program Monitor");
+    auto* dockEffectControls=m_dockWidgets.value("Effect Controls");
+    auto* dockAudioMeters=m_dockWidgets.value("Audio Meters");
+    m_defaultDockState=studio2::initial::fallback(m_dockWidgets);
+    if(m_defaultDockState.isEmpty()) return;
     // Enable tab drag-to-undock
     auto* tabDragFilter = new DockTabDragFilter(m_innerMainWindow, m_innerMainWindow);
     auto* tabBarWatcher = new DockTabBarWatcher(m_innerMainWindow, m_innerMainWindow);
@@ -98,14 +46,18 @@ void TimelineWorkspace::arrangeDockLayout()
     auto* edgeWatcher = new DockEdgeDragWatcher(m_innerMainWindow, m_edgeSplitter, m_edgeSplitter);
     tabDragFilter->setEdgeDragWatcher(edgeWatcher);
 
-    // Audio Meters dock on the right
-    if (dockAudioMeters)
-        m_innerMainWindow->addDockWidget(Qt::RightDockWidgetArea, dockAudioMeters);
-
-    // Tools dock on the left
-    if (dockTools)
-        m_innerMainWindow->addDockWidget(Qt::LeftDockWidgetArea, dockTools);
-
+    QElapsedTimer startupClock;
+    startupClock.start();
+    auto localSettings=rt::appSettings();
+    auto preferred=studio2::layouts::read(localSettings,studio2::layouts::startup);
+    bool prepared=studio2::initial::prepare(m_edgeSplitter,m_innerMainWindow,m_dockWidgets,preferred,
+        [this](QMainWindow *column){installEdgeGuard(column);});
+    if(!prepared) {
+        for(auto *dock:m_dockWidgets) m_innerMainWindow->addDockWidget(Qt::TopDockWidgetArea,dock);
+        m_innerMainWindow->restoreState(m_defaultDockState,4);
+        for(auto *dock:m_dockWidgets) dock->show();
+    }
+    spdlog::info("Timeline initial layout prepared={} in {} ms",prepared,startupClock.elapsed());
     // Set initial dock sizes
     dockProjectBin->setMinimumWidth(180);
     dockSourceMonitor->setMinimumWidth(200);

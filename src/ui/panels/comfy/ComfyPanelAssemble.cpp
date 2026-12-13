@@ -112,13 +112,28 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
         }
         if (shot.shot.empty() || !shot.hasTake) continue;
         auto it = state.shots.find(shot.key);
-        const RenderVersion* rv = it != state.shots.end() ? ComfyPanel::usableRender(it->second) : nullptr;
+        const RenderVersion* rv=nullptr;
+        if(it!=state.shots.end()) {
+            const auto &settings=it->second;
+            if(settings.chosenRender>=0) {
+                const auto pick=static_cast<size_t>(settings.chosenRender);
+                if(pick<settings.renders.size()) rv=&settings.renders[pick];
+                if(!rv || !QFileInfo(QString::fromStdString(rv->file)).isFile()) {
+                    if(error) *error=tr("The selected render for line %1 is missing. Restore the file or choose another version before assembling.").arg(shot.lineNumber);
+                    return 0;
+                }
+            } else rv=ComfyPanel::usableRender(settings);
+        }
         if (!rv || !QFileInfo::exists(QString::fromStdString(rv->file))) {
             missing << QString::fromStdString(shot.dialogue).left(40);
             continue;
         }
         AssemblyProbe probe = probeAssemblyMedia(rv->file);
         if (!probe.ok || probe.durationSec <= 0.0) {
+            if(it!=state.shots.end() && it->second.chosenRender>=0) {
+                if(error) *error=tr("Cannot read the selected render for line %1. Check the file or choose another version before assembling.").arg(shot.lineNumber);
+                return 0;
+            }
             missing << QString::fromStdString(shot.dialogue).left(40);
             continue;
         }

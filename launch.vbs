@@ -95,5 +95,17 @@ VerifyCudaRuntime targetExe
 ' Set working directory to the exe's directory
 shell.CurrentDirectory = fso.GetParentFolderName(targetExe)
 
+' Optional diagnostic. The editor uses a temporary project and settings profile.
+If WScript.Arguments.Count = 1 Then
+    If WScript.Arguments(0) = "--check-workspace" Then
+        Dim captureFile, exitCode
+        captureFile = fso.BuildPath(fso.GetSpecialFolder(2), fso.GetTempName)
+        exitCode = shell.Run("""" & targetExe & """ --capture-workspace """ & captureFile & """ --check-gpu", 0, True)
+        If exitCode = 0 And Not fso.FileExists(captureFile) Then exitCode = 4
+        If fso.FileExists(captureFile) Then fso.DeleteFile captureFile
+        WScript.Quit exitCode
+    End If
+End If
+
 ' Launch with window style 0 = hidden, bWaitOnReturn = False (async)
 shell.Run """" & targetExe & """", 0, False

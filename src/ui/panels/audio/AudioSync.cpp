@@ -79,7 +79,11 @@ AudioSync::AudioSync(QWidget* parent)
 {
     // Point whisper model downloads to writable user data directory
     m_transcriber->setModelsDirectory(
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+        (rt::findProjectRoot() + "/models").toStdString());
+#else
         (rt::userDataDir() + "/models").toStdString());
+#endif
 
     m_transcriptionRunner = std::make_unique<TranscriptionRunner>(
         [transcriber = m_transcriber.get()] { transcriber->cancelAsync(); });

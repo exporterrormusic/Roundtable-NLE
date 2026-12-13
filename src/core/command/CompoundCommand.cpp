@@ -38,6 +38,8 @@ void CompoundCommand::execute()
 
 void CompoundCommand::undo()
 {
+    // pushWithoutExecute can reach undo before execute has cleared this count.
+    m_executedCount = 0;
     // Undo sub-commands in reverse order
     for (auto it = m_commands.rbegin(); it != m_commands.rend(); ++it)
         (*it)->undo();

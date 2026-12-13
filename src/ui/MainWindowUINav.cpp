@@ -1,3 +1,4 @@
+#include <spdlog/spdlog.h>
 /*
  * MainWindowUINav.cpp — Navigation-rail & page-switching extracted from
  * MainWindowUI.cpp.
@@ -137,6 +138,7 @@ private:
 
 void MainWindow::showCompactRail(bool enabled)
 {
+    enabled = true;
     if (enabled && !m_compactRail) {
         auto* container = m_navRail->parentWidget();
         m_compactRail = new QWidget(container);
@@ -390,6 +392,7 @@ void MainWindow::setupPageTabs()
 
     // Select the first button by default — show the Projects page on startup
     setCurrentPage(Page::Projects);
+    showCompactRail(true);
 
     setCentralWidget(centralContainer);
 }

@@ -472,7 +472,7 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
         // confirmed if ANY clip for that line is confirmed.
         for (size_t ci : clipIt->second) {
             const auto& c = session().clips[ci];
-            if (c.matchState > matchState ||
+            if (primaryClipIdx == SIZE_MAX || c.matchState > matchState ||
                 (c.matchState == matchState && c.confidence > confidence)) {
                 primaryClipIdx = ci;
                 matchState = c.matchState;

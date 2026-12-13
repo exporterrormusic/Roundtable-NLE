@@ -1,3 +1,4 @@
+#include <QAbstractTextDocumentLayout>
 /*
  * TransformOverlayInlineText.cpp - On-canvas rich-text editing for the
  * transform overlay: the inline QPlainTextEdit, its selection/caret geometry,
@@ -1031,8 +1032,12 @@ void TransformOverlayWidget::resizeInlineTextEditorToDocument()
     // owns the actual line cells (including final-line descent and wrapped
     // lines). Honor both measurements. This prevents the last line from
     // retaining a scroll range and appearing vertically cut off.
-    double wantedHeight = std::max({totalHeight, defaultMetrics.height(),
-        m_inlineTextEdit->document()->size().height()});
+    auto *doc=m_inlineTextEdit->document();
+    double laidOut=0.0;
+    for(auto block=doc->begin();block.isValid();block=block.next())
+        laidOut+=std::ceil(doc->documentLayout()->blockBoundingRect(block).height());
+    double wantedHeight=std::max({totalHeight,defaultMetrics.height(),laidOut})
+        + 2.0*m_inlineTextEdit->frameWidth();
     const int newHeight = std::max(12,
         static_cast<int>(std::ceil(wantedHeight + 4.0)));
 

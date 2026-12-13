@@ -1,3 +1,4 @@
+#include "panels/timeline/DockRestore.h"
 /*
  * VulkanViewport.cpp — Zero-copy GPU viewport via native swapchain.
  *
@@ -191,6 +192,12 @@ void VulkanViewport::handleResize()
 // ═════════════════════════════════════════════════════════════════════════════
 void VulkanViewport::refresh()
 {
+    if(studio2::DockRestore::busy()) {
+        studio2::DockRestore::defer(this,[this] {
+            if(isVisible()) refresh();
+        });
+        return;
+    }
     if (m_gpuActive && m_sourceView != VK_NULL_HANDLE) {
         presentFrame();
     } else {

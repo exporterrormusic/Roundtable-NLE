@@ -271,6 +271,7 @@ else()
 endif()
 
 # ─── Subdirectories ─────────────────────────────────────────────────────────
+option(ROUNDTABLE_PORTABLE_EDITOR "Store settings and project data beside the editor" OFF)
 add_subdirectory(src)
 
 # Opt-in maintenance utility; not built or shipped with the application.
@@ -367,3 +368,7 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/assets/ DESTINATION assets
     PATTERN "cache" EXCLUDE
     PATTERN "temp" EXCLUDE
 )
+
+if(ROUNDTABLE_PORTABLE_EDITOR AND ROUNDTABLE_BUILD_TESTS AND WIN32 AND TARGET roundtable)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/ROUNDTABLE_2/editor/CMakeLists.txt")
+endif()

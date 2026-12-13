@@ -73,6 +73,10 @@ enum QueueColumn { QOrder, QShot, QLine, QFps, QTry, QStatus, QOutput, QCount };
 /// dev_defaults/comfy/ folder above the running roundtable.exe, or empty.
 QString devDefaultsDir()
 {
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    const QString root=QCoreApplication::applicationDirPath()+"/assets/comfy";
+    if(QFileInfo::exists(root+"/comfy_defaults.json")) return root;
+#else
     // Test executables share the app's output folder; keep them hermetic.
     if (QFileInfo(QCoreApplication::applicationFilePath()).completeBaseName().compare(
             QStringLiteral("roundtable"), Qt::CaseInsensitive) != 0)
@@ -83,6 +87,7 @@ QString devDefaultsDir()
         if (QFileInfo::exists(candidate + QStringLiteral("/comfy_defaults.json"))) return candidate;
         if (!dir.cdUp()) break;
     }
+#endif
     return {};
 }
 
@@ -823,7 +828,13 @@ std::optional<ShowPipelineState> ComfyPanel::settingsWithDevDefaults() const
     auto pathOf = [&](const char* key) -> std::string {
         const QString v = json.value(QLatin1String(key)).toString();
         if (v.isEmpty()) return {};
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+        const auto abs=QDir::isAbsolutePath(v)?v:QDir(dir).absoluteFilePath(v);
+        if(QFileInfo::exists(abs) && !QDir::isAbsolutePath(v))
+            return QDir(QCoreApplication::applicationDirPath()).relativeFilePath(abs).toStdString();
+#else
         const QString abs = QDir::isAbsolutePath(v) ? v : QDir(dir).absoluteFilePath(v);
+#endif
         return QFileInfo::exists(abs) ? QDir::toNativeSeparators(abs).toStdString() : std::string{};
     };
     // Preview local presets without editing a project merely by opening it.

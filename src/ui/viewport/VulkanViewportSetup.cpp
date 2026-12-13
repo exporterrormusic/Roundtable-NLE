@@ -1,3 +1,4 @@
+#include <QGuiApplication>
 /*
  * VulkanViewportSetup.cpp - GPU resource creation (swapchain, render pass, pipeline).
  * Split from VulkanViewport.cpp.
@@ -71,6 +72,7 @@ static VkShaderModule createShaderModule(VkDevice device,
 bool VulkanViewport::initGpu()
 {
 #ifdef _WIN32
+    if(QGuiApplication::platformName()!=QStringLiteral("windows")) return false;
     auto& gpu = GpuContext::get();
     if (!gpu.isInitialized()) return false;
 
@@ -81,7 +83,7 @@ bool VulkanViewport::initGpu()
     m_nativeWindow->create();
 
     HWND hwnd = reinterpret_cast<HWND>(m_nativeWindow->winId());
-    if (!hwnd) {
+    if (!hwnd || !::IsWindow(hwnd)) {
         spdlog::error("VulkanViewport: Failed to get native HWND");
         delete m_nativeWindow;
         m_nativeWindow = nullptr;

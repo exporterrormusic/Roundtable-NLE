@@ -14,6 +14,7 @@ extern "C" {
 }
 
 #include "decode/VideoDecoder.h"
+#include "PresentationTime.h"
 #include <spdlog/spdlog.h>
 
 namespace rt {
@@ -77,7 +78,8 @@ double VideoDecoder::frameToSeconds(int64_t frame) const noexcept
 double VideoDecoder::ptsToSeconds(int64_t pts) const noexcept
 {
     if (m_info.timebaseDen <= 0) return 0.0;
-    return static_cast<double>(pts) * m_info.timebaseNum / m_info.timebaseDen;
+    return (static_cast<double>(pts)-studio2::pictureOrigin(m_fmtCtx,m_info)) *
+           m_info.timebaseNum / m_info.timebaseDen;
 }
 
 HbdPlaneFormat hbdPlaneFormat(const DecodedFrame& f) noexcept

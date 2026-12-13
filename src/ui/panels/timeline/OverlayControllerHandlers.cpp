@@ -8,6 +8,7 @@
 // lambda bodies in the two files and drifted apart — keep them unified.
 
 #include <volk.h>
+#include "GraphicPlacement.h"
 
 #include <cmath>
 #include <map>
@@ -1068,20 +1069,13 @@ void OverlayController::onOverlayEmptyAreaClicked(float frameX, float frameY,
     struct BusyGuard { std::atomic<bool>& flag; ~BusyGuard() { flag.store(false, std::memory_order_release); } };
     BusyGuard guard{m_textToolBusy};
 
-    // Find the topmost video track.
-    Track* targetTrack = nullptr;
-    size_t targetTrackIdx = 0;
-    for (size_t ti = 0; ti < m_ws->timeline()->trackCount(); ++ti) {
-        auto* trk = m_ws->timeline()->track(ti);
-        if (trk && !trk->isLocked() && trk->type() == TrackType::Video
-                && !trk->isDivider()
-                && !trk->isCaptionTrack()) {
-            targetTrack = trk;
-            targetTrackIdx = ti;
-            break;
-        }
+    Track* targetTrack=nullptr;
+    size_t targetTrackIdx=studio2::graphicsIndex(*m_ws->timeline());
+    if(targetTrackIdx<m_ws->timeline()->trackCount()) {
+        auto top=m_ws->timeline()->track(targetTrackIdx);
+        if(top && top->type()==TrackType::Video && !top->isDivider() && !top->isLocked() && !top->isMuted())
+            targetTrack=top;
     }
-
     // Get playhead position
     int64_t tick = 0;
     if (m_ws->playbackController())
@@ -1118,7 +1112,6 @@ void OverlayController::onOverlayEmptyAreaClicked(float frameX, float frameY,
 
         auto newTrack = std::make_unique<Track>(TrackType::Video, trackName);
         targetTrack = newTrack.get();
-        targetTrackIdx = 0;
         createdNewTrack = true;
 
         if (m_ws->commandStack()) {
@@ -1128,11 +1121,11 @@ void OverlayController::onOverlayEmptyAreaClicked(float frameX, float frameY,
             // destroy it on undo and do nothing on redo, so redo re-added the
             // text clip to a freed Track.)
             auto trackCmd = std::make_unique<AddTrackCommand>(
-                m_ws->timeline(), std::move(newTrack), 0);
+                m_ws->timeline(), std::move(newTrack), targetTrackIdx);
             trackCmd->execute();
             textCompound->addExecuted(std::move(trackCmd));
         } else {
-            m_ws->timeline()->insertTrack(0, std::move(newTrack));
+            m_ws->timeline()->insertTrack(targetTrackIdx, std::move(newTrack));
         }
 
         if (!targetTrack) return;

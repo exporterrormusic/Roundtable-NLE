@@ -2,8 +2,8 @@
  * ExportPanel.cpp — Export settings and render queue UI implementation.
  */
 
-#include "ExportPanel.h"
-#include "ExportMiniTimeline.h"
+#include "panels/export/ExportPanel.h"
+#include "panels/export/ExportMiniTimeline.h"
 #include "PathUtils.h"
 #include "FrameTime.h"
 
@@ -15,8 +15,8 @@
 #include "Encoder.h"
 #include "Muxer.h"
 #include "RenderQueue.h"
-#include "ExportRenderExecutor.h"
-#include "ExportRenderSession.h"
+#include "panels/export/ExportRenderExecutor.h"
+#include "panels/export/ExportRenderSession.h"
 
 #include <QDir>
 #include <QFileDialog>
@@ -201,7 +201,11 @@ void ExportPanel::setProject(Project* project)
             // over the project directory — this is what the user expects
             // and runs before showEvent(), which would otherwise be
             // blocked by the field already holding the project default.
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+            QSettings settings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("RoundtableMedia"),
+#else
             QSettings settings(QStringLiteral("RoundtableMedia"),
+#endif
                                QStringLiteral("RoundtableNLE"));
             QString lastDir =
                 settings.value(QStringLiteral("export/lastOutputDir")).toString();
@@ -345,7 +349,11 @@ void ExportPanel::showEvent(QShowEvent* event)
 
     // Restore the last used output directory, preferring it over the
     // project-directory default so the user's last export location is preserved.
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE"));
+#else
     QSettings settings(QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE"));
+#endif
     QString lastDir = settings.value(QStringLiteral("export/lastOutputDir")).toString();
     // Only restore it if the directory still exists on disk (it may have
     // been on a removed drive or deleted since the last session).

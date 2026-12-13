@@ -1,3 +1,4 @@
+#include "Speakers.h"
 /*
  * AutoSync.cpp -- auto-sync of recorded clips to script lines, clip creation
  * from transcriptions, and silence trim + gap closing. Moved verbatim from the
@@ -29,6 +30,11 @@ namespace rt::audiosync {
 AutoSyncResult autoSyncClips(const SyncSource& source, std::vector<SyncClip>& clips,
                              const AutoSyncOptions& options)
 {
+    return matchWithSpeakers(source,clips,options,{});
+}
+AutoSyncResult matchWithSpeakers(const SyncSource& source,std::vector<SyncClip>& clips,
+                                 const AutoSyncOptions& options,const Speakers& names)
+{
     const Script* script = source.script;
     const auto& audioPaths = source.audioPaths;
     const auto& transcriptions = source.transcriptions;
@@ -51,7 +57,7 @@ AutoSyncResult autoSyncClips(const SyncSource& source, std::vector<SyncClip>& cl
     spdlog::warn("[ALIGN] runAutoSync entered (hasCharFilter={}, clips={})",
                  hasCharFilter, clips.size());
     if (!hasCharFilter &&
-        alignClipsToScript(source, clips, options.frontPadSec, options.endPadSec)) {
+        alignWithSpeakers(source, clips, options.frontPadSec, options.endPadSec, names)) {
         result.path = AutoSyncResult::Path::WordAligned;
         return result;
     }
@@ -74,6 +80,11 @@ AutoSyncResult autoSyncClips(const SyncSource& source, std::vector<SyncClip>& cl
 
     int recoveredCharacterCount = 0;
     for (auto& clip : clips) {
+        if(auto picked=names.find(clip.sourceFile);picked!=names.end()) {
+            if(clip.matchState!=2 && (!hasCharFilter || picked->second==filterChar))
+                clip.character=picked->second;
+            continue;
+        }
         std::string oldChar = clip.character;
 
         // Try matching against script character names embedded in the filename.

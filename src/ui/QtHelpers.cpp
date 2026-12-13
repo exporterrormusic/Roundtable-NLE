@@ -33,6 +33,9 @@ void rt::installQtMessageFilter()
 
 QString rt::findProjectRoot()
 {
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    return QCoreApplication::applicationDirPath();
+#else
     QDir dir(QCoreApplication::applicationDirPath());
 
     for (int i = 0; i < 5; ++i)
@@ -59,15 +62,20 @@ QString rt::findProjectRoot()
     }
 
     return QDir::currentPath();
+#endif
 }
 
 QString rt::userDataDir()
 {
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    QString path = QDir(findProjectRoot()).filePath("data");
+#else
     // Use QStandardPaths for cross-platform writable data location.
     // On Windows this resolves to %LOCALAPPDATA%/ROUNDTABLE/.
     QString path = QStandardPaths::writableLocation(
         QStandardPaths::AppLocalDataLocation);
 
+#endif
     // Create the directory if it doesn't exist yet.
     QDir dir(path);
     if (!dir.exists()) {

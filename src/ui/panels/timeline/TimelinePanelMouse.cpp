@@ -4,6 +4,7 @@
  */
 
 #include "panels/timeline/TimelinePanel.h"
+#include "GraphicPlacement.h"
 #include "panels/timeline/TimelineMarqueeTool.h"
 #include "panels/timeline/TimelineRollTool.h"
 #include "panels/timeline/TimelineSlipSlideTool.h"
@@ -1007,38 +1008,13 @@ void TimelinePanel::pressWithTextTool(QMouseEvent* event, QPointF pos)
         }
         else
         {
-            // Clicked empty space (e.g. above the top track) — create a
-            // new video track and drop the text clip on it, as a single
-            // undo step (Premiere Pro behavior).
-            if (m_commandStack) {
-                auto compound =
-                    std::make_unique<CompoundCommand>("Add Text Layer");
-
-                auto trackCmd = std::make_unique<AddTrackCommand>(
-                    m_timeline, TrackType::Video);
-                trackCmd->execute();
-                Track* newTrack = trackCmd->track();
-                compound->addExecuted(std::move(trackCmd));
-
-                if (newTrack) {
-                    auto clipCmd = std::make_unique<AddClipCommand>(
-                        newTrack, makeTextClip(kDefaultGraphicDuration));
-                    clipCmd->execute();
-                    compound->addExecuted(std::move(clipCmd));
-                }
-                m_commandStack->pushWithoutExecute(std::move(compound));
-            } else {
-                Track* newTrack = m_timeline->addVideoTrack();
-                if (newTrack) newTrack->addClip(makeTextClip(kDefaultGraphicDuration));
-            }
+            studio2::insertGraphic(*m_timeline,m_commandStack,makeTextClip(kDefaultGraphicDuration));
             refreshTrackContents();
             emit clipCreated();
         }
     }
     event->accept();
-    return;
 }
-
 
 void TimelinePanel::beginMarquee()
 {

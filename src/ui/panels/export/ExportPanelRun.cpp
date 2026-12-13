@@ -1,9 +1,10 @@
+#include "panels/audio/TimingWarning.h"
 // ExportPanelRun.cpp
 // Export job config, offline-media check, start/cancel/poll.
 // Extracted from ExportPanel.cpp for file size (behavior-preserving).
 
-#include "ExportPanel.h"
-#include "ExportMiniTimeline.h"
+#include "panels/export/ExportPanel.h"
+#include "panels/export/ExportMiniTimeline.h"
 #include "PathUtils.h"
 
 #include "Theme.h"
@@ -13,8 +14,8 @@
 #include "Encoder.h"
 #include "Muxer.h"
 #include "RenderQueue.h"
-#include "ExportRenderExecutor.h"
-#include "ExportRenderSession.h"
+#include "panels/export/ExportRenderExecutor.h"
+#include "panels/export/ExportRenderSession.h"
 #include "FrameTime.h"
 
 #include <QDir>
@@ -61,7 +62,11 @@ void ExportPanel::rememberExportDir(const std::string& outputPath)
     if (outputPath.empty()) return;
     QString dir = QFileInfo(QString::fromStdString(outputPath)).absolutePath();
     if (dir.isEmpty()) return;
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE"));
+#else
     QSettings settings(QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE"));
+#endif
     settings.setValue(QStringLiteral("export/lastOutputDir"), dir);
 }
 
@@ -98,7 +103,11 @@ void ExportPanel::syncOutputPathFromParts()
 
     QString dir = QFileInfo(m_outputPath->text()).path();
     if (dir.isEmpty() || dir == QStringLiteral(".")) {
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE"));
+#else
         QSettings settings(QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE"));
+#endif
         dir = settings.value(QStringLiteral("export/lastOutputDir")).toString();
     }
     const QString full = dir.isEmpty() ? name : (dir + QStringLiteral("/") + name);
@@ -113,7 +122,11 @@ void ExportPanel::onBrowseOutput()
     // Use the CURRENT output path text as the starting point, so the dialog
     // pre-fills with what was already set. Falls back to the sequence name
     // (or project name) if the field is empty.
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE"));
+#else
     QSettings settings(QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE"));
+#endif
     QString currentPath = m_outputPath->text().trimmed();
 
     // Audio-only export (VIDEO switch off) → suggest the matching audio
@@ -389,6 +402,7 @@ void ExportPanel::onStartExport()
     }
 
     auto config = buildJobConfig();
+    if(!studio2::confirmTimingReads(this,*m_timeline,config)) return;
     if (!confirmExportOverwrite(&config)) return;
 
     // Video-export pre-flight (skipped entirely for audio-only exports, which
@@ -416,7 +430,11 @@ void ExportPanel::onStartExport()
             const bool isPascal = app && app->diagnosticsGpu().arch
                                   == HardwareDiagnostics::GpuArchitecture::NvidiaPascal;
             if (isPascal) {
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+                QSettings cfg(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("RoundtableMedia"),
+#else
                 QSettings cfg(QStringLiteral("RoundtableMedia"),
+#endif
                               QStringLiteral("RoundtableNLE"));
                 const bool suppressed = cfg.value(
                     QStringLiteral("export/pascalNvencHintSuppressed"), false).toBool();

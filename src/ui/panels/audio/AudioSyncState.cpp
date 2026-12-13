@@ -185,21 +185,15 @@ void AudioSync::toggleSetupPanel()
 // ═══════════════════════════════════════════════════════════════════════
 //  SIDE PANEL show / hide / toggle  (matches ProjectPanel pattern)
 // ═══════════════════════════════════════════════════════════════════════
-static constexpr int kAudioSidePanelWidth = 400;
-
-static int audioSidePanelWidthForMode(int mode) {
-    switch (mode) {
-        case 3: return 180;  // Match — same as icon rail
-        case 5: return 540;  // TTS controls; script/matches remain visible at right
-        default: return kAudioSidePanelWidth;  // Script, Import, Transcribe, Settings
-    }
-}
 
 void AudioSync::showAudioSidePanel(int mode)
 {
     if (!m_audioSidePanel || !m_audioSidePanelStack) return;
 
-    const int targetWidth = audioSidePanelWidthForMode(mode);
+    if (mode < 3) {
+        if (mode == 2) refreshTranscribeFileList();
+        return;
+    }
 
     m_audioSidePanelMode = mode;
     m_audioSidePanelStack->setCurrentIndex(mode);
@@ -218,71 +212,11 @@ void AudioSync::showAudioSidePanel(int mode)
     if (m_audioSettingsRailBtn) m_audioSettingsRailBtn->setChecked(mode == 4);
     if (m_voiceRailBtn)     m_voiceRailBtn->setChecked(mode == 5);
 
-    if (m_audioSidePanel->isVisible() && m_audioSidePanel->width() > 10)
-    {
-        // Already open — animate smoothly to new width
-        const int curWidth = m_audioSidePanel->width();
-        if (curWidth != targetWidth) {
-            auto* group = new QParallelAnimationGroup(this);
-
-            auto* aMin = new QPropertyAnimation(m_audioSidePanel, "minimumWidth");
-            aMin->setDuration(120);
-            aMin->setStartValue(curWidth);
-            aMin->setEndValue(targetWidth);
-            aMin->setEasingCurve(QEasingCurve::OutCubic);
-            group->addAnimation(aMin);
-
-            auto* aMax = new QPropertyAnimation(m_audioSidePanel, "maximumWidth");
-            aMax->setDuration(120);
-            aMax->setStartValue(curWidth);
-            aMax->setEndValue(targetWidth);
-            aMax->setEasingCurve(QEasingCurve::OutCubic);
-            group->addAnimation(aMax);
-
-            connect(group, &QParallelAnimationGroup::finished, this, [this, targetWidth]() {
-                m_audioSidePanel->setMinimumWidth(targetWidth);
-                m_audioSidePanel->setMaximumWidth(targetWidth);
-            });
-            group->start(QAbstractAnimation::DeleteWhenStopped);
-        }
-        return;
-    }
-
-    // Reset constraints before animating (matches ProjectPanel)
-    m_audioSidePanel->setMinimumWidth(0);
-    m_audioSidePanel->setMaximumWidth(0);
-    m_audioSidePanel->setVisible(true);
-
-    // Suppress child relayouts during expand
-    m_audioSidePanelStack->setUpdatesEnabled(false);
-
-    // Use parallel animation group for perfectly synchronized min/max
-    auto* group = new QParallelAnimationGroup(this);
-
-    auto* animMin = new QPropertyAnimation(m_audioSidePanel, "minimumWidth");
-    animMin->setDuration(150);
-    animMin->setStartValue(0);
-    animMin->setEndValue(targetWidth);
-    animMin->setEasingCurve(QEasingCurve::OutCubic);
-    group->addAnimation(animMin);
-
-    auto* animMax = new QPropertyAnimation(m_audioSidePanel, "maximumWidth");
-    animMax->setDuration(150);
-    animMax->setStartValue(0);
-    animMax->setEndValue(targetWidth);
-    animMax->setEasingCurve(QEasingCurve::OutCubic);
-    group->addAnimation(animMax);
-
-    connect(group, &QParallelAnimationGroup::finished, this, [this, targetWidth]() {
-        m_audioSidePanelStack->setUpdatesEnabled(true);
-        // Lock to target width — no relaxing, avoids jitter on mode switch
-        m_audioSidePanel->setMinimumWidth(targetWidth);
-        m_audioSidePanel->setMaximumWidth(targetWidth);
-    });
-
-    group->start(QAbstractAnimation::DeleteWhenStopped);
+    m_audioSidePanel->setMaximumWidth(QWIDGETSIZE_MAX);
+    m_audioSidePanel->show();
+    if (auto item = m_leftScriptList->currentItem())
+        m_leftScriptList->scrollToItem(item);
 }
-
 void AudioSync::hideAudioSidePanel()
 {
     if (!m_audioSidePanel) return;
@@ -298,34 +232,8 @@ void AudioSync::hideAudioSidePanel()
 
     m_audioSidePanelMode = -1;
 
-    // Suppress child relayouts during collapse
-    m_audioSidePanelStack->setUpdatesEnabled(false);
-
-    // Use parallel animation group for synchronized collapse
-    auto* group = new QParallelAnimationGroup(this);
-
-    auto* animMin = new QPropertyAnimation(m_audioSidePanel, "minimumWidth");
-    animMin->setDuration(120);
-    animMin->setStartValue(m_audioSidePanel->minimumWidth());
-    animMin->setEndValue(0);
-    animMin->setEasingCurve(QEasingCurve::InCubic);
-    group->addAnimation(animMin);
-
-    auto* animMax = new QPropertyAnimation(m_audioSidePanel, "maximumWidth");
-    animMax->setDuration(120);
-    animMax->setStartValue(m_audioSidePanel->maximumWidth());
-    animMax->setEndValue(0);
-    animMax->setEasingCurve(QEasingCurve::InCubic);
-    group->addAnimation(animMax);
-
-    connect(group, &QParallelAnimationGroup::finished, this, [this]() {
-        m_audioSidePanelStack->setUpdatesEnabled(true);
-        m_audioSidePanel->setVisible(false);
-    });
-
-    group->start(QAbstractAnimation::DeleteWhenStopped);
+    m_audioSidePanel->hide();
 }
-
 void AudioSync::toggleAudioSidePanel(int mode)
 {
     if (m_audioSidePanelMode == mode &&
@@ -611,7 +519,10 @@ void AudioSync::scrollToCard(int scriptLineNumber)
                         int viewportH = vp->height();
                         int targetScroll = cardCenter - viewportH / 2;
                         targetScroll = std::clamp(targetScroll, sb->minimum(), sb->maximum());
+                        // Keep the selected row while centering its matching card.
+                        setProperty("centeringCard", true);
                         sb->setValue(targetScroll);
+                        setProperty("centeringCard", false);
                     }
                 });
             }
@@ -624,7 +535,7 @@ void AudioSync::syncLeftListFromScroll()
 {
     if (!m_rightScrollArea || !m_leftScriptList || m_cardWidgets.empty()) return;
 
-    // Find which card is at the top of the viewport
+    if (property("centeringCard").toBool()) return;
     QPoint viewportTop = m_rightScrollArea->viewport()->mapToGlobal(QPoint(0, 0));
 
     int bestRow = -1;

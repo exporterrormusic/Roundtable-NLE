@@ -21,6 +21,7 @@ extern "C" {
 }
 
 #include "decode/VideoDecoder.h"
+#include "PresentationTime.h"
 #include "PathUtils.h"
 #include "decode/SharedFileIO.h"
 #include <spdlog/spdlog.h>
@@ -437,6 +438,7 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
         m_info.frameCount = static_cast<int64_t>(m_info.duration * m_info.fps);
     m_info.containerFormat = m_fmtCtx->iformat->name;
 
+    studio2::restoreIndexedRate(vs,m_info);
     // Keyframe positions from the container index (MP4 stss, MKV cues),
     // already in memory after open.  MP4 index timestamps are decode times;
     // in a B-frame stream a keyframe is shown later than that, by
@@ -454,7 +456,7 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
                 e->timestamp == AV_NOPTS_VALUE)
                 continue;
             const int64_t frame = std::llround(
-                static_cast<double>(e->timestamp) * tb * m_info.fps);
+                (static_cast<double>(e->timestamp)-studio2::pictureOrigin(m_fmtCtx,m_info)) * tb * m_info.fps);
             keyFrames.push_back(frame);
         }
         if (keyFrames.size() >= 2 &&
@@ -909,7 +911,20 @@ bool VideoDecoder::initHardwareDecoder(int deviceTypeInt)
 int64_t VideoDecoder::keyframeShowDelay()
 {
     AVStream* vs = m_fmtCtx->streams[m_info.videoStreamIndex];
-    const int64_t reorder = std::max(0, vs->codecpar->video_delay);
+    int64_t reorder = std::max(0, vs->codecpar->video_delay);
+    if (m_info.containerFormat.find("mp4") != std::string::npos &&
+        vs->start_time == studio2::pictureOrigin(m_fmtCtx,m_info) && m_info.fps > 0.0) {
+        const auto* first = avformat_index_get_entry(vs, 0);
+        if (first && (first->flags & AVINDEX_KEYFRAME) &&
+            first->timestamp != AV_NOPTS_VALUE && first->timestamp < vs->start_time) {
+            const double lead = (double(vs->start_time)-double(first->timestamp)) *
+                                av_q2d(vs->time_base) * m_info.fps;
+            // Ignore edit-list preroll and non-integral offsets. Actual
+            // packet presentation times below still decide the final delay.
+            if (lead <= 16.0 && std::abs(lead - std::round(lead)) < 0.05)
+                reorder = std::max<int64_t>(reorder, std::llround(lead));
+        }
+    }
     if (reorder == 0) return 0;
 
     // Open GOP: pictures shown before a keyframe are stored after it, which

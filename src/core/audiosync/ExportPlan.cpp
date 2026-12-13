@@ -1,3 +1,4 @@
+#include "timeline/DialogueClip.h"
 /*
  * ExportPlan.cpp -- see ExportPlan.h. Moved from AudioSyncExport.cpp (and
  * AudioSync::getEffectiveRanges) with the panel's state turned into
@@ -248,7 +249,7 @@ using TrackForSpeakerFn = std::function<Track*(const std::string&)>;
 // Build a fresh AudioClip from a planned entry (tagged with its line).
 std::unique_ptr<AudioClip> makeAudioClip(const PlannedAudio& pa)
 {
-    auto audioClip = std::make_unique<AudioClip>(pa.sourceFile);
+    auto audioClip = std::make_unique<studio2::DialogueClip>(pa.sourceFile);
     audioClip->setTimelineIn(pa.timelineIn);
     audioClip->setDuration(pa.duration);
     audioClip->setSourceIn(pa.sourceIn);

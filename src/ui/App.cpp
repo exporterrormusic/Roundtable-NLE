@@ -415,7 +415,7 @@ bool App::init()
                 break;
             }
         }
-        if (!capturing) {
+        if (!capturing || QCoreApplication::arguments().contains(QStringLiteral("--check-gpu"))) {
             if (!GpuContext::get().init()) {
                 // Roundtable no longer has a CPU compositor.  Continuing here
                 // creates a UI that can open projects but can never render a
@@ -592,7 +592,11 @@ bool App::createMainWindow()
         std::string hookKeyAccum;
         for (const auto& h : m_diagnosticsHooks)
             hookKeyAccum += h.moduleBaseName + ';';
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+        QSettings cfg(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("RoundtableMedia"),
+#else
         QSettings cfg(QStringLiteral("RoundtableMedia"),
+#endif
                       QStringLiteral("RoundtableNLE"));
         const QString dismissedKey =
             cfg.value(QStringLiteral("diagnostics/overlayWarningDismissedFor")).toString();
@@ -699,7 +703,11 @@ void App::showOverlayAdvisoryDialog()
         std::string hookKey;
         for (const auto& h : m_diagnosticsHooks)
             hookKey += h.moduleBaseName + ';';
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+        QSettings cfg(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("RoundtableMedia"),
+#else
         QSettings cfg(QStringLiteral("RoundtableMedia"),
+#endif
                       QStringLiteral("RoundtableNLE"));
         cfg.setValue(QStringLiteral("diagnostics/overlayWarningDismissedFor"),
                      QString::fromStdString(hookKey));

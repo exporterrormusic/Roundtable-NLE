@@ -1,3 +1,4 @@
+#include "FirstLibraryShow.h"
 /*
  * ShotComposerLibrary.cpp - Library refresh and layer property handlers
  * extracted from ShotComposerThumbnails.cpp.
@@ -37,6 +38,7 @@ void ShotComposer::clearCharacterThumbCache()
 
 void ShotComposer::refreshCharacterLibrary()
 {
+    if (property("studioDeferLibraries").toBool() && studio2::FirstLibraryShow::defer(m_characterLibrary, [this]{ refreshCharacterLibrary(); })) return;
     m_charThumbCache.clear();
     m_characterLibrary->clear();
 
@@ -134,6 +136,7 @@ void ShotComposer::refreshCharacterLibrary()
 
 void ShotComposer::refreshPuppetLibrary()
 {
+    if (property("studioDeferLibraries").toBool() && studio2::FirstLibraryShow::defer(m_puppetLibrary, [this]{ refreshPuppetLibrary(); })) return;
     if (!m_puppetLibrary) return;
     m_puppetLibrary->clear();
 
@@ -184,6 +187,7 @@ void ShotComposer::refreshPuppetLibrary()
 
 void ShotComposer::refreshBackgroundLibrary()
 {
+    if (property("studioDeferLibraries").toBool() && studio2::FirstLibraryShow::defer(m_backgroundLibrary, [this]{ refreshBackgroundLibrary(); })) return;
     m_backgroundLibrary->clear();
 
     // Scan assets/backgrounds/ directory
@@ -290,6 +294,7 @@ void ShotComposer::importBackgroundFiles(const QStringList& sourcePaths)
 
 void ShotComposer::refreshVideoLibrary()
 {
+    if (property("studioDeferLibraries").toBool() && studio2::FirstLibraryShow::defer(m_videoLibrary, [this]{ refreshVideoLibrary(); })) return;
     m_videoLibrary->clear();
 
     // Scan assets/videos/ directory

@@ -436,9 +436,9 @@ void AudioSync::setupUi()
     transcribePageLayout->addWidget(modelLabel);
 
     m_modelCombo = new QComboBox;
-    // Only the two models worth using: CrisperWhisper (verbatim, best word
-    // timing) and Whisper large-v3-turbo.  The smaller Whisper sizes remain
-    // in the engine (tests load "tiny") but aren't offered here.
+    m_modelCombo->addItem(QStringLiteral("Whisper Small · Local"),QStringLiteral("small"));
+    m_modelCombo->addItem(QStringLiteral("Whisper Base · Local"),QStringLiteral("base"));
+    m_modelCombo->addItem(QStringLiteral("Whisper Tiny · Local"),QStringLiteral("tiny"));
     m_modelCombo->addItem(QStringLiteral("Whisper Large v3 Turbo"),
                           QStringLiteral("large-v3-turbo"));
 #ifdef ROUNDTABLE_HAS_CRISPERWHISPER
@@ -488,10 +488,18 @@ void AudioSync::setupUi()
         QStringLiteral("transcription/crisperWhisperPersonalAccepted"), false).toBool();
     const QString defaultModelId = (consent == QStringLiteral("accepted") || legacyAccepted)
         ? QStringLiteral("crisperwhisper-2-large-personal")
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+        : QString::fromUtf8(whisperModelName(WhisperModelSize::Small));
+#else
         : QString::fromUtf8(whisperModelName(kDefaultWhisperModel));
+#endif
 #else
     const QString defaultModelId =
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+        QString::fromUtf8(whisperModelName(WhisperModelSize::Small));
+#else
         QString::fromUtf8(whisperModelName(kDefaultWhisperModel));
+#endif
 #endif
     const int defaultModelIndex = m_modelCombo->findData(defaultModelId);
     if (defaultModelIndex >= 0)

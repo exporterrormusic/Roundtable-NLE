@@ -2,6 +2,11 @@
 
 #include <QApplication>
 #include "AppPaths.h"
+#include "Settings.h"
+#include <QTemporaryDir>
+#ifdef _WIN32
+#include "ui/workspace/Editor.h"
+#endif
 #include "PathUtils.h"
 #include <QGuiApplication>
 #include <QScreen>
@@ -99,6 +104,9 @@ int main(int argc, char* argv[])
     // directory so the relative "assets/..." paths stored in projects and
     // presets resolve the same however the app was launched.
     // NEVER put logs in %LOCALAPPDATA% — they must be easy to find.
+#if defined(_WIN32) && defined(ROUNDTABLE_PORTABLE_EDITOR)
+    _wputenv_s(L"ROUNDTABLE_ROOT", L"");
+#endif
     const bool rootIsCurrent = rt::AppPaths::makeRootCurrentDirectory();
     const std::filesystem::path logRoot = rt::AppPaths::root() / "logs";
     std::filesystem::create_directories(logRoot);
@@ -194,6 +202,39 @@ int main(int argc, char* argv[])
     qtApp.setApplicationVersion(ROUNDTABLE_VERSION);
     qtApp.setOrganizationName("Roundtable");
 
+    const bool checking = qtApp.arguments().contains("--capture-workspace");
+#ifdef _WIN32
+    // Keep ordinary installs on their existing settings and project paths.
+    // Captures always have a disposable profile, even in the regular editor.
+    QTemporaryDir scratch;
+    if (!scratch.isValid()) return 11;
+    const auto home = rt::findProjectRoot();
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    const bool portable = true;
+    if (QDir(home) != QDir(QCoreApplication::applicationDirPath()) ||
+        QDir(home) != QDir(QString::fromStdWString(rt::AppPaths::root().wstring()))) return 10;
+#else
+    const bool portable = false;
+#endif
+    if (checking || portable) {
+        const auto state = checking ? scratch.path() : home;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        for (auto scope : {QSettings::UserScope, QSettings::SystemScope})
+            QSettings::setPath(QSettings::IniFormat, scope, state + "/settings");
+        if (!QDir().mkpath(state + "/projects")) return 12;
+        auto settings = rt::appSettings();
+        if (!settings.contains("ProjectsDirectory"))
+            settings.setValue("ProjectsDirectory", checking ? state + "/projects" : "projects");
+        studio2::installOriginalLayouts(settings);
+        if (!checking) studio2::discoverLocalRuntimes(settings, home);
+        settings.sync();
+        if (settings.status() != QSettings::NoError) return 13;
+    } else {
+        auto settings = rt::appSettings();
+        studio2::discoverLocalRuntimes(settings, home);
+    }
+#endif
+
     // Initialise global UI scale from primary screen
     if (auto* primary = QGuiApplication::primaryScreen()) {
         const double primaryLogical  = primary->logicalDotsPerInch();
@@ -246,7 +287,7 @@ int main(int argc, char* argv[])
 
     // Register .rtp file association (Windows, per-user)
 #ifdef _WIN32
-    {
+    if (!checking && !portable) {
         QString exePath = QCoreApplication::applicationFilePath();
         exePath.replace('/', '\\');
 
@@ -277,7 +318,8 @@ int main(int argc, char* argv[])
     // ── Splash screen ────────────────────────────────────────────────────
     rt::SplashScreen splash(
         QDir(projectRoot).filePath("icon.png"), ROUNDTABLE_VERSION);
-    splash.show();
+    if (!checking) splash.show();
+    else splash.setAttribute(Qt::WA_DontShowOnScreen);
     splash.setStatus("Initializing...");
     splash.setProgress(5);
 
@@ -290,7 +332,7 @@ int main(int argc, char* argv[])
     {
         spdlog::critical("Failed to initialize application services");
         splash.hide();
-        QMessageBox::critical(
+        if (!checking) QMessageBox::critical(
             nullptr,
             QStringLiteral("GPU Initialization Failed"),
             QStringLiteral(
@@ -308,6 +350,14 @@ int main(int argc, char* argv[])
         spdlog::critical("Failed to create main window");
         return 1;
     }
+#ifdef _WIN32
+    if (!studio2::mount(*app.mainWindow(), scratch.path(), checking)) {
+        spdlog::critical("Workspace initialization failed");
+        return 14;
+    }
+    spdlog::info("Roundtable workspace ready. Profile={} root={}",
+                 checking ? "capture" : portable ? "portable" : "standard", home.toStdString());
+#endif
     splash.setProgress(90);
 
     // Enforce icon on main window
@@ -330,21 +380,9 @@ int main(int argc, char* argv[])
     // ── Handle --capture-workspace (continued from createMainWindow) ────
     // If we captured the workspace, skip the splash fade and timers —
     // the app will quit as soon as the event loop starts.
-    bool capturing = false;
-    for (int i = 1; i < argc; ++i) {
-        if (QString::fromLocal8Bit(argv[i]) == "--capture-workspace") {
-            capturing = true;
-            break;
-        }
-    }
-    if (capturing) {
-        splash.setStatus("Done");
-        splash.setProgress(100);
-        splash.finish(nullptr);
-        spdlog::info("Workspace captured — entering event loop for clean exit");
-        int result = runEventLoop(qtApp);
-        spdlog::info("ROUNDTABLE NLE shutdown complete");
-        return result;
+    if (checking) {
+        QTimer::singleShot(0, &qtApp, &QCoreApplication::quit);
+        return runEventLoop(qtApp);
     }
 
     splash.setStatus("Ready");
@@ -358,7 +396,9 @@ int main(int argc, char* argv[])
     QTimer::singleShot(0, app.mainWindow(), &rt::MainWindow::checkCrashRecovery);
 
     // Check for updates (deferred to avoid slowing startup)
+#ifndef ROUNDTABLE_PORTABLE_EDITOR
     QTimer::singleShot(3000, app.mainWindow(), &rt::MainWindow::onCheckForUpdatesSilent);
+#endif
 
     // UI hang watchdog: a stalled event loop gets its stack logged to
     // crash_log.txt.  Armed by the first heartbeat, i.e. once the event loop

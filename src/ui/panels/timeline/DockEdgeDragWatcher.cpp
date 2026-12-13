@@ -1,3 +1,4 @@
+#include "dockSplit.h"
 /*
  * DockEdgeDragWatcher.cpp — extracted from DockBehavior.cpp.
  *
@@ -142,6 +143,10 @@ void DockEdgeDragWatcher::poll()
 void DockEdgeDragWatcher::finishDrag(QPoint globalPos)
 {
     if (m_committing) return;
+    // A fast release can precede the first polling tick.
+    if (m_draggedDock && m_draggedDock->isFloating() &&
+        (globalPos - m_initialCursorPos).manhattanLength() > QApplication::startDragDistance())
+        m_dragConfirmed = true;
     if (!m_draggedDock || !m_dragConfirmed) { endTracking(); return; }
     updateEdgeHighlight(globalPos);
     if (m_dropMode == DropMode::None) { endTracking(); return; }
@@ -365,14 +370,9 @@ void DockEdgeDragWatcher::commitEdgeDrop(QDockWidget* dock, QDockWidget* dropTar
                 currentMW->removeDockWidget(dock);
         }
         if (dropTarget && dropMode == DropMode::TabWith) {
-            existingEdge->tabifyDockWidget(dropTarget, dock);
-        } else if (dropTarget && dropMode == DropMode::SplitAbove) {
-            existingEdge->removeDockWidget(dropTarget);
-            existingEdge->addDockWidget(Qt::TopDockWidgetArea, dock);
-            existingEdge->addDockWidget(Qt::BottomDockWidgetArea, dropTarget);
-            dropTarget->show();
-        } else if (dropTarget && dropMode == DropMode::SplitBelow) {
-            existingEdge->addDockWidget(Qt::BottomDockWidgetArea, dock);
+            review::joinTabs(existingEdge,dropTarget,dock);
+        } else if (dropTarget && (dropMode == DropMode::SplitAbove || dropMode == DropMode::SplitBelow)) {
+            review::splitPanel(existingEdge,dropTarget,dock,Qt::Vertical,dropMode==DropMode::SplitAbove);
         } else {
             existingEdge->addDockWidget(Qt::TopDockWidgetArea, dock);
         }
@@ -449,22 +449,16 @@ void DockEdgeDragWatcher::commitInnerDrop(QDockWidget* dock, QDockWidget* target
             currentMW->removeDockWidget(dock);
     }
     switch (mode) {
-    case DropMode::SplitAbove:
-        targetMW->tabifyDockWidget(target, dock);
-        targetMW->splitDockWidget(dock, target, Qt::Vertical);
-        break;
-    case DropMode::SplitBelow:
-        targetMW->splitDockWidget(target, dock, Qt::Vertical);
-        break;
     case DropMode::SplitLeft:
-        targetMW->tabifyDockWidget(target, dock);
-        targetMW->splitDockWidget(dock, target, Qt::Horizontal);
-        break;
     case DropMode::SplitRight:
-        targetMW->splitDockWidget(target, dock, Qt::Horizontal);
+    case DropMode::SplitAbove:
+    case DropMode::SplitBelow:
+        review::splitPanel(targetMW,target,dock,
+            (mode==DropMode::SplitLeft || mode==DropMode::SplitRight)? Qt::Horizontal:Qt::Vertical,
+            mode==DropMode::SplitLeft || mode==DropMode::SplitAbove);
         break;
     case DropMode::TabWith:
-        targetMW->tabifyDockWidget(target, dock);
+        review::joinTabs(targetMW,target,dock);
         break;
     default:
         targetMW->addDockWidget(Qt::TopDockWidgetArea, dock);

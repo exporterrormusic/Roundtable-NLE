@@ -1,9 +1,10 @@
+#include "panels/audio/TimingWarning.h"
 // ExportPanelTransport.cpp
 // Preview transport: play/step/skip, in-out points, queue, file estimate.
 // Extracted from ExportPanel.cpp for file size (behavior-preserving).
 
-#include "ExportPanel.h"
-#include "ExportMiniTimeline.h"
+#include "panels/export/ExportPanel.h"
+#include "panels/export/ExportMiniTimeline.h"
 #include "PathUtils.h"
 
 #include "Theme.h"
@@ -462,8 +463,9 @@ void ExportPanel::onAddToQueue()
     }
 
     auto config = buildJobConfig();
+    if(!studio2::confirmTimingReads(this,*m_timeline,config)) return;
     if (!config.audioOnly) {
-        if (!m_exportFrameCallback) {
+        if (!m_exportRenderSessionFactory && !m_exportFrameCallback) {
             notifyExportProblem(tr("The video renderer is unavailable. Reopen the project and try again."));
             return;
         }

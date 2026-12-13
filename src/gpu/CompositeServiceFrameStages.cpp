@@ -1,3 +1,4 @@
+#include <atomic>
 /*
  * CompositeServiceFrameStages.cpp -- the stages of
  * CompositeService::compositeFrameImpl (CompositeServiceFrame.cpp), in the
@@ -551,14 +552,13 @@ void CompositeService::logPipelineConfigOnce(const FrameState& r)
 
     // ── ONE-TIME STARTUP DIAGNOSTIC ──────────────────────────────────
     {
-        static bool s_startupLogged = false;
-        if (!s_startupLogged) {
-            s_startupLogged = true;
+        static std::atomic_flag s_startupLogged{};
+        if (!s_startupLogged.test_and_set(std::memory_order_relaxed)) {
             auto& gpu = GpuContext::get();
             spdlog::info("========== COMPOSITE PIPELINE CONFIG ==========");
             spdlog::info("  gpuDisplayMode = {}", policy.preferGpuOutput);
             spdlog::info("  GpuContext initialized = {}", gpu.isInitialized());
-            spdlog::info("  CudaVulkanInterop = {}", gpu.cudaVulkanInterop() ? "YES" : "NO");
+
             spdlog::info("  outW={} outH={}", outW, outH);
             if (m_mediaPool)
                 spdlog::info("  open media count = {}", m_mediaPool->openCount());

@@ -1,3 +1,4 @@
+#include "SpeakerChoices.h"
 /*
  * AudioSyncData.cpp - Data processing, algorithms, and persistence for AudioSync.
  * Split from AudioSync.cpp for maintainability.
@@ -88,7 +89,7 @@ void AudioSync::runAutoSyncImpl()
         }
     };
     using Path = audiosync::AutoSyncResult::Path;
-    const auto result = audiosync::autoSyncClips(syncSource(), editSession().clips, options);
+    const auto result = audiosync::matchWithSpeakers(syncSource(), editSession().clips, options, studio2::SpeakerChoices::assignments(session()));
     if (result.path == Path::NothingToSync) return;
     if (result.path == Path::WordAligned) {
         if (session().script->isShotScript())

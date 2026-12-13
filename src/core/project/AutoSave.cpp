@@ -1,3 +1,4 @@
+#include "NativePath.h"
 /*
  * AutoSave.cpp — Folder-based periodic auto-save implementation.
  * Step 29
@@ -104,7 +105,7 @@ bool isSnapshot(const fs::path& path, std::string_view prefix, bool legacy)
 bool realDirectory(const fs::path& path, bool allowMissing = false)
 {
     std::error_code ec;
-    const auto type = fs::symlink_status(path, ec).type();
+    const auto type = fs::symlink_status(studio2::fileIO(path), ec).type();
     return type == fs::file_type::directory || (allowMissing && type == fs::file_type::not_found);
 }
 
@@ -260,7 +261,7 @@ std::filesystem::path AutoSave::autoSaveFolder(const std::filesystem::path& proj
     const auto root = identity.parent_path() / kAutoSaveFolderName;
     auto folder = root / scope;
     if (!realDirectory(root, true) || !realDirectory(folder, true)) return {};
-    return folder.make_preferred();
+    return studio2::fileIO(folder.make_preferred());
 }
 
 std::filesystem::path AutoSave::currentAutoSaveFolder() const
@@ -326,7 +327,7 @@ bool AutoSave::hasRecoverableAutoSave(const std::filesystem::path& projectPath)
     const auto files = listAutoSaves(projectPath);
     if (files.empty()) return false;
     std::error_code ec;
-    const auto saved = fs::last_write_time(projectPath, ec);
+    const auto saved = fs::last_write_time(studio2::fileIO(projectPath), ec);
     if (ec) return fs::status(projectPath, ec).type() == fs::file_type::not_found;
     return files.front().time > saved;
 }

@@ -1,3 +1,8 @@
+#include <QElapsedTimer>
+#include <QScopeGuard>
+#include "DockBytes.h"
+#include "DockRestore.h"
+#include "InitialLayout.h"
 /*
  * DockLayoutManager.cpp — Dock layout save / restore / deferred-apply.
  *
@@ -186,7 +191,7 @@ bool DockLayoutManager::restore(QSettings& settings)
 {
     if (!m_cfg.innerMainWindow) return false;
 
-    QByteArray state = settings.value("dockState").toByteArray();
+    QByteArray state = studio2::layouts::dockBytes(settings.value("dockState").toByteArray());
     if (state.isEmpty()) {
         spdlog::warn("No saved dock layout found");
         return false;
@@ -197,7 +202,7 @@ bool DockLayoutManager::restore(QSettings& settings)
     QList<QByteArray> edgeColStates;
     settings.beginGroup("edgeColumnStates");
     for (int i = 0; i < edgeMeta.size(); ++i)
-        edgeColStates.append(settings.value(QString::number(i)).toByteArray());
+        edgeColStates.append(studio2::layouts::dockBytes(settings.value(QString::number(i)).toByteArray()));
     settings.endGroup();
 
     QList<int> savedSplitterSizes;
@@ -329,6 +334,22 @@ bool DockLayoutManager::applyState(const QByteArray& state,
 {
     if (!m_cfg.innerMainWindow || state.isEmpty()) return false;
 
+    studio2::DockRestore batch;
+    QElapsedTimer restoreClock;
+    restoreClock.start();
+    auto host=m_cfg.hostWidget;
+    bool painting=host && host->updatesEnabled();
+    if(painting) host->setUpdatesEnabled(false);
+    auto resume=qScopeGuard([&] {
+        if(painting) host->setUpdatesEnabled(true);
+        spdlog::info("Dock restore took {} ms",restoreClock.elapsed());
+    });
+    if(studio2::initial::finish(m_cfg.edgeSplitter,m_cfg.innerMainWindow,*m_cfg.dockWidgets,
+        state,edgeColumnMeta,edgeColStates,savedSplitterSizes,closedDocks) && floatingGeo.isEmpty()) {
+        m_closedDockNames.clear();
+        for(const auto &name:closedDocks) if(m_cfg.dockWidgets->contains(name)) m_closedDockNames.insert(name);
+        return true;
+    }
     m_closedDockNames.clear();
     for (const auto& name : closedDocks)
         if (m_cfg.dockWidgets->contains(name)) m_closedDockNames.insert(name);
@@ -337,8 +358,8 @@ bool DockLayoutManager::applyState(const QByteArray& state,
     if (sb) sb->hide();
 
     // ── Step 1: Destroy old edge columns ─────────────────────────────
+    QList<QMainWindow*> oldEdgeCols;
     if (m_cfg.edgeSplitter) {
-        QList<QMainWindow*> oldEdgeCols;
         for (int i = 0; i < m_cfg.edgeSplitter->count(); ++i) {
             auto* mw = qobject_cast<QMainWindow*>(m_cfg.edgeSplitter->widget(i));
             if (mw && mw != m_cfg.innerMainWindow)
@@ -349,12 +370,10 @@ bool DockLayoutManager::applyState(const QByteArray& state,
                 if (m_cfg.dockWidgets->value(dock->objectName()) != dock) continue;
                 if (dock->isFloating()) dock->setFloating(false);
                 mw->removeDockWidget(dock);
-                dock->setParent(m_cfg.hostWidget);
                 dock->hide();
             }
             mw->hide();
             mw->setParent(nullptr);
-            delete mw;
         }
     }
 
@@ -430,6 +449,7 @@ bool DockLayoutManager::applyState(const QByteArray& state,
     // restoreState() looks up docks under the QMainWindow being restored.
     // A dock left under the outer workspace is invisible to that lookup,
     // and showing it later would put it on top of the new layout.
+    spdlog::debug("Dock hosts prepared at {} ms",restoreClock.elapsed());
     auto* inner = m_cfg.innerMainWindow;
     for (auto it = m_cfg.dockWidgets->cbegin(); it != m_cfg.dockWidgets->cend(); ++it) {
         QDockWidget* dock = it.value();
@@ -439,7 +459,6 @@ bool DockLayoutManager::applyState(const QByteArray& state,
             if (hosted) {
                 if (dock->isFloating()) dock->setFloating(false);
                 inner->removeDockWidget(dock);
-                dock->setParent(m_cfg.hostWidget);
                 dock->hide();
             }
         } else if (!hosted) {
@@ -447,6 +466,20 @@ bool DockLayoutManager::applyState(const QByteArray& state,
         }
     }
 
+    for(auto &info:edgeColInfos)
+        for(auto *dock:info.docks)
+        {
+            const auto start=restoreClock.elapsed();
+            info.mw->addDockWidget(Qt::TopDockWidgetArea,dock);
+            spdlog::info("Dock attach {} took {} ms",dock->objectName().toStdString(),restoreClock.elapsed()-start);
+        }
+    for(auto *old:oldEdgeCols) {
+        // Unexpected UI extensions must survive a restore too.
+        for(auto *dock:old->findChildren<QDockWidget*>())
+            if(m_cfg.dockWidgets->value(dock->objectName())==dock)
+                inner->addDockWidget(Qt::TopDockWidgetArea,dock);
+        delete old;
+    }
     // ── Step 4: Apply splitter sizes ─────────────────────────────────
     if (m_cfg.hostWidget && m_cfg.hostWidget->layout())
         m_cfg.hostWidget->layout()->activate();
@@ -476,7 +509,9 @@ bool DockLayoutManager::applyState(const QByteArray& state,
     // events mid-layout, which contributed to the dock-animation crash
     // class.  This narrower flush still propagates the splitter sizes
     // but does not run user code from arbitrary other event handlers.
+    spdlog::info("Dock geometry prepared at {} ms",restoreClock.elapsed());
     QApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+    spdlog::info("Dock layout requests flushed at {} ms",restoreClock.elapsed());
 
     // ── Step 5: Restore inner MW dock layout ─────────────────────────
     const bool ok = restoreWindowState(inner, state);
@@ -491,7 +526,6 @@ bool DockLayoutManager::applyState(const QByteArray& state,
     // ── Step 6: Move docks into edge columns and restore their state ─
     for (auto& info : edgeColInfos) {
         for (auto* dock : info.docks) {
-            info.mw->addDockWidget(Qt::TopDockWidgetArea, dock);
             dock->setVisible(!m_closedDockNames.contains(dock->objectName()));
         }
 

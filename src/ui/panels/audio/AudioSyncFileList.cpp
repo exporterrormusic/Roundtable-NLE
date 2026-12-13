@@ -706,6 +706,12 @@ void AudioSync::refreshTranscribeFileList()
     m_transcribeWaveforms.clear();
     m_transcribePlayBtns.clear();
     m_transcribeTimeLabels.clear();
+    if (m_audioFileList && m_audioFileList->objectName() == "SharedRecordings") {
+        QSignalBlocker guard(m_transcribeFileList);
+        for (const auto& path : session().audioPaths)
+            m_transcribeFileList->addItem(QString::fromStdString(path));
+        return;
+    }
 
     const auto& tc = Theme::colors();
     const auto _rad = QString::number(Theme::metrics().radiusSm);

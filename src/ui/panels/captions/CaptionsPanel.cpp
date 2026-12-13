@@ -1415,7 +1415,11 @@ void CaptionsPanel::onTranscribe()
  if (!m_transcriber) {
  m_transcriber = std::make_shared<Transcriber>();
  m_transcriber->setModelsDirectory(
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+ (rt::findProjectRoot() + "/models").toStdString());
+#else
  (rt::userDataDir() + "/models").toStdString());
+#endif
  }
 
  m_transcribing = true;
@@ -1457,7 +1461,11 @@ void CaptionsPanel::onTranscribe()
  bool transcriptionCancelled = false;
  if (!tr->isModelLoaded()) {
  report(-1, "Loading model\xE2\x80\xA6");
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+ if (!tr->loadModel(WhisperModelSize::Small))
+#else
  if (!tr->loadModel(kDefaultWhisperModel))
+#endif
  transcriptionError = QString::fromStdString(tr->lastError());
  }
  if (stop.stop_requested())

@@ -103,7 +103,8 @@ void Theme::apply()
     app->setPalette(palette());
 
     // ── Stylesheet ──────────────────────────────────────────────────────
-    app->setStyleSheet(stylesheet());
+    const auto nextSheet=stylesheet();
+    if(app->styleSheet()!=nextSheet) app->setStyleSheet(nextSheet);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

@@ -422,7 +422,11 @@ void AudioSync::selectDefaultWhisperModel()
 {
     if (!m_modelCombo) return;
     const QSignalBlocker blocker(m_modelCombo);
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    const QString modelId = QString::fromUtf8(whisperModelName(WhisperModelSize::Small));
+#else
     const QString modelId = QString::fromUtf8(whisperModelName(kDefaultWhisperModel));
+#endif
     const int index = m_modelCombo->findData(modelId);
     if (index >= 0)
         m_modelCombo->setCurrentIndex(index);

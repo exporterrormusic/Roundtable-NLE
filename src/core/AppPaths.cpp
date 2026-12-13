@@ -64,6 +64,9 @@ fs::path environmentRoot()
 
 fs::path resolveRoot()
 {
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+    return executableDirectory();
+#else
     if (auto root = environmentRoot(); !root.empty()) return root;
 
     const fs::path exeDir = executableDirectory();
@@ -86,8 +89,8 @@ fs::path resolveRoot()
     std::error_code error;
     const fs::path current = fs::current_path(error);
     return error ? fs::path(".") : current;
+#endif
 }
-
 } // namespace
 
 const fs::path& root()
@@ -111,7 +114,11 @@ std::string relocatedToolPath(std::string_view compiledPath)
         const std::string relative(compiledPath.substr(sourceDir.size() + 1));
         const fs::path candidate = root() / utf8ToPath(relative);
         std::error_code error;
+#ifdef ROUNDTABLE_PORTABLE_EDITOR
+        return pathToUtf8(candidate.lexically_normal());
+#else
         if (fs::exists(candidate, error)) return pathToUtf8(candidate.lexically_normal());
+#endif
     }
 #endif
     return std::string(compiledPath);
