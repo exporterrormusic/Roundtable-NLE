@@ -19,8 +19,8 @@
 #include "ShortcutManager.h"
 
 #include <QApplication>
-#include <QPainter>
-#include <QPixmap>
+#include "ToolCursors.h"
+#include <QKeyEvent>
 #include <QCursor>
 
 #include <spdlog/spdlog.h>
@@ -42,14 +42,8 @@ void TimelinePanel::setShortcutManager(ShortcutManager* shortcuts)
 void TimelinePanel::setActiveTool(EditTool tool)
 {
     m_activeTool = tool;
-    updateCursorForTool();
-
-    // Clear razor hover line when switching away from Razor
-    if (tool != EditTool::Razor) {
-        for (auto tw : m_trackWidgets)
-            tw->setRazorTick(-1);
-    }
-
+    clearToolHover();
+    updateCursorForTool(QApplication::keyboardModifiers());
     emit toolChanged(tool);
 }
 
@@ -181,65 +175,91 @@ std::unique_ptr<Command> TimelinePanel::makePasteCommand(int64_t playhead)
     return EditOperations::paste(*m_timeline, m_clipboard, playhead);
 }
 
+void TimelinePanel::duplicateSelectedClips()
+{
+    if (!m_timeline || !m_commandStack) return;
+    if (!executeTimelineEditBuiltLive(m_commandStack, m_timeline, "Duplicate Clips",
+            [&] { return EditOperations::duplicateSelection(*m_timeline, m_selection); })) return;
+    refreshTrackContents();
+    setPlayheadPosition(m_timeline->playheadPosition());
+    emit contentChanged();
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  Cursor and shortcut wiring
 // ═════════════════════════════════════════════════════════════════════════════
 
-void TimelinePanel::updateCursorForTool()
+void TimelinePanel::updateCursorModifiers(const QKeyEvent& event)
 {
-    // Remove any global override from previous tool
-    while (QApplication::overrideCursor()) QApplication::restoreOverrideCursor();
+    // A held modifier can change the next click without a mouse move.
+    Qt::KeyboardModifier flag;
+    switch (event.key()) {
+    case Qt::Key_Alt: flag = Qt::AltModifier; break;
+    case Qt::Key_Shift: flag = Qt::ShiftModifier; break;
+    case Qt::Key_Control: flag = Qt::ControlModifier; break;
+    default: return;
+    }
+    if (event.isAutoRepeat()) return;
+    auto mods = event.modifiers();
+    mods.setFlag(flag, event.type() == QEvent::KeyPress);
+    updateCursorForTool(mods);
+}
 
-    switch (m_activeTool)
-    {
-    case EditTool::Selection:
-        setCursor(Qt::ArrowCursor);
-        break;
-    case EditTool::Razor:
-        setCursor(Qt::CrossCursor);
-        break;
-    case EditTool::Rolling:
-    case EditTool::Ripple:
-        setCursor(Qt::SplitHCursor);
-        break;
-    case EditTool::Slip:
-    case EditTool::Slide:
-        setCursor(Qt::SizeHorCursor);
-        break;
-    case EditTool::Text:
-        setCursor(Qt::IBeamCursor);
-        break;
-    case EditTool::PenMask:
-    case EditTool::EllipseMask:
-    case EditTool::RectangleMask:
-        setCursor(Qt::CrossCursor);
-        break;
-    case EditTool::Eyedropper:
-        setCursor(Qt::CrossCursor);
-        break;
-    case EditTool::Zoom:
-    {
-        // Custom magnifying glass cursor — use global override so all
-        // child widgets (track headers, content area, scroll viewport)
-        // show it regardless of their own cursor settings.
-        QPixmap pm(24, 24);
-        pm.fill(Qt::transparent);
-        QPainter p(&pm);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setPen(QPen(Qt::white, 1.8));
-        p.setBrush(Qt::NoBrush);
-        p.drawEllipse(QPointF(9, 9), 7, 7);
-        p.setPen(QPen(Qt::white, 2.5));
-        p.drawLine(QPointF(14.5, 14.5), QPointF(21, 21));
-        p.setPen(QPen(Qt::white, 1.4));
-        p.drawLine(QPointF(6, 9), QPointF(12, 9));
-        p.drawLine(QPointF(9, 6), QPointF(9, 12));
-        p.end();
-        setCursor(QCursor(pm, 9, 9));
-        QApplication::setOverrideCursor(QCursor(pm, 9, 9));
-        break;
-    }
-    }
+void TimelinePanel::updateCursorForTool(Qt::KeyboardModifiers mods)
+{
+    using enum ToolCursors::Kind;
+    auto art = [this](ToolCursors::Kind kind) {
+        return ToolCursors::get(kind, devicePixelRatioF());
+    };
+
+    auto resolve = [&]() -> QCursor {
+        // Keep the chosen edge while dragging past the original cut.
+        switch (m_dragMode) {
+        case DragMode::ClipTrimHead: return art(m_activeTool == EditTool::Ripple ? RippleIn : TrimIn);
+        case DragMode::ClipTrimTail: return art(m_activeTool == EditTool::Ripple ? RippleOut : TrimOut);
+        case DragMode::ClipMove:
+            return mods & Qt::AltModifier ? art(Copy) : QCursor(Qt::ArrowCursor);
+        case DragMode::TransitionTrim: case DragMode::TransitionHandle:
+        case DragMode::PendingClipClick: return cursor();
+        default: break;
+        }
+
+        switch (m_activeTool) {
+        case EditTool::Selection:
+            if (m_timeline && m_toolHoverPos && m_dragMode == DragMode::None)
+                return selectionCursor(*m_toolHoverPos, mods);
+            return Qt::ArrowCursor;
+        case EditTool::Razor:
+            updateRazorHover();
+            return art(Razor);
+        case EditTool::Rolling: return art(Roll);
+        case EditTool::Ripple:
+            if (m_timeline && m_toolHoverPos) {
+                if (auto ref = hitTestClip(*m_toolHoverPos)) {
+                    const auto* track = m_timeline->track(ref->trackIndex);
+                    const size_t index = track->findClipIndexById(ref->clipId);
+                    if (index < track->clipCount() &&
+                        rippleTail(*track->clip(index), m_toolHoverPos->x() - headerWidth()))
+                        return art(RippleOut);
+                }
+            }
+            return art(RippleIn);
+        case EditTool::Slip: return art(Slip);
+        case EditTool::Slide: return art(Slide);
+        case EditTool::Text: return Qt::IBeamCursor;
+        case EditTool::Zoom: return art(mods & Qt::AltModifier ? ZoomOut : ZoomIn);
+        case EditTool::PenMask: return art(Pen);
+        case EditTool::EllipseMask: return art(Ellipse);
+        case EditTool::RectangleMask: return art(Rectangle);
+        case EditTool::Eyedropper: return art(Eyedropper);
+        }
+        return Qt::ArrowCursor;
+    };
+
+    // Never push or pop app-wide wait, scrub or monitor cursors here.
+    const QCursor next = resolve();
+    if (cursor() != next || !testAttribute(Qt::WA_SetCursor))
+        setCursor(next);
 }
 
 void TimelinePanel::wireShortcuts()
@@ -326,18 +346,7 @@ void TimelinePanel::wireShortcuts()
     });
 
     // ── Duplicate: paste in-place offset ──────────────────────────────
-    m_shortcuts->setActionCallback(ShortcutManager::kDuplicate, [this]() {
-        if (!m_timeline || !m_commandStack) return;
-        auto cmd = EditOperations::duplicateSelection(*m_timeline, m_selection);
-        if (cmd) {
-            m_commandStack->execute(std::move(cmd));
-            refreshTrackContents();
-            // Sync playhead from the model (the command moves it to end
-            // of duplicated content as part of its undoable state).
-            setPlayheadPosition(m_timeline->playheadPosition());
-            emit contentChanged();
-        }
-    });
+    m_shortcuts->setActionCallback(ShortcutManager::kDuplicate, [this]() { duplicateSelectedClips(); });
 
     // ── Select All ────────────────────────────────────────────────────
     m_shortcuts->setActionCallback(ShortcutManager::kSelectAll, [this]() {

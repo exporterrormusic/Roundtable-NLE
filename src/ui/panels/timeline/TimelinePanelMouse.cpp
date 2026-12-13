@@ -181,6 +181,8 @@ void TimelinePanel::mousePressEvent(QMouseEvent* event)
 
     QPointF pos = event->position();
     m_dragStart = pos;
+    m_toolHoverPos = pos;
+    updateCursorForTool(event->modifiers());
 
     switch (m_activeTool)
     {
@@ -260,77 +262,30 @@ void TimelinePanel::pressWithRazorTool(QMouseEvent* event, QPointF pos)
 
 void TimelinePanel::pressWithSelectionTool(QMouseEvent* event, QPointF pos)
 {
-    // ── Check for transition-edge drag FIRST ───────────────────────
-    {
-        double px = pos.x() - headerWidth();
-        size_t ti = hitTestTrack(pos.y());
-        if (ti < m_timeline->trackCount()) {
-            Track* track = m_timeline->track(ti);
-            constexpr double kHandleThreshold = 8.0;  // pixels
-            for (size_t trI = 0;
-                 !track->isLocked() && trI < track->transitionCount();
-                 ++trI) {
-                const Transition* trans = track->transition(trI);
-                if (!trans) continue;
-                int64_t tStart, tEnd;
-                trans->getRange(tStart, tEnd);
-                double pxStart = m_layoutEngine.timeToPixelX(tStart);
-                double pxEnd   = m_layoutEngine.timeToPixelX(tEnd);
-
-                // Determine which edges are draggable
-                bool canDragStart = (trans->rightClipId == 0)    // fade-out: start edge
-                                 || (trans->leftClipId != 0 && trans->rightClipId != 0); // cross-dissolve
-                bool canDragEnd   = (trans->leftClipId == 0)     // fade-in: end edge
-                                 || (trans->leftClipId != 0 && trans->rightClipId != 0); // cross-dissolve
-
-                if (canDragStart && std::abs(px - pxStart) < kHandleThreshold) {
-                    m_dragMode = DragMode::TransitionTrim;
-                    m_dragTool = TimelineTransitionTool::edge(
-                        *this, ti, trI, trans->duration);
-                    // Re-select the grabbed transition (press-start
-                    // cleared it) so the indicator follows the click
-                    // to this transition instead of staying stuck.
-                    m_selection.clear();
-                    if (m_gapSelection.active) {
-                        m_gapSelection.active = false;
-                        for (size_t w = 0; w < m_trackWidgets.size(); ++w)
-                            m_trackWidgets[w]->setGapHighlight(-1, -1);
-                    }
-                    m_selectedTransitionTrack = ti;
-                    m_selectedTransitionIndex = trI;
-                    emit selectionChanged();
-                    event->accept();
-                    return;
-                }
-                if (canDragEnd && std::abs(px - pxEnd) < kHandleThreshold) {
-                    m_dragMode = DragMode::TransitionTrim;
-                    m_dragTool = TimelineTransitionTool::edge(
-                        *this, ti, trI, trans->duration);
-                    // Re-select the grabbed transition (press-start
-                    // cleared it) so the indicator follows the click
-                    // to this transition instead of staying stuck.
-                    m_selection.clear();
-                    if (m_gapSelection.active) {
-                        m_gapSelection.active = false;
-                        for (size_t w = 0; w < m_trackWidgets.size(); ++w)
-                            m_trackWidgets[w]->setGapHighlight(-1, -1);
-                    }
-                    m_selectedTransitionTrack = ti;
-                    m_selectedTransitionIndex = trI;
-                    emit selectionChanged();
-                    event->accept();
-                    return;
-                }
-            }
+    auto grabTransitionEdge = [&](size_t ti, double px, double tolerance) {
+        const auto hit = hitTestTransitionEdge(ti, px, tolerance);
+        if (!hit) return false;
+        const auto* trans = m_timeline->track(ti)->transition(hit->index);
+        m_dragMode = DragMode::TransitionTrim;
+        m_dragTool = TimelineTransitionTool::edge(*this, ti, hit->index, trans->duration);
+        m_selection.clear();
+        if (m_gapSelection.active) {
+            m_gapSelection.active = false;
+            for (auto tw : m_trackWidgets) tw->setGapHighlight(-1, -1);
         }
-    }
+        m_selectedTransitionTrack = ti;
+        m_selectedTransitionIndex = hit->index;
+        emit selectionChanged();
+        event->accept();
+        return true;
+    };
+    if (grabTransitionEdge(hitTestTrack(pos.y()), pos.x() - headerWidth(), 8.0)) return;
 
     // ── Transition handle (top inner corner, edge without a transition) ──
     // The press selects that edge exactly like an edge click, so a plain
     // click still primes Ctrl+T. Dragging inward past a small deadzone adds
     // the default transition and sizes it live (TimelineTransitionTool).
-    if (!(event->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier
-                                | Qt::AltModifier))) {
+    if (canGrabTransitionHandle(event->modifiers())) {
         if (const auto handle = hitTestTransitionHandle(pos)) {
             Track* track = m_timeline->track(handle->trackIndex);
             const size_t idx = track->findClipIndexById(handle->clipId);
@@ -555,48 +510,8 @@ void TimelinePanel::pressWithSelectionTool(QMouseEvent* event, QPointF pos)
                                         : EditPointSide::TailOnly;
                     }
 
-                    // ── Transition-handle priority ──────────────────
-                    // If the click is also within range of a
-                    // transition handle on this track, let the
-                    // transition trim take precedence over the clip
-                    // edge trim (the dedicated transition-handle
-                    // check above already covers this for the
-                    // primary hit, but as a safety net re-check here
-                    // in case the first pass missed the handle due
-                    // to a track-boundary or rounding edge case).
-                    {
-                        constexpr double kTransHandleFb = 10.0;
-                        for (size_t trI = 0; trI < hitTrack->transitionCount(); ++trI) {
-                            const Transition* trans = hitTrack->transition(trI);
-                            if (!trans) continue;
-                            int64_t tStart, tEnd;
-                            trans->getRange(tStart, tEnd);
-                            double pxS = m_layoutEngine.timeToPixelX(tStart);
-                            double pxE = m_layoutEngine.timeToPixelX(tEnd);
-                            bool canDragS = (trans->rightClipId == 0)
-                                         || (trans->leftClipId != 0 && trans->rightClipId != 0);
-                            bool canDragE = (trans->leftClipId == 0)
-                                         || (trans->leftClipId != 0 && trans->rightClipId != 0);
-                            bool nearStart = canDragS && std::abs(pxLocal - pxS) < kTransHandleFb;
-                            bool nearEnd   = canDragE && std::abs(pxLocal - pxE) < kTransHandleFb;
-                            if (nearStart || nearEnd) {
-                                m_dragMode = DragMode::TransitionTrim;
-                                m_dragTool = TimelineTransitionTool::edge(
-                                    *this, hitRef->trackIndex, trI, trans->duration);
-                                m_selection.clear();
-                                if (m_gapSelection.active) {
-                                    m_gapSelection.active = false;
-                                    for (size_t w = 0; w < m_trackWidgets.size(); ++w)
-                                        m_trackWidgets[w]->setGapHighlight(-1, -1);
-                                }
-                                m_selectedTransitionTrack = hitRef->trackIndex;
-                                m_selectedTransitionIndex = trI;
-                                emit selectionChanged();
-                                event->accept();
-                                return;
-                            }
-                        }
-                    }
+                    // Preserve the wider fallback only in an edge grab zone.
+                    if (grabTransitionEdge(hitRef->trackIndex, pxLocal, 10.0)) return;
 
                     // Locate the chosen clip's owning track index.
                     // Always the same as the hit clip's track since
@@ -1006,17 +921,9 @@ void TimelinePanel::pressWithRippleTool(QMouseEvent* event, QPointF pos)
             m_dragOriginalIn = clip->timelineIn();
             m_dragOriginalDuration = clip->duration();
 
-            double px = pos.x() - headerWidth();
-            double clipLeft  = m_layoutEngine.timeToPixelX(clip->timelineIn());
-            double clipRight = m_layoutEngine.timeToPixelX(clip->timelineOut());
+            m_dragMode = rippleTail(*clip, pos.x() - headerWidth())
+                ? DragMode::ClipTrimTail : DragMode::ClipTrimHead;
 
-            const double kEdgeThreshold = edgeGrabPx(clipRight - clipLeft);
-            if (std::abs(px - clipRight) < kEdgeThreshold)
-                m_dragMode = DragMode::ClipTrimTail;
-            else
-                m_dragMode = DragMode::ClipTrimHead;
-
-            // Wrap all ripple-trim commands into a single undo step.
             if (m_commandStack && (m_dragMode == DragMode::ClipTrimTail
                                    || m_dragMode == DragMode::ClipTrimHead))
                 m_commandStack->beginMacro("Ripple trim clip");

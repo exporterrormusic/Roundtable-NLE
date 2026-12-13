@@ -30,6 +30,7 @@
 #include <QVector>
 #include <QStringList>
 #include <QIcon>
+#include <QImage>
 
 #include <atomic>
 
@@ -47,6 +48,7 @@ class QTreeView;
 class QFileSystemModel;
 class QStackedWidget;
 class QListWidget;
+class QMenu;
 class QListWidgetItem;
 class QGridLayout;
 class QScrollArea;
@@ -83,6 +85,8 @@ struct ProjectInfo
     double    fps{30.0};
     bool      isCurrent{false};
     QString   show;        ///< associated show (for the Assign-to-Show checkmark)
+    bool      isExternal{false};
+    bool      isFlat{false};
 };
 
 /// Project manager panel — create, open, and manage projects.
@@ -97,8 +101,8 @@ public:
     // ── Public API (called by MainWindow) ───────────────────────────────
 
     void setProjects(const QVector<ProjectInfo>& projects);
-    void setCurrentProjectName(const QString& name);
-    void setRecentProjects(const QStringList& paths);
+    void setCurrentProjectName(const QString& name, const QString& filePath = {});
+    void finishProjectCreation(const QString& saveDir);
     void setProjectsDirectory(const QString& dir);
 
     /// Provide the list of known shows for the right-click "Assign to Show"
@@ -106,7 +110,7 @@ public:
     void setKnownShows(const QStringList& shows);
 
     /// Look up the full file path for a project by name.
-    /// Returns an empty string if the project is not in the current list.
+    /// Returns empty for missing or ambiguous names. Row actions use the path.
     [[nodiscard]] QString projectFilePath(const QString& name) const;
 
     // ── Custom-template accessors (read when tmpl == Custom) ────────────
@@ -124,31 +128,37 @@ public:
     [[nodiscard]] QPushButton* saveButton()     const noexcept { return m_saveBtn; }
 
     /// Set a thumbnail for a project by copying a user-selected image.
-    void setThumbnailForProject(const QString& projectName);
+    void setThumbnailForProject(const QString& projectName, const QString& filePath = {});
 
     /// Remove the thumbnail for a project, resetting it to the placeholder.
-    void removeThumbnailForProject(const QString& projectName);
+    void removeThumbnailForProject(const QString& projectName, const QString& filePath = {});
 
     /// Set a thumbnail from raw BGRA pixel data (used by auto-capture on save).
     void setThumbnailFromPixels(const QString& projectName, const uint8_t* bgra,
-                                uint32_t width, uint32_t height);
+                                uint32_t width, uint32_t height, const QString& filePath = {});
 
     /// Set a thumbnail from a QImage (used by viewport grab).
-    void setThumbnailFromImage(const QString& projectName, const QImage& image);
+    void setThumbnailFromImage(const QString& projectName, const QImage& image,
+                               const QString& filePath = {});
+    /// Read the managed sidecar first. Legacy images are display-only.
+    [[nodiscard]] static QImage readThumbnail(const QString& filePath);
+    [[nodiscard]] static bool isProjectThumbnail(const QString& imagePath);
 
 signals:
     void createProject(const QString& name, uint32_t resW, uint32_t resH,
                        double fps, const QString& saveDir);
-    void openProject(const QString& name);
+    void openProject(const QString& name, const QString& filePath = {});
     void deleteProject(const QString& name, const QString& filePath);
-    void renameProject(const QString& oldName, const QString& newName);
-    void duplicateProject(const QString& name);
+    void renameProject(const QString& oldName, const QString& newName, const QString& filePath = {});
+    void duplicateProject(const QString& name, const QString& filePath = {});
+    void moveProjectToFolder(const QString& filePath);
+    void restoreProjectRequested();
     void openFromFile();
     void openFilePath(const QString& filePath);          // from inline file browser
     void saveRequested();
     void openRecentProject(const QString& filePath);
-    void revealInExplorer(const QString& name);
-    void exportProject(const QString& name, const QString& dstPath);
+    void revealInExplorer(const QString& name, const QString& filePath = {});
+    void exportProject(const QString& name, const QString& dstPath, const QString& filePath = {});
     void projectsDirChanged(const QString& newDir);
     /// Assign (or clear, when show is empty) a project's show.
     void assignProjectToShow(const QString& name, const QString& filePath,
@@ -181,13 +191,17 @@ private:
     void updateSummaryLabels();
     void syncARfromResolution();
     QString selectedProjectName() const;
+    QString selectedProjectFilePath() const;
+    void promptRename(const QString& name, const QString& filePath);
+    void addProjectActions(QMenu& menu, const QString& name, const QString& path,
+                           bool external, bool flat);
     void showContextMenu(const QPoint& pos);
     void showOpenListContextMenu(const QPoint& pos);
     void updateActionButtons();
     void applyResponsiveLayout();
     void applyNewPanelResponsiveLayout();
     void populateOpenList();
-    QString thumbnailPathForProject(const QString& projectName) const;
+    QString thumbnailPathForProject(const QString& projectName, const QString& filePath) const;
     void rebuildRecentPathButtons();
     void addRecentSaveLocation(const QString& path);
 
@@ -196,9 +210,9 @@ private:
 
     // ── Data ────────────────────────────────────────────────────────────
     QVector<ProjectInfo> m_allProjects;
-    QStringList          m_recentPaths;
     QStringList          m_recentSaveLocations;
     QString              m_currentProjectName;
+    QString              m_currentProjectPath;
     QStringList          m_knownShows;
     QString              m_searchFilter;
     QString              m_projectsDir;
@@ -306,6 +320,7 @@ private:
     QPushButton* m_openActionBtn{nullptr};
     QPushButton* m_dupeActionBtn{nullptr};
     QPushButton* m_renameActionBtn{nullptr};
-    QPushButton* m_deleteActionBtn{nullptr};};
+    QPushButton* m_deleteActionBtn{nullptr};
+};
 
 } // namespace rt

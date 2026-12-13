@@ -89,6 +89,9 @@ struct Script
     /// Parse from JSON format.
     static Script fromJson(const std::string& jsonStr);
 
+    /// Parse embedded text without interpreting it as a path.
+    static Script fromContent(const std::string& content);
+
     /// Auto-detect format and parse.
     static Script load(const std::string& pathOrContent);
 };
@@ -204,6 +207,7 @@ public:
 
 private:
     Script m_script;
+    std::vector<std::string> m_dialogue;
     float  m_threshold{0.4f};
 };
 

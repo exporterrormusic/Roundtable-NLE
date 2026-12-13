@@ -21,7 +21,6 @@
 #include <QParallelAnimationGroup>
 #include <QPropertyAnimation>
 #include <QPushButton>
-#include <QSet>
 #include <QPixmap>
 #include <QScrollArea>
 #include <QStackedWidget>
@@ -174,14 +173,7 @@ void ProjectPanel::onCreateClicked()
                 QString("The save location does not exist:\n%1\n\n"
                         "Create this folder?").arg(saveDir),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
-            if (reply == QMessageBox::No)
-                return;
-            if (!dir.mkpath(".")) {
-                QMessageBox::warning(this, "Cannot Create Directory",
-                    "Failed to create the save location folder.\n"
-                    "Please choose a different location.");
-                return;
-            }
+            if (reply != QMessageBox::Yes) return;
         }
     }
 
@@ -189,10 +181,13 @@ void ProjectPanel::onCreateClicked()
     uint32_t resH = customResHeight();
     double fps = customFps();
 
+    emit createProject(name, resW, resH, fps, saveDir);
+}
+
+void ProjectPanel::finishProjectCreation(const QString& saveDir)
+{
     if (!saveDir.isEmpty())
         addRecentSaveLocation(saveDir);
-
-    emit createProject(name, resW, resH, fps, saveDir);
     m_nameInput->clear();
     hideSidePanel();
 }
@@ -243,41 +238,14 @@ void ProjectPanel::populateOpenList()
     constexpr int kThumbW = 160;
     constexpr int kThumbH = 100;
 
-    QDir dir(m_projectsDir);
-    QStringList filters;
-    filters << "*.rtp";
-
-    QFileInfoList files;
-    for (const auto& subDir : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        QDir sub(subDir.absoluteFilePath());
-        files.append(sub.entryInfoList(filters, QDir::Files, QDir::Time));
-    }
-
-    QSet<QString> seen;
-    for (const auto& fi : files)
-        seen.insert(QFileInfo(fi.absoluteFilePath()).absoluteFilePath().toLower());
-
-    const QString projDirPrefix = QDir::toNativeSeparators(m_projectsDir).toLower();
-    for (const auto& rp : m_recentPaths) {
-        QFileInfo rfi(rp);
-        QString normPath = rfi.absoluteFilePath().toLower();
-        if (seen.contains(normPath)) continue;
-        if (rfi.exists() && rfi.fileName().endsWith(".rtp", Qt::CaseInsensitive)) {
-            if (normPath.startsWith(projDirPrefix))
-                continue;
-            files.append(rfi);
-            seen.insert(normPath);
-        }
-    }
-
-    std::sort(files.begin(), files.end(),
-              [](const QFileInfo& a, const QFileInfo& b) {
-                  return a.lastModified() > b.lastModified();
-              });
-
-    for (const QFileInfo& fi : files) {
-        if (fi.fileName().endsWith(".autosave", Qt::CaseInsensitive))
-            continue;
+    // The controller already resolved aliases, filtered recovery copies and
+    // classified external projects. Use that same list in both views.
+    auto files = m_allProjects;
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+        return a.lastModified > b.lastModified;
+    });
+    for (const auto& info : files) {
+        if (info.filePath.isEmpty()) continue;
 
         auto* itemWidget = new QWidget;
         auto* hlay = new QHBoxLayout(itemWidget);
@@ -288,10 +256,7 @@ void ProjectPanel::populateOpenList()
         thumbLabel->setFixedSize(kThumbW, kThumbH);
         thumbLabel->setAlignment(Qt::AlignCenter);
 
-        QString thumbPng = fi.absolutePath() + "/" + fi.completeBaseName() + ".png";
-        QString thumbJpg = fi.absolutePath() + "/" + fi.completeBaseName() + ".jpg";
-        QPixmap pix(thumbPng);
-        if (pix.isNull()) pix.load(thumbJpg);
+        const QPixmap pix = QPixmap::fromImage(readThumbnail(info.filePath));
 
         if (!pix.isNull()) {
             thumbLabel->setPixmap(pix.scaled(kThumbW, kThumbH,
@@ -319,7 +284,8 @@ void ProjectPanel::populateOpenList()
         infoLayout->setSpacing(4);
         infoLayout->setContentsMargins(0, 4, 0, 4);
 
-        auto* nameLabel = new QLabel(fi.completeBaseName());
+        auto* nameLabel = new QLabel(info.name);
+        nameLabel->setTextFormat(Qt::PlainText);
         nameLabel->setStyleSheet(QStringLiteral(
             "font-size: %1px; font-weight: 600; color: %2; background: transparent;")
             .arg(Theme::typography().sizeCaption)
@@ -327,14 +293,14 @@ void ProjectPanel::populateOpenList()
         nameLabel->setWordWrap(true);
         infoLayout->addWidget(nameLabel);
 
-        auto* dateLabel = new QLabel(formatDate(fi.lastModified()));
+        auto* dateLabel = new QLabel(formatDate(info.lastModified));
         dateLabel->setStyleSheet(QStringLiteral(
             "font-size: %1px; color: %2; background: transparent;")
             .arg(Theme::typography().sizeXs)
             .arg(Theme::rgb(c.textSecondary)));
         infoLayout->addWidget(dateLabel);
 
-        auto* sizeLabel = new QLabel(formatFileSize(fi.size()));
+        auto* sizeLabel = new QLabel(formatFileSize(info.fileSize));
         sizeLabel->setStyleSheet(QStringLiteral(
             "font-size: %1px; color: %2; background: transparent;")
             .arg(Theme::typography().sizeXs)
@@ -345,7 +311,11 @@ void ProjectPanel::populateOpenList()
         hlay->addLayout(infoLayout, 1);
 
         auto* listItem = new QListWidgetItem;
-        listItem->setData(Qt::UserRole, fi.absoluteFilePath());
+        listItem->setData(Qt::UserRole, info.filePath);
+        listItem->setData(Qt::UserRole + 1, info.name);
+        listItem->setData(Qt::UserRole + 3, info.isExternal);
+        listItem->setData(Qt::UserRole + 4, info.isFlat);
+        listItem->setToolTip(QDir::toNativeSeparators(info.filePath));
         listItem->setSizeHint(QSize(0, kThumbH + 12));
         m_openList->addItem(listItem);
         m_openList->setItemWidget(listItem, itemWidget);

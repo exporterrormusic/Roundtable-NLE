@@ -445,6 +445,8 @@ signals:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void enterEvent(QEnterEvent* event) override;
+    void leaveEvent(QEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
@@ -455,9 +457,6 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
-    /// Drop the application override cursor if we installed one.  Safe to
-    /// call repeatedly; keeps the override stack balanced.
-    void clearCursorOverride();
     void resizeInlineTextEditorToDocument();
     [[nodiscard]] QTextCursor inlineTextFormattingCursor() const;
     void finishInlineTextEdit(bool cancel);
@@ -466,7 +465,6 @@ private:
         collectInlineParagraphStyles() const;
     void notifyInlineTextSelectionFormat();
     [[nodiscard]] bool focusIsInInlineFormattingUi() const;
-    bool m_haveCursorOverride{false};
 
     /// Compute the frame draw-rect (where the frame appears in widget space).
     QRectF computeFrameRect() const;
@@ -576,20 +574,15 @@ private:
     /// Draw rule-of-thirds grid.
     void drawGrid(class QPainter& painter);
 
-    /// Set cursor on the native QWindow (which is on top and receives events).
+    /// Keep the overlay and the native surface under its transparent pixels in sync.
     void applyCursor(Qt::CursorShape shape);
     void applyCursor(const QCursor& cursor);
 
-    /// Build a Premiere-style curved-arrow rotation cursor.
-    static QCursor rotateCursor();
+    void applyToolCursor();
+    [[nodiscard]] Qt::CursorShape scaleCursor(int handle) const;
+    [[nodiscard]] bool canClosePenAt(const QPointF& widgetPos) const;
 
-    /// Build a pen cursor for add-point-on-edge feedback.
-    static QCursor penCursor();
-
-    /// Build a magnifying-glass zoom cursor matching Premiere Pro.
-    static QCursor zoomCursor();
-
-    VulkanViewport* m_vulkanVp{nullptr};
+    QPointer<VulkanViewport> m_vulkanVp;
 
     TransformOverlayInfo m_overlay;
     /// Outline-only sibling overlays for multi-selection. Updated by
@@ -636,7 +629,7 @@ private:
     bool     m_showGrid{false};
 
     // Active editing tool (uses uint8_t to avoid EditTool dependency)
-    uint8_t  m_editTool{0};  // 0=Selection, 6=Text, 8=Eyedropper, 9=Pen Mask, 10=Ellipse Mask, 11=Rectangle Mask
+    uint8_t  m_editTool{0};  // 0=Selection, 6=Text, 7=Zoom, 8=Eyedropper, 9=Pen Mask, 10=Ellipse Mask, 11=Rectangle Mask
 
     // In-place text editor (lazily created child widget shown over the
     // selected text layer's bounding box). Owned via Qt parent.

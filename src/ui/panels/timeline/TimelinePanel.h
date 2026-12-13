@@ -49,6 +49,7 @@ class TimelineTrackWidget;
 class AnimationVideoCache;
 class NLEScrollBar;
 class Track;
+class Clip;
 class CommandStack;
 class ShortcutManager;
 class GhostTrackOverlay;
@@ -166,6 +167,9 @@ public:
     /// Notify that zoom/scroll changed — repaints ruler, scrollbar, and tracks.
     void notifyZoomChanged();
 
+    /// Refresh the workspace chrome without rebuilding or resizing any track.
+    void refreshTimelineAppearance();
+
     /// Refresh all track widgets from the data model.
     void rebuildTracks();
 
@@ -230,10 +234,6 @@ public:
     /// then asynchronously rebuild it for all matching timeline clips.
     void refreshMediaWaveform(const std::filesystem::path& path);
 
-    /// Drop every cached timeline thumbnail for one replaced media path and
-    /// asynchronously decode the replacement bytes.
-    void refreshMediaThumbnail(const std::filesystem::path& path);
-
     /// Ensure a single divider track sits between the video and audio
     /// sections (Premiere-style). Mutates the timeline model; call before
     /// (re)building track widgets.
@@ -274,6 +274,7 @@ public:
 
     /// Set the active editing tool.
     void setActiveTool(EditTool tool);
+    void updateCursorModifiers(const QKeyEvent& event);
 
     /// Get the active editing tool.
     [[nodiscard]] EditTool activeTool() const noexcept { return m_activeTool; }
@@ -319,6 +320,7 @@ public:
     /// Build the appropriate paste command for the clipboard. Standalone
     /// transitions target the last clicked edit point; clips target playhead.
     [[nodiscard]] std::unique_ptr<Command> makePasteCommand(int64_t playhead);
+    void duplicateSelectedClips();
 
     /// Toggle snapping on/off.
     void setSnappingEnabled(bool enabled);
@@ -604,38 +606,26 @@ private:
     int64_t m_snapIndicatorTick{-1};   // -1 = hidden
 
     // Razor tool hover indicator
-    int64_t m_razorHoverTick{-1};
-    size_t  m_razorHoverTrack{SIZE_MAX};
+    QPointer<TimelineTrackWidget> m_razorHoverTrack;
+    size_t m_razorHoverClip{SIZE_MAX};
 
     // Linked selection: when true, clips on V+A tracks move together
     bool m_linkedSelectionEnabled{true};
     bool m_nestSequencesEnabled{false};
 
-    // Waveform peak cache: clipId → vector of peak amplitudes (0..1)
-    std::unordered_map<uint64_t, std::vector<float>> m_waveformPeaks;
-    // Path-based index — avoids re-decoding when a clip is split (new ID,
-    // same source file).  Waveform peaks cover the entire source file so
-    // they are identical for every clip that shares the same mediaPath.
-    std::unordered_map<std::string, std::vector<float>> m_waveformByPath;
+    friend struct TimelineMediaTestAccess;
+    struct WaveformSubscriber {
+        size_t track;
+        size_t clipIndex;
+        uint64_t clipId;
+    };
+    TimelineWaveformCache m_waveformPeaks;
+    std::unordered_map<std::string, TimelinePeaks> m_waveformByPath;
+    std::unordered_map<std::string, std::vector<WaveformSubscriber>> m_waveformSubscribers;
     std::unordered_set<std::string> m_pendingWaveformPaths;
     std::unordered_set<std::string> m_failedWaveformPaths;
     uint64_t m_waveformLoadGeneration{0};
     uint64_t m_waveformTaskOwner{0};
-
-    // Video thumbnail cache: clipId → first-frame thumbnail (QPixmap)
-    std::unordered_map<uint64_t, QPixmap> m_thumbnailCache;
-    // Same idea: path-based index for thumbnails.
-    std::unordered_map<std::string, QPixmap> m_thumbnailByPath;
-    // Negative cache: paths that failed to open or produced unusable format
-    // (e.g. YUV-only decode, missing file).  Prevents hundreds of repeated
-    // VideoDecoder::open() calls (~150ms each for HEVC/NVDEC) on every
-    // loadThumbnails() invocation.
-    std::unordered_set<std::string> m_failedThumbnailPaths;
-    // Thumbnails decode on background threads (mirrors the waveform path) so
-    // opening a project with many video clips doesn't freeze the UI thread.
-    std::unordered_set<std::string> m_pendingThumbnailPaths;
-    uint64_t m_thumbnailLoadGeneration{0};
-    uint64_t m_thumbnailTaskOwner{0};
 
     // Animation video cache (for Spine clip cached-vs-live color override)
     const AnimationVideoCache* m_animVideoCache{nullptr};
@@ -644,6 +634,7 @@ private:
 
     // Step 13: Editing state
     EditTool          m_activeTool{EditTool::Selection};
+    std::optional<QPointF> m_toolHoverPos;
     SelectionSet      m_selection;
     size_t            m_selectedTransitionTrack{SIZE_MAX};
     size_t            m_selectedTransitionIndex{SIZE_MAX};
@@ -805,18 +796,9 @@ private:
 
     /// Load waveform peaks for all audio clips.
     void loadWaveforms();
-    void queueWaveformLoad(const std::string& path, int audioStreamOrdinal,
-                           bool visible);
-    void applyWaveformPeaks(uint64_t generation,
-                            const std::string& key,
-                            std::vector<float> peaks);
-
-    /// Load video thumbnails for all video clips (decode runs on a background
-    /// thread; the resulting image is applied on the UI thread).
-    void loadThumbnails();
-    void queueThumbnailLoad(const std::string& path, bool visible);
-    void applyThumbnail(uint64_t generation, const std::string& path,
-                        const QImage& image);
+    void queueWaveformLoad(const std::string& key, const std::string& path,
+                           int audioStreamOrdinal, bool visible);
+    void applyWaveformPeaks(uint64_t generation, const std::string& key, TimelinePeaks peaks);
 
     // Step 13: Editing helpers
     void executeCommand(std::unique_ptr<Command> cmd);
@@ -827,7 +809,14 @@ private:
     /// so a video clip dragged into the audio section lands on the lowest video
     /// track instead of snapping back. SIZE_MAX if no hostable track exists.
     size_t clampTrackToHostTrack(int desiredIdx, const Track* like) const;
-    ClipEdge hitTestClipEdge(const QPointF& pos, const ClipRef& ref) const;
+    struct TransitionEdgeHit { size_t index; ClipEdge edge; };
+    [[nodiscard]] std::optional<TransitionEdgeHit>
+    hitTestTransitionEdge(size_t ti, double px, double tolerance) const;
+    [[nodiscard]] bool rippleTail(const Clip& clip, double px) const;
+    static bool canGrabTransitionHandle(Qt::KeyboardModifiers mods)
+    {
+        return !(mods & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier));
+    }
     /// Edge "halo" hit just OUTSIDE a clip on track `ti` at panel-local x
     /// `px` (header excluded): the clip whose nearest edge is within its
     /// grab zone.  Where the outside is a gap before another clip, the halo
@@ -841,7 +830,9 @@ private:
     [[nodiscard]] std::optional<TransitionHandleHit>
         hitTestTransitionHandle(const QPointF& pos) const;
     /// Show the hovered clip's transition handles (or hide them all).
-    void updateTransitionHandleHover(const QPointF& pos);
+    [[nodiscard]] QCursor selectionCursor(const QPointF& pos, Qt::KeyboardModifiers mods);
+    void updateRazorHover();
+    void clearToolHover();
 
     /// Premiere-style adaptive trim-handle grab width, in pixels.
     /// Bigger than the old fixed 6px so edges are easy to grab, but
@@ -859,7 +850,7 @@ private:
         double v = kBase < cap ? kBase : cap;
         return v < kMin ? kMin : v;
     }
-    void updateCursorForTool();
+    void updateCursorForTool(Qt::KeyboardModifiers mods);
     void wireShortcuts();
 
     /// Complete a header drag through the single atomic model reorder path.

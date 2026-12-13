@@ -3,6 +3,7 @@
  */
 
 #include "audio/AudioEngine.h"
+#include "audio/TimelineAudioMix.h"
 #include "audiofx/FxChain.h"
 #include "playback/AVSyncClock.h"
 #include "audio/TimeStretch.h"
@@ -20,17 +21,7 @@ namespace rt {
 
 namespace {
 
-inline void computePan(float pan, uint32_t channels, float& panL, float& panR)
-{
-    if (channels == 1) {
-        const float theta = (pan + 1.0f) * 0.25f * 3.14159265f;
-        panL = std::cos(theta);
-        panR = std::sin(theta);
-    } else {
-        panL = std::min(1.0f, 1.0f - pan);
-        panR = std::min(1.0f, 1.0f + pan);
-    }
-}
+using timeline_audio::computePan;
 
 AudioSourceView resolveAudioSourceView(const AudioTrackSource& src)
 {

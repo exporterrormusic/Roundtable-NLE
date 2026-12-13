@@ -240,6 +240,9 @@ file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS
     ${SHADER_DIR}/*.comp
 )
 
+# Files #included by the shaders above; not compiled on their own.
+file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS ${SHADER_DIR}/*.glsl)
+
 # Try to find glslc (from tools/shaderc/, Vulkan SDK, or system PATH)
 find_program(GLSLC_EXECUTABLE glslc
     HINTS ${CMAKE_SOURCE_DIR}/tools/shaderc
@@ -254,7 +257,7 @@ if(GLSLC_EXECUTABLE AND SHADER_SOURCES)
         add_custom_command(
             OUTPUT ${SPIRV_OUTPUT}
             COMMAND ${GLSLC_EXECUTABLE} ${SHADER} -o ${SPIRV_OUTPUT}
-            DEPENDS ${SHADER}
+            DEPENDS ${SHADER} ${SHADER_INCLUDES}
             COMMENT "Compiling shader: ${SHADER_NAME}"
         )
         list(APPEND SPIRV_OUTPUTS ${SPIRV_OUTPUT})
@@ -277,12 +280,8 @@ target_link_libraries(roundtable_project_tool PRIVATE roundtable_core)
 enable_testing()
 option(ROUNDTABLE_BUILD_TESTS "Build Roundtable unit/integration tests" OFF)
 if(ROUNDTABLE_BUILD_TESTS)
-    find_package(Qt6 QUIET COMPONENTS Test)
-    if(Qt6Test_FOUND)
-        add_subdirectory(tests)
-    else()
-        message(STATUS "Qt6::Test not found — skipping test targets")
-    endif()
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_subdirectory(tests)
 else()
     message(STATUS "ROUNDTABLE_BUILD_TESTS=OFF — skipping tests (pass -DROUNDTABLE_BUILD_TESTS=ON to enable)")
 endif()

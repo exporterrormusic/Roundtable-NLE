@@ -408,7 +408,10 @@ QWidget* ShotComposer::createShotsColumn()
             QString("Are you sure you want to delete '%1'?\nThis cannot be undone.").arg(name),
             QMessageBox::Yes | QMessageBox::No);
         if (reply != QMessageBox::Yes) return;
-        m_presetManager.remove(name.toStdString());
+        if (!m_presetManager.remove(name.toStdString())) {
+            showPresetSaveError(tr("The shot could not be deleted."));
+            return;
+        }
         m_currentShot = ShotPreset();
         m_selectedLayer = -1;
         m_shotNameEdit->clear();
@@ -484,7 +487,10 @@ QWidget* ShotComposer::createShotsColumn()
                 if (!ok || name.trimmed().isEmpty()) return;
                 isMove = true;
                 destShow = name.trimmed();
-                m_presetManager.addShow(destShow.toStdString());
+                if (!m_presetManager.addShow(destShow.toStdString())) {
+                    showPresetSaveError(tr("The show could not be added."));
+                    return;
+                }
             } else {
                 for (size_t i = 0; i < showActs.size(); ++i) {
                     if (chosen == showActs[i]) { isMove = true; destShow = allShows[static_cast<int>(i)]; break; }
@@ -502,14 +508,9 @@ QWidget* ShotComposer::createShotsColumn()
                     return;
                 }
                 preset->setShow(destShow.toStdString());
-                if (!m_presetManager.save(*preset)) {
+                if (!m_presetManager.saveRenamed(shotKey.toStdString(), *preset)) {
                     showPresetSaveError(tr("The shot could not be moved to the selected show."));
                     return;
-                }
-                if (!m_presetManager.remove(shotKey.toStdString())) {
-                    QMessageBox::warning(
-                        this, tr("Move Incomplete"),
-                        tr("The shot was saved in the new show, but its old copy could not be removed."));
                 }
                 if (curKey == shotKey.toStdString()) {
                     m_currentShot.setShow(destShow.toStdString());
@@ -540,7 +541,7 @@ QWidget* ShotComposer::createShotsColumn()
             if (!ok || dupeName.trimmed().isEmpty()) return;
             ShotPreset dupe = *preset;       // keeps the same show
             dupe.setName(dupeName.trimmed().toStdString());
-            if (!m_presetManager.save(dupe)) {
+            if (!m_presetManager.saveNew(dupe)) {
                 showPresetSaveError(tr("The duplicate shot could not be saved."));
                 return;
             }
@@ -565,14 +566,9 @@ QWidget* ShotComposer::createShotsColumn()
             if (!preset) return;
             ShotPreset renamed = *preset;    // keeps the same show
             renamed.setName(newNameStd);
-            if (!m_presetManager.save(renamed)) {
+            if (!m_presetManager.saveRenamed(shotKey.toStdString(), renamed)) {
                 showPresetSaveError(tr("The renamed shot could not be saved."));
                 return;
-            }
-            if (!m_presetManager.remove(shotKey.toStdString())) {
-                QMessageBox::warning(
-                    this, tr("Rename Incomplete"),
-                    tr("The renamed shot was saved, but its old copy could not be removed."));
             }
             setCurrentShot(renamed);
             refreshShotList();
@@ -585,7 +581,10 @@ QWidget* ShotComposer::createShotsColumn()
                 QString("Are you sure you want to delete '%1'?\nThis cannot be undone.").arg(shotName),
                 QMessageBox::Yes | QMessageBox::No);
             if (reply != QMessageBox::Yes) return;
-            m_presetManager.remove(shotKey.toStdString());
+            if (!m_presetManager.remove(shotKey.toStdString())) {
+                showPresetSaveError(tr("The shot could not be deleted."));
+                return;
+            }
             if (curKey == shotKey.toStdString()) {
                 m_currentShot = ShotPreset();
                 m_selectedLayer = -1;

@@ -77,11 +77,7 @@ QWidget* createProjectThumb(const ProjectInfo& info, QWidget* parent,
     // keys QPixmapCache on path + mtime(SECONDS) + size, so two captures
     // within the same wall-clock second that encode to the same byte size
     // return the previously cached pixmap — the thumbnail appears frozen.
-    QFileInfo fi(info.filePath);
-    QString thumbPathPng = fi.absolutePath() + "/" + fi.completeBaseName() + ".png";
-    QString thumbPathJpg = fi.absolutePath() + "/" + fi.completeBaseName() + ".jpg";
-    QImage thumbImg(thumbPathPng);
-    if (thumbImg.isNull()) thumbImg.load(thumbPathJpg);
+    QImage thumbImg = ProjectPanel::readThumbnail(info.filePath);
     QPixmap pix = thumbImg.isNull() ? QPixmap()
                                     : QPixmap::fromImage(std::move(thumbImg));
 
@@ -125,10 +121,9 @@ QWidget* createProjectThumb(const ProjectInfo& info, QWidget* parent,
         "QPushButton:hover { background: rgba(0,0,0,220); }")
         .arg(Theme::typography().sizeBody));
 
-    QString projectName = info.name;
     QObject::connect(camBtn, &QPushButton::clicked, panel,
-                     [panel, projectName]() {
-                         panel->setThumbnailForProject(projectName);
+                     [panel, name = info.name, path = info.filePath]() {
+                         panel->setThumbnailForProject(name, path);
                      });
 
     lay->addWidget(thumbFrame);

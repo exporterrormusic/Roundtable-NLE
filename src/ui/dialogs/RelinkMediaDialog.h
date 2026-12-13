@@ -22,6 +22,7 @@ class RelinkMediaDialog : public QDialog
     Q_OBJECT
 
 public:
+    ~RelinkMediaDialog() override;
     explicit RelinkMediaDialog(AssetDatabase* assetDb,
                                MediaPool* pool,
                                QWidget* parent = nullptr);
@@ -30,6 +31,7 @@ public:
     [[nodiscard]] const std::vector<uint64_t>& relinkedIds() const noexcept { return m_relinked; }
 
 private:
+    uint64_t m_search{0};
     void populateList();
     void relinkSelected();
     void relinkAll();

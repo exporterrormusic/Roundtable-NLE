@@ -3,11 +3,14 @@
  */
 
 #include "panels/characters/PuppetLibrary.h"
+#include "panels/library/LibraryImport.h"
+#include "LibraryFiles.h"
 
 #include <QDir>
 #include <QSaveFile>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -21,6 +24,18 @@ namespace puppetlib {
 namespace {
 constexpr const char* kRootDir      = "assets/png_characters";
 constexpr const char* kManifestName = "puppet.json";
+
+bool validFolder(const QString& folder)
+{
+    return library::validLeaf(folder) && folder.compare(".recovery", Qt::CaseInsensitive) != 0;
+}
+
+bool validVariant(const QString& variant)
+{
+    for (const auto& part : variant.split('/'))
+        if (!library::validLeaf(part)) return false;
+    return true;
+}
 } // namespace
 
 const std::array<const char*, kFaceCount>& faceKeys()
@@ -61,7 +76,7 @@ QStringList listPuppetFolders()
     const QFileInfoList dirs =
         root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase);
     for (const QFileInfo& d : dirs) {
-        if (QFile::exists(manifestPath(d.fileName())))
+        if (validFolder(d.fileName()) && QFile::exists(manifestPath(d.fileName())))
             out << d.fileName();
     }
     return out;
@@ -69,6 +84,7 @@ QStringList listPuppetFolders()
 
 bool load(const QString& folderName, PuppetManifest& out)
 {
+    if (!validFolder(folderName)) return false;
     QFile f(manifestPath(folderName));
     if (!f.open(QIODevice::ReadOnly)) return false;
     const QByteArray data = f.readAll();
@@ -111,9 +127,10 @@ bool load(const QString& folderName, PuppetManifest& out)
 
 bool save(const PuppetManifest& m)
 {
-    if (m.folderName.isEmpty()) return false;
-
-    QDir().mkpath(puppetsRootDir() + QStringLiteral("/") + m.folderName);
+    const auto path = manifestPath(m.folderName);
+    if (!validFolder(m.folderName) || m.variantOrder.isEmpty() ||
+        !library::safeAssetPath(puppetsRootDir(), path) ||
+        !QDir().mkpath(QFileInfo(path).absolutePath())) return false;
 
     QJsonObject root;
     root.insert(QStringLiteral("name"), m.displayName);
@@ -125,7 +142,7 @@ bool save(const PuppetManifest& m)
     QJsonObject variants;
     for (const QString& vName : m.variantOrder) {
         const auto it = m.variants.constFind(vName);
-        if (it == m.variants.constEnd()) continue;
+        if (it == m.variants.constEnd() || !validVariant(vName)) return false;
         QJsonObject vobj;
         for (int i = 0; i < kFaceCount; ++i)
             vobj.insert(QString::fromLatin1(faceKeys()[static_cast<size_t>(i)]),
@@ -134,52 +151,53 @@ bool save(const PuppetManifest& m)
     }
     root.insert(QStringLiteral("variants"), variants);
 
-    QSaveFile f(manifestPath(m.folderName));
+    QSaveFile f(path);
+    f.setDirectWriteFallback(false);
     if (!f.open(QIODevice::WriteOnly)) {
         spdlog::warn("PuppetLibrary: cannot write manifest for '{}'",
                      m.folderName.toStdString());
         return false;
     }
-    f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    if (!f.commit()) {
+    const auto bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (f.write(bytes) != bytes.size() || !f.commit()) {
         spdlog::warn("PuppetLibrary: cannot write manifest for '{}'",
                      m.folderName.toStdString());
         return false;
     }
+    emit library::changes().filesChanged({QFileInfo(path).absoluteFilePath()});
     return true;
 }
 
 bool remove(const QString& folderName)
 {
-    if (folderName.isEmpty()) return false;
-    QDir dir(puppetsRootDir() + QStringLiteral("/") + folderName);
-    if (!dir.exists()) return true;
-    return dir.removeRecursively();
+    if (!validFolder(folderName)) return false;
+    const auto folder = QDir(puppetsRootDir()).absoluteFilePath(folderName);
+    if (!QFileInfo(manifestPath(folderName)).isFile()) return false;
+    const auto error = library::recoverableRemove(puppetsRootDir(), {folder});
+    if (!error.isEmpty()) {
+        spdlog::warn("PuppetLibrary: {}", error.toStdString());
+        return false;
+    }
+    emit library::changes().filesChanged({folder});
+    return true;
+}
+
+bool removeVariants(const QString& folderName, const QStringList& variants)
+{
+    PuppetManifest m;
+    if (variants.isEmpty() || !load(folderName, m)) return false;
+    for (const auto& variant : variants) {
+        if (!m.variants.remove(variant)) return false;
+        m.variantOrder.removeAll(variant);
+    }
+    // A renamed variant's key no longer identifies its image folder.
+    // Never derive recursive deletion paths from manifest keys.
+    return m.variantOrder.isEmpty() ? remove(folderName) : save(m);
 }
 
 bool removeVariant(const QString& folderName, const QString& variant)
 {
-    if (folderName.isEmpty() || variant.isEmpty()) return false;
-
-    PuppetManifest m;
-    if (!load(folderName, m)) return false;
-
-    if (!m.variants.contains(variant)) return false;
-
-    // Last variant → delete the whole puppet.
-    if (m.variantOrder.size() <= 1)
-        return remove(folderName);
-
-    m.variants.remove(variant);
-    m.variantOrder.removeAll(variant);
-
-    // Remove the variant's image subfolder.
-    QDir vdir(puppetsRootDir() + QStringLiteral("/") + folderName +
-              QStringLiteral("/") + variant);
-    if (vdir.exists())
-        vdir.removeRecursively();
-
-    return save(m);
+    return removeVariants(folderName, {variant});
 }
 
 bool renameVariantKey(const QString& folderName, const QString& oldKey,
@@ -272,28 +290,30 @@ QString sanitizeFolderName(const QString& displayName)
 QString importFaceImage(const QString& folderName, const QString& variant,
                         int faceIndex, const QString& sourcePngPath)
 {
-    if (folderName.isEmpty() || sourcePngPath.isEmpty())
+    if (!validFolder(folderName) || !validVariant(variant) || sourcePngPath.isEmpty())
         return {};
     if (faceIndex < 0 || faceIndex >= kFaceCount)
         return {};
 
     const QString destDir = puppetsRootDir() + QStringLiteral("/") + folderName +
                             QStringLiteral("/") + variant;
-    QDir().mkpath(destDir);
-
+    // The chooser also supports JPEG and WebP. Keep the real format and
+    // verify that Qt recognizes the file as an image before staging it.
+    const auto format = QImageReader::imageFormat(sourcePngPath).toLower();
+    if (format.isEmpty()) return {};
     const QString destRel = destDir + QStringLiteral("/") +
                             QString::fromLatin1(faceKeys()[static_cast<size_t>(faceIndex)]) +
-                            QStringLiteral(".png");
+                            QStringLiteral(".") + QString::fromLatin1(format);
+    if (!library::safeAssetPath(puppetsRootDir(), destRel)) return {};
 
-    // Overwrite any previous image for this face/variant.
-    if (QFile::exists(destRel))
-        QFile::remove(destRel);
-    if (!QFile::copy(sourcePngPath, destRel)) {
-        spdlog::warn("PuppetLibrary: failed to copy '{}' -> '{}'",
-                     sourcePngPath.toStdString(), destRel.toStdString());
+    // The manifest is the commit point. An old face may still be used by
+    // another variant or clip, or needed if a later face import fails.
+    const auto result = library::importFile(sourcePngPath, destRel, library::Collision::KeepBoth);
+    if (!result.changed() && result.status != library::ImportStatus::AlreadyHere) {
+        spdlog::warn("PuppetLibrary: {}", result.error.toStdString());
         return {};
     }
-    return destRel;
+    return QDir::current().relativeFilePath(result.path);
 }
 
 } // namespace puppetlib

@@ -11,6 +11,7 @@
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
 #include "timeline/VideoClip.h"
+#include "timeline/PassthroughEligibility.h"
 
 #include <spdlog/spdlog.h>
 #include <cmath>
@@ -34,6 +35,7 @@ static bool isIdentityClip(Clip& clip, const VideoClip& vc,
                            const EncoderConfig& enc,
                            uint32_t outW, uint32_t outH)
 {
+    if (vc.mediaPath().empty() || !std::isfinite(vc.sourceFps())) return false;
     // Blending and optical flow synthesize pixels even at 1.0x, so they can
     // never use packet passthrough / smart render.
     if (clip.timeInterpolation() != TimeInterpolation::FrameSampling)
@@ -106,10 +108,19 @@ SmartRenderPlan analyzeSmartRender(
     uint32_t outputWidth,
     uint32_t outputHeight,
     int64_t startFrame,
-    int64_t endFrame)
+    int64_t endFrame,
+    bool singleSourceOnly)
 {
     SmartRenderPlan plan;
+    if (startFrame < 0 || endFrame <= startFrame) return plan;
     plan.totalFrames = endFrame - startFrame;
+    const auto requireComposite = [&]() {
+        SmartRenderPlan fallback;
+        fallback.totalFrames = fallback.reEncodeCount = plan.totalFrames;
+        return fallback;
+    };
+    if (encoderConfig.fpsNum <= 0 || encoderConfig.fpsDen <= 0)
+        return requireComposite();
 
     // Same rational rate RenderQueue renders with, so frame f is analysed at
     // exactly the tick it is rendered at.
@@ -141,32 +152,13 @@ SmartRenderPlan analyzeSmartRender(
         // NTSC frames one tick early — before a cut that starts on them).
         const int64_t tick = frameIndexToTick(f, fpsNum, fpsDen);
 
-        // Collect all active video clips at this tick across all video tracks
-        std::vector<std::pair<Clip*, const VideoClip*>> activeClips;
-
-        for (size_t ti = 0; ti < timeline.trackCount(); ++ti) {
-            const auto* trk = timeline.track(ti);
-            if (!trk || trk->type() != TrackType::Video || trk->isMuted())
-                continue;
-
-            auto clips = trk->clipsAtTime(tick);
-            for (auto* c : clips) {
-                if (!c || !c->isEnabled() || c->clipType() != ClipType::Video)
-                    continue;
-                activeClips.emplace_back(c, static_cast<const VideoClip*>(c));
-            }
-        }
-
-        // Passthrough requires exactly one active video clip
-        if (activeClips.size() != 1) {
-            ++plan.reEncodeCount;
-            continue;
-        }
-
-        const auto& [clip, vc] = activeClips[0];
-
-        // Check if the clip is identity (no modifications)
-        if (!isIdentityClip(*clip, *vc, encoderConfig, outputWidth, outputHeight)) {
+        // Share all visible-layer gates with 16F passthrough. This query is
+        // read-only. Keyframe accessors in Clip still require a mutable view.
+        const auto candidate = evaluatePassthroughAt(const_cast<Timeline&>(timeline), tick);
+        auto* clip = candidate.clip;
+        if (!candidate.eligible || !clip ||
+            !isIdentityClip(*clip, *clip, encoderConfig, outputWidth, outputHeight)) {
+            if (singleSourceOnly) return requireComposite();
             ++plan.reEncodeCount;
             continue;
         }
@@ -176,13 +168,18 @@ SmartRenderPlan analyzeSmartRender(
         // source tick = sourceIn + localOffset (speed==1.0 guaranteed)
         int64_t localOffset = tick - clip->timelineIn();
         int64_t sourceTick = clip->sourceIn() + localOffset;
-        double sourceSeconds = static_cast<double>(sourceTick) / kTicksPerSecond;
-        int64_t sourceFrame = std::llround(sourceSeconds * vc->sourceFps());
-
-        PassthroughFrame pf;
-        pf.mediaPath = vc->mediaPath();
-        pf.sourceFrame = sourceFrame;
-        plan.passthroughFrames[f - startFrame] = std::move(pf);
+        const int64_t sourceFrame = nearestFrameIndex(sourceTick, {fpsNum, fpsDen});
+        const int64_t outputFrame = f - startFrame;
+        if (singleSourceOnly) {
+            if (plan.sourcePath.empty()) plan.sourcePath = clip->mediaPath();
+            if (plan.sourcePath != clip->mediaPath() || sourceFrame < 0)
+                return requireComposite();
+            if (plan.runs.empty() ||
+                outputFrame - plan.runs.back().firstOutput != sourceFrame - plan.runs.back().firstSource)
+                plan.runs.push_back({outputFrame, sourceFrame});
+        } else {
+            plan.passthroughFrames[outputFrame] = {clip->mediaPath(), sourceFrame};
+        }
         ++plan.passthroughCount;
     }
 

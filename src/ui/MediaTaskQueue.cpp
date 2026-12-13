@@ -7,7 +7,8 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
-#include <deque>
+#include <map>
+#include <unordered_set>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -47,7 +48,26 @@ struct MediaTaskQueue::State
 
     mutable std::mutex mutex;
     std::condition_variable ready;
-    std::deque<std::shared_ptr<Task>> pending;
+    using Order = std::pair<int, uint64_t>;
+    using TaskPtr = std::shared_ptr<Task>;
+    std::map<Order, TaskPtr> pending;
+    std::unordered_map<OwnerId, std::unordered_set<TaskPtr>> byOwner;
+
+    static Order order(const TaskPtr& task)
+    {
+        return {-static_cast<int>(task->priority), task->sequence};
+    }
+
+    void promote(const TaskPtr& task, Priority priority)
+    {
+        if (task->running || priority <= task->priority) return;
+        auto entry = pending.extract(order(task));
+        if (entry.empty()) return;
+        task->priority = priority;
+        entry.key() = order(task);
+        pending.insert(std::move(entry));
+    }
+
     std::unordered_map<std::string, std::shared_ptr<Task>> byKey;
     std::vector<WorkerThread> workers;
     std::atomic<OwnerId> nextOwner{1};
@@ -116,9 +136,9 @@ bool MediaTaskQueue::submitErased(OwnerId owner,
                     });
                 if (duplicateOwner == task->subscribers.end()) {
                     task->subscribers.push_back(std::move(subscriber));
+                    m_state->byOwner[owner].insert(task);
                 }
-                if (!task->running && priority > task->priority)
-                    task->priority = priority;
+                m_state->promote(task, priority);
                 ++m_state->stats.deduplicated;
                 return true;
             }
@@ -131,7 +151,8 @@ bool MediaTaskQueue::submitErased(OwnerId owner,
         task->work = std::move(work);
         task->subscribers.push_back(std::move(subscriber));
         m_state->byKey[task->key] = task;
-        m_state->pending.push_back(task);
+        m_state->pending.emplace(State::order(task), task);
+        m_state->byOwner[owner].insert(task);
         ++m_state->stats.submitted;
         m_state->stats.queued = m_state->pending.size();
     }
@@ -143,67 +164,57 @@ void MediaTaskQueue::promote(const std::string& key, Priority priority)
 {
     std::lock_guard lock(m_state->mutex);
     const auto found = m_state->byKey.find(key);
-    if (found != m_state->byKey.end() && found->second &&
-        !found->second->running && priority > found->second->priority) {
-        found->second->priority = priority;
-    }
+    if (found != m_state->byKey.end()) m_state->promote(found->second, priority);
 }
 
 void MediaTaskQueue::cancelOwner(OwnerId owner)
 {
-    if (owner == 0) return;
-
-    std::lock_guard lock(m_state->mutex);
-    for (auto it = m_state->byKey.begin(); it != m_state->byKey.end(); ) {
-        const auto& task = it->second;
-        bool anyActive = false;
-        for (const auto& subscriber : task->subscribers) {
-            if (subscriber->owner == owner &&
-                !subscriber->canceled.exchange(true, std::memory_order_acq_rel)) {
-                ++m_state->stats.canceled;
+    if (!owner) return;
+    std::vector<std::shared_ptr<State::Task>> canceled;
+    {
+        std::lock_guard lock(m_state->mutex);
+        auto owned = m_state->byOwner.extract(owner);
+        if (owned.empty()) return;
+        for (const auto& task : owned.mapped()) {
+            bool active = false;
+            for (const auto& sub : task->subscribers) {
+                if (sub->owner == owner && !sub->canceled.exchange(true))
+                    ++m_state->stats.canceled;
+                if (!sub->canceled.load()) active = true;
             }
-            if (!subscriber->canceled.load(std::memory_order_acquire))
-                anyActive = true;
+            if (active) continue;
+            if (!task->running) m_state->pending.erase(State::order(task));
+            m_state->byKey.erase(task->key);
+            canceled.push_back(task);
         }
-
-        if (!anyActive) {
-            task->stopSource.request_stop();
-            if (!task->running) {
-                std::erase(m_state->pending, task);
-                it = m_state->byKey.erase(it);
-                continue;
-            }
-        }
-        ++it;
+        m_state->stats.queued = m_state->pending.size();
     }
-    m_state->stats.queued = m_state->pending.size();
+    // A stop callback can reenter this queue. Its key is already available
+    // for an immediate retry, even if the old worker has not returned yet.
+    for (auto& task : canceled) task->stopSource.request_stop();
 }
 
 void MediaTaskQueue::shutdown()
 {
     if (!m_state) return;
-
+    std::vector<WorkerThread> workers;
+    decltype(m_state->byKey) tasks;
     {
         std::lock_guard lock(m_state->mutex);
-        if (m_state->stopping && m_state->workers.empty()) return;
+        if (m_state->stopping) return;
         m_state->stopping = true;
-        for (auto& [key, task] : m_state->byKey) {
-            (void)key;
-            task->stopSource.request_stop();
-            for (const auto& subscriber : task->subscribers)
-                subscriber->canceled.store(true, std::memory_order_release);
-        }
+        workers.swap(m_state->workers);
+        tasks.swap(m_state->byKey);
+        for (const auto& [key, task] : tasks)
+            for (const auto& sub : task->subscribers) sub->canceled.store(true);
+        m_state->byOwner.clear();
         m_state->pending.clear();
         m_state->stats.queued = 0;
     }
-
-    for (auto& worker : m_state->workers) worker.requestStop();
+    for (auto& worker : workers) worker.requestStop();
     m_state->ready.notify_all();
-    m_state->workers.clear(); // WorkerThread destructors join
-
-    std::lock_guard lock(m_state->mutex);
-    m_state->byKey.clear();
-    m_state->stats.running = 0;
+    for (auto& [key, task] : tasks) task->stopSource.request_stop();
+    workers.clear(); // Join before the state can be destroyed.
 }
 
 MediaTaskQueue::Statistics MediaTaskQueue::statistics() const
@@ -227,14 +238,8 @@ void MediaTaskQueue::workerLoop(std::stop_token workerStop)
             });
             if (m_state->stopping || workerStop.stop_requested()) return;
 
-            const auto best = std::max_element(
-                m_state->pending.begin(), m_state->pending.end(),
-                [](const auto& lhs, const auto& rhs) {
-                    if (lhs->priority != rhs->priority)
-                        return lhs->priority < rhs->priority;
-                    return lhs->sequence > rhs->sequence;
-                });
-            task = *best;
+            auto best = m_state->pending.begin();
+            task = std::move(best->second);
             m_state->pending.erase(best);
             task->running = true;
             m_state->stats.queued = m_state->pending.size();
@@ -256,6 +261,12 @@ void MediaTaskQueue::workerLoop(std::stop_token workerStop)
         {
             std::lock_guard lock(m_state->mutex);
             task->running = false;
+            for (const auto& sub : task->subscribers) {
+                auto owned = m_state->byOwner.find(sub->owner);
+                if (owned == m_state->byOwner.end()) continue;
+                owned->second.erase(task);
+                if (owned->second.empty()) m_state->byOwner.erase(owned);
+            }
             if (m_state->stats.running > 0) --m_state->stats.running;
 
             const auto found = m_state->byKey.find(task->key);

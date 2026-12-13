@@ -7,6 +7,8 @@
 #include "PerformanceProfile.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 #include <spdlog/spdlog.h>
 
@@ -52,7 +54,7 @@ DiskFrameCache::DiskFrameCache(const std::filesystem::path& cacheDir,
 
     spdlog::info("DiskFrameCache: dir='{}', budget={:.1f} GB, existing={} entries ({:.1f} MB)",
                  pathToUtf8(m_cacheDir),
-                 m_budget / (1024.0 * 1024.0 * 1024.0),
+                 m_budget.load() / (1024.0 * 1024.0 * 1024.0),
                  m_entryCount.load(),
                  m_diskUsed.load() / (1024.0 * 1024.0));
 }
@@ -70,7 +72,7 @@ void DiskFrameCache::registerMedia(uint64_t mediaId,
 {
     auto hash = computePathHash(filePath);
     std::lock_guard lock(m_mutex);
-    m_mediaToHash[mediaId] = hash;
+    m_mediaToHash[mediaId] = {std::move(hash), ++m_revision};
 }
 
 void DiskFrameCache::unregisterMedia(uint64_t mediaId)
@@ -99,15 +101,6 @@ std::string DiskFrameCache::computePathHash(const std::filesystem::path& filePat
     return toHex(h);
 }
 
-std::string DiskFrameCache::getPathHash(uint64_t mediaId) const
-{
-    std::lock_guard lock(m_mutex);
-    auto it = m_mediaToHash.find(mediaId);
-    return it != m_mediaToHash.end() ? it->second : std::string{};
-}
-
-// ─── File path computation ──────────────────────────────────────────────────
-
 std::filesystem::path DiskFrameCache::framePath(const std::string& hash,
                                                 int64_t frameNumber,
                                                 ResolutionTier tier) const
@@ -125,153 +118,101 @@ std::filesystem::path DiskFrameCache::framePath(const std::string& hash,
 std::shared_ptr<CachedFrame> DiskFrameCache::get(
     uint64_t mediaId, int64_t frameNumber, ResolutionTier tier)
 {
-    auto hash = getPathHash(mediaId);
-    if (hash.empty()) return nullptr;
-
-    // Check in-memory index first (no filesystem I/O)
-    {
-        std::lock_guard lock(m_mutex);
-        DiskKey dk{hash, frameNumber, static_cast<uint8_t>(tier)};
-        if (m_diskIndex.find(dk) == m_diskIndex.end())
-            return nullptr;
+    std::unique_lock lock(m_mutex);
+    auto reg = m_mediaToHash.find(mediaId);
+    if (reg == m_mediaToHash.end()) return {};
+    const DiskKey key{reg->second.hash, frameNumber, static_cast<uint8_t>(tier)};
+    if (!m_diskIndex.contains(key)) return {};
+    const auto revision = reg->second.revision;
+    const auto path = framePath(key.pathHash, frameNumber, tier);
+    lock.unlock();
+    auto frame = readFrame(path, mediaId, tier);
+    lock.lock();
+    reg = m_mediaToHash.find(mediaId);
+    if (reg == m_mediaToHash.end() || reg->second.revision != revision
+        || !m_diskIndex.contains(key)) return {};
+    if (!frame) {
+        m_diskIndex.invalidate(key);
+        updateStatsLocked();
+        return {};
     }
-
-    auto path  = framePath(hash, frameNumber, tier);
-    auto frame = readFrame(path, mediaId);
-    if (frame) {
-        frame->frameNumber = frameNumber;
-        frame->tier        = tier;
-    }
+    frame->frameNumber = frameNumber;
     return frame;
 }
 
 bool DiskFrameCache::contains(uint64_t mediaId, int64_t frameNumber,
                               ResolutionTier tier) const
 {
-    auto hash = getPathHash(mediaId);
-    if (hash.empty()) return false;
-
     std::lock_guard lock(m_mutex);
-    DiskKey dk{hash, frameNumber, static_cast<uint8_t>(tier)};
-    return m_diskIndex.find(dk) != m_diskIndex.end();
+    auto reg = m_mediaToHash.find(mediaId);
+    return reg != m_mediaToHash.end() && m_diskIndex.contains(
+        {reg->second.hash, frameNumber, static_cast<uint8_t>(tier)});
 }
-
-// ─── Write (async) ──────────────────────────────────────────────────────────
 
 void DiskFrameCache::putAsync(std::shared_ptr<CachedFrame> frame)
 {
-    if (!frame) return;
-    // Only frames that already have CPU pixels are written.  GPU-resident
-    // frames (empty pixels + lazyReadback) are skipped: materialising them
-    // meant a synchronous 8 MB readback per frame on the shared compute
-    // queue, which delayed prefetch converts → the compositor's timeline
-    // wait → the graphics queue (submit ~33 ms, Spine fence waits, preroll
-    // timeouts; perf_log 2026-09-26).  The readback's layout transitions
-    // also raced the compositor sampling the same texture.  Playback no
-    // longer reads the disk cache, and NVDEC re-decode beats a disk read.
-    if (frame->pixels.empty()) return;
+    // Do not trigger readback of a GPU-only surface for a speculative write.
+    if (!frame || !frame_disk::validLayout(frame->width, frame->height, frame->stride,
+                                            frame->pixels.size())) return;
+    const auto bytes = frame->pixels.size();
+    std::lock_guard lock(m_mutex);
+    auto reg = m_mediaToHash.find(frame->mediaId);
+    if (reg == m_mediaToHash.end() || bytes > m_budget.load()) return;
+    DiskKey key{reg->second.hash, frame->frameNumber, static_cast<uint8_t>(frame->tier)};
+    if (m_diskIndex.contains(key)) return;
+    for (const auto& job : m_writeQueue)
+        if (job.key == key && job.revision == reg->second.revision) return;
 
-    auto hash = getPathHash(frame->mediaId);
-    if (hash.empty()) return;
-
-    // Skip if already on disk
-    {
-        std::lock_guard lock(m_mutex);
-        DiskKey dk{hash, frame->frameNumber, static_cast<uint8_t>(frame->tier)};
-        if (m_diskIndex.count(dk))
-            return;
+    const auto cap = std::max(kMinWriteQueue, perfProfile().diskWriteQueueDepth);
+    while (m_writeQueue.size() >= cap || m_queuedBytes + bytes > frame_disk::maxQueueBytes) {
+        m_queuedBytes -= m_writeQueue.front().frame->pixels.size();
+        m_writeQueue.pop_front();
     }
-
-    {
-        std::lock_guard lock(m_writerMutex);
-
-        // UPGRADE_PLAN 2026-05-22 v4: cap the queue.  See kMaxWriteQueue
-        // in DiskFrameCache.h for the leak that motivates this.  Each
-        // queued frame's lazyReadback closure pins a shared_ptr to its
-        // source GPU texture; under heavy prefetch the writer can't
-        // drain fast enough and VRAM grows ~8 MB per queued frame.
-        //
-        // When at capacity, drop the OLDEST entry to make room.  The
-        // dropped frame's CachedFrame shared_ptr ref count drops here,
-        // and (if this was the last ref) its destructor releases the
-        // captured texture back to PrefetchTexturePool.  Worst case the
-        // disk cache misses on that frame later and we re-decode — a
-        // cheap operation compared to OS-budget VRAM exhaustion.
-        const size_t queueCap =
-            std::max(kMinWriteQueue, perfProfile().diskWriteQueueDepth);
-        while (m_writeQueue.size() >= queueCap) {
-            m_writeQueue.pop_front();
-        }
-        m_writeQueue.push_back(std::move(frame));
-    }
+    m_queuedBytes += bytes;
+    m_writeQueue.push_back({std::move(key), reg->second.revision, std::move(frame)});
     m_writerCv.notify_one();
 }
 
-// ─── Writer thread ──────────────────────────────────────────────────────────
-
 void DiskFrameCache::writerThread(std::stop_token stop)
 {
-    // After a stop, at most the frame already taken is still written.
     while (!stop.stop_requested()) {
-        std::shared_ptr<CachedFrame> frame;
-        {
-            std::unique_lock lock(m_writerMutex);
-            m_writerCv.wait(lock, stop, [this]() { return !m_writeQueue.empty(); });
-            if (m_writeQueue.empty())   // stop requested, nothing queued
-                break;
-            frame = std::move(m_writeQueue.front());
-            m_writeQueue.pop_front();
-        }
+        std::unique_lock lock(m_mutex);
+        m_writerCv.wait(lock, stop, [this] { return !m_writeQueue.empty(); });
+        if (stop.stop_requested()) return;
+        auto job = std::move(m_writeQueue.front());
+        m_writeQueue.pop_front();
+        m_queuedBytes -= job.frame->pixels.size();
+        const auto current = [&] {
+            auto reg = m_mediaToHash.find(job.frame->mediaId);
+            return reg != m_mediaToHash.end() && reg->second.revision == job.revision
+                && !m_diskIndex.contains(job.key);
+        };
+        if (!current()) continue;
+        const auto path = framePath(job.key.pathHash, job.key.frameNumber, job.frame->tier);
+        lock.unlock();
 
-        if (!frame) continue;
-
-        auto hash = getPathHash(frame->mediaId);
-        if (hash.empty()) continue;
-
-        // Double-check that another thread didn't write this frame while queued
-        {
-            std::lock_guard lock(m_mutex);
-            DiskKey dk{hash, frame->frameNumber, static_cast<uint8_t>(frame->tier)};
-            if (m_diskIndex.count(dk))
-                continue;
-        }
-
-        auto path = framePath(hash, frame->frameNumber, frame->tier);
-
-        // Create directory
         std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) continue;
+        const auto dir = path.parent_path();
+        std::filesystem::create_directories(dir, ec);
+        if (ec || std::filesystem::is_symlink(dir, ec) || ec
+            || std::filesystem::is_symlink(dir.parent_path(), ec) || ec) continue;
+        frame_disk::StagedFrame staged(path);
+        if (!writeFrame(staged.path(), *job.frame)) continue;
+        const auto bytes = std::filesystem::file_size(staged.path(), ec);
+        if (ec || stop.stop_requested()) continue;
 
-        // UPGRADE_PLAN Phase 7 K.2: GPU-resident frames defer CPU pixels.
-        // Materialise them here (off the prefetch worker's hot path) so
-        // writeFrame can serialise the BGRA buffer.  ensurePixels is
-        // thread-safe and one-shot — subsequent disk reads see the
-        // populated buffer directly.
-        if (frame->pixels.empty() && !frame->ensurePixels()) {
-            spdlog::warn("DiskFrameCache: lazy readback failed for "
-                         "mediaId={} frame={}, skipping disk write",
-                         frame->mediaId, frame->frameNumber);
-            continue;
-        }
-
-        if (writeFrame(path, *frame)) {
-            auto bytes = std::filesystem::file_size(path, ec);
-
-            std::lock_guard lock(m_mutex);
-            DiskKey dk{hash, frame->frameNumber, static_cast<uint8_t>(frame->tier)};
-            m_diskIndex.insert(dk);
-            m_diskUsed.fetch_add(ec ? 0 : static_cast<size_t>(bytes));
-            m_entryCount.fetch_add(1);
-        }
-
-        // Enforce budget periodically
-        if (m_diskUsed.load() > m_budget)
-            enforceBudget();
+        std::lock_guard maintenance(m_maintenance);
+        lock.lock();
+        if (!current()) continue;
+        lock.unlock();
+        if (!staged.commit(path)) continue;
+        lock.lock();
+        m_diskIndex.insert(job.key, static_cast<size_t>(bytes));
+        updateStatsLocked();
+        lock.unlock();
+        enforceBudget();
     }
 }
-
-// ─── File I/O ───────────────────────────────────────────────────────────────
 
 bool DiskFrameCache::writeFrame(const std::filesystem::path& path,
                                 const CachedFrame& frame) const
@@ -301,11 +242,12 @@ bool DiskFrameCache::writeFrame(const std::filesystem::path& path,
     file.write(reinterpret_cast<const char*>(frame.pixels.data()),
                static_cast<std::streamsize>(pixelSize));
 
+    file.close();
     return file.good();
 }
 
 std::shared_ptr<CachedFrame> DiskFrameCache::readFrame(
-    const std::filesystem::path& path, uint64_t mediaId) const
+    const std::filesystem::path& path, uint64_t mediaId, ResolutionTier tier) const
 {
     std::ifstream file(path, std::ios::binary);
     if (!file) return nullptr;
@@ -337,14 +279,10 @@ std::shared_ptr<CachedFrame> DiskFrameCache::readFrame(
 
     uint64_t pixelSize{};
     file.read(reinterpret_cast<char*>(&pixelSize), 8);
-
-    // Sanity check: prevent absurd allocations from corrupt files.
-    // Max sensible size: 8K × 8K × 4 bytes ≈ 256 MB.
-    if (pixelSize > 256ULL * 1024 * 1024) {
-        spdlog::warn("DiskFrameCache: corrupt frame file '{}' — pixel size {} bytes",
-                     pathToUtf8(path), pixelSize);
-        return nullptr;
-    }
+    if (!file || frame->tier != tier || (flags & ~7u) || !std::isfinite(frame->timestamp)
+        || !frame_disk::validLayout(frame->width, frame->height, frame->stride, pixelSize)
+        || !frame_disk::completePayload(file, pixelSize))
+        return {};
 
     frame->pixels.resize(static_cast<size_t>(pixelSize));
     file.read(reinterpret_cast<char*>(frame->pixels.data()),
@@ -360,161 +298,121 @@ std::shared_ptr<CachedFrame> DiskFrameCache::readFrame(
 
 // ─── Eviction ───────────────────────────────────────────────────────────────
 
-void DiskFrameCache::evictMedia(uint64_t mediaId)
+void DiskFrameCache::updateStatsLocked()
 {
-    auto hash = getPathHash(mediaId);
-    if (hash.empty()) return;
-
-    auto dir = m_cacheDir / "frames" / hash;
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-
-    std::lock_guard lock(m_mutex);
-    // Remove from index
-    size_t removed = 0;
-    auto it = m_diskIndex.begin();
-    while (it != m_diskIndex.end()) {
-        if (it->pathHash == hash) {
-            it = m_diskIndex.erase(it);
-            ++removed;
-        } else {
-            ++it;
-        }
-    }
     m_entryCount.store(m_diskIndex.size());
-    spdlog::info("DiskFrameCache: evicted {} entries for media {}", removed, mediaId);
+    m_diskUsed.store(m_diskIndex.bytes());
+}
+
+void DiskFrameCache::evictMedia(uint64_t mediaId, bool unregister)
+{
+    std::lock_guard maintenance(m_maintenance);
+    std::unique_lock lock(m_mutex);
+    auto it = m_mediaToHash.find(mediaId);
+    if (it == m_mediaToHash.end()) return;
+    const auto hash = it->second.hash;
+    if (unregister) m_mediaToHash.erase(it);
+    for (auto& [id, reg] : m_mediaToHash)
+        if (reg.hash == hash) reg.revision = ++m_revision;
+    const auto victims = m_diskIndex.matching([&](const DiskKey& k) {
+        return k.pathHash == hash;
+    });
+    // Failed unlinks must not leave stale frames readable in this session.
+    for (const auto& key : victims) m_diskIndex.invalidate(key);
+    updateStatsLocked();
+    lock.unlock();
+    removeFiles(victims);
+}
+
+void DiskFrameCache::removeFiles(const std::vector<DiskKey>& keys, bool trim)
+{
+    const size_t budget = m_budget.load();
+    for (const auto& k : keys) {
+        if (trim && m_diskUsed.load() <= budget - budget / 10) break;
+        const auto path = framePath(k.pathHash, k.frameNumber, static_cast<ResolutionTier>(k.tier));
+        std::error_code ec;
+        const auto dir = path.parent_path();
+        if (std::filesystem::is_symlink(dir, ec) || ec
+            || std::filesystem::is_symlink(dir.parent_path(), ec) || ec) continue;
+        std::filesystem::remove(path, ec);
+        if (ec) continue;
+        std::lock_guard lock(m_mutex);
+        m_diskIndex.erase(k);
+        updateStatsLocked();
+    }
 }
 
 void DiskFrameCache::enforceBudget()
 {
-    namespace fs = std::filesystem;
-
-    struct FileEntry {
-        fs::path              path;
-        uintmax_t             size;
-        fs::file_time_type    mtime;
-    };
-
-    std::vector<FileEntry> files;
-    std::error_code ec;
-    auto framesDir = m_cacheDir / "frames";
-    if (!fs::exists(framesDir, ec)) return;
-
-    size_t totalSize = 0;
-    for (auto& entry : fs::recursive_directory_iterator(framesDir, ec)) {
-        if (!entry.is_regular_file()) continue;
-        auto sz = entry.file_size(ec);
-        auto mt = entry.last_write_time(ec);
-        files.push_back({entry.path(), sz, mt});
-        totalSize += sz;
-    }
-
-    m_diskUsed.store(totalSize);
-    if (totalSize <= m_budget) return;
-
-    // Sort by mtime — oldest first (LRU eviction)
-    std::sort(files.begin(), files.end(),
-              [](const FileEntry& a, const FileEntry& b) {
-                  return a.mtime < b.mtime;
-              });
-
-    size_t freed  = 0;
-    size_t target = totalSize - m_budget + (m_budget / 10); // Free extra 10%
-
-    for (const auto& f : files) {
-        if (freed >= target) break;
-        std::error_code rmEc;
-        fs::remove(f.path, rmEc);
-        if (!rmEc) freed += f.size;
-    }
-
-    // Clean up empty directories
-    for (auto& entry : fs::directory_iterator(framesDir, ec)) {
-        if (entry.is_directory()) {
-            std::error_code emptyEc;
-            if (fs::is_empty(entry.path(), emptyEc))
-                fs::remove(entry.path(), emptyEc);
-        }
-    }
-
-    // Rebuild index
-    scanExistingCache();
-
-    spdlog::info("DiskFrameCache: enforced budget — freed {:.1f} MB, now {:.1f}/{:.1f} GB",
-                 freed / (1024.0 * 1024.0),
-                 m_diskUsed.load() / (1024.0 * 1024.0 * 1024.0),
-                 m_budget / (1024.0 * 1024.0 * 1024.0));
+    std::unique_lock lock(m_mutex);
+    const auto victims = m_diskIndex.oldestOverBudget(m_budget.load());
+    lock.unlock();
+    removeFiles(victims, true);
 }
-
-// ─── Startup scan ───────────────────────────────────────────────────────────
 
 void DiskFrameCache::scanExistingCache()
 {
     namespace fs = std::filesystem;
-
     std::error_code ec;
-    auto framesDir = m_cacheDir / "frames";
-    if (!fs::exists(framesDir, ec)) return;
-
-    std::unordered_set<DiskKey, DiskKeyHash> newIndex;
-    size_t totalSize = 0;
-    size_t count     = 0;
-
-    for (auto& hashDir : fs::directory_iterator(framesDir, ec)) {
-        if (!hashDir.is_directory()) continue;
-        std::string hash = pathToUtf8(hashDir.path().filename());
-
-        for (auto& frameFile : fs::directory_iterator(hashDir.path(), ec)) {
-            if (!frameFile.is_regular_file()) continue;
-            std::string stem = pathToUtf8(frameFile.path().stem());
-
-            // Parse "<frameNumber>_<tier>"
-            auto underscorePos = stem.rfind('_');
-            if (underscorePos == std::string::npos) continue;
-
-            int64_t fn   = 0;
-            uint8_t tier = 0;
-            try {
-                fn   = std::stoll(stem.substr(0, underscorePos));
-                tier = static_cast<uint8_t>(std::stoi(stem.substr(underscorePos + 1)));
-            } catch (...) {
+    const auto root = m_cacheDir / "frames";
+    decltype(m_diskIndex) index;
+    if (!fs::is_symlink(root, ec)) {
+        for (fs::directory_iterator dir(root, ec), end; !ec && dir != end; dir.increment(ec)) {
+            std::error_code err;
+            if (!dir->is_directory(err) || err || dir->is_symlink(err) || err) continue;
+            const auto hash = pathToUtf8(dir->path().filename());
+            if (hash.size() != 16 || hash.find_first_not_of("0123456789abcdef") != std::string::npos)
                 continue;
+            for (fs::directory_iterator f(dir->path(), err); !err && f != end; f.increment(err)) {
+                std::error_code fe;
+                if (f->path().extension() != ".bin" || !f->is_regular_file(fe) || fe
+                    || f->is_symlink(fe) || fe) continue;
+                auto stem = pathToUtf8(f->path().stem());
+                int64_t number{};
+                const auto last = stem.data() + stem.size();
+                auto [sep, status] = std::from_chars(stem.data(), last, number);
+                if (status != std::errc{} || last - sep != 2 || *sep != '_'
+                    || sep[1] < '0' || sep[1] > '2') continue;
+                const auto tier = static_cast<uint8_t>(sep[1] - '0');
+                if (framePath(hash, number, static_cast<ResolutionTier>(tier)) != f->path()) continue;
+                auto bytes = f->file_size(fe);
+                if (fe) continue;
+                auto time = f->last_write_time(fe);
+                if (!fe) index.insert({hash, number, tier}, static_cast<size_t>(bytes), time);
             }
-
-            DiskKey dk{hash, fn, tier};
-            newIndex.insert(dk);
-            totalSize += frameFile.file_size(ec);
-            ++count;
         }
     }
-
-    // Swap under lock
     {
         std::lock_guard lock(m_mutex);
-        m_diskIndex = std::move(newIndex);
+        m_diskIndex = std::move(index);
+        updateStatsLocked();
     }
-    m_diskUsed.store(totalSize);
-    m_entryCount.store(count);
+    enforceBudget();
 }
-
-// ─── Configuration ──────────────────────────────────────────────────────────
 
 void DiskFrameCache::setCacheDirectory(const std::filesystem::path& dir)
 {
+    std::lock_guard maintenance(m_maintenance);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
     {
         std::lock_guard lock(m_mutex);
         m_cacheDir = dir;
+        for (auto& [id, reg] : m_mediaToHash) reg.revision = ++m_revision;
+        m_writeQueue.clear();
+        m_queuedBytes = 0;
+        m_diskIndex = {};
+        updateStatsLocked();
     }
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
     scanExistingCache();
 }
 
 void DiskFrameCache::setBudget(size_t budgetBytes)
 {
+    std::lock_guard maintenance(m_maintenance);
     m_budget = budgetBytes;
-    if (m_diskUsed.load() > m_budget)
-        enforceBudget();
+    enforceBudget();
 }
 
 } // namespace rt

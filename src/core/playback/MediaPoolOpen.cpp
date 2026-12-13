@@ -102,7 +102,7 @@ MediaHandle MediaPool::open(const std::filesystem::path& filePath)
                 const bool fileChanged = haveWriteTime
                     && entryIt->second.lastWriteTime != std::filesystem::file_time_type{}
                     && currentWriteTime != entryIt->second.lastWriteTime;
-                if (!fileChanged) {
+                if (!fileChanged && !entryIt->second.revision->needsProbe.load()) {
                     entryIt->second.refCount++;
                     spdlog::debug("MediaPool: reusing handle {} for '{}' (refCount={})",
                                   pathIt->second, pathToUtf8(filePath.filename()),
@@ -278,6 +278,7 @@ MediaHandle MediaPool::open(const std::filesystem::path& filePath)
     entry.handle      = handle;
     entry.path        = actualPath;
     entry.info        = decoder->info();
+    entry.publishedInfo = std::make_shared<const VideoStreamInfo>(entry.info);
     entry.packedAlpha = entry.info.packedAlpha;  // propagate packed-alpha detection
     entry.decoder     = std::move(decoder);
     entry.refCount    = 1;
@@ -446,7 +447,9 @@ void MediaPool::release(MediaHandle handle)
         m_pathToHandle.erase(key);
 
         // Evict cached frames for this media
+        it->second.revision->retire();
         m_cache->evictMedia(handle);
+        if (m_diskCache) m_diskCache->unregisterMedia(handle);
 
         // Free cached sws context and close decoder
 #ifdef ROUNDTABLE_HAS_FFMPEG
@@ -492,10 +495,32 @@ void MediaPool::closeAll()
             sws_freeContext(static_cast<SwsContext*>(entry.swsCtx));
     }
 #endif
+    for (const auto& [h, entry] : m_entries) {
+        entry.revision->retire();
+        if (m_diskCache) m_diskCache->unregisterMedia(h);
+    }
     m_entries.clear();
     m_pathToHandle.clear();
     m_cache->clear();
     retireAllScrubDecoders();
+}
+
+void MediaPool::acceptFreshProbe(MediaHandle handle,
+                                 const std::shared_ptr<MediaRevision>& revision,
+                                 const VideoStreamInfo& info)
+{
+    std::lock_guard lock(m_mutex);
+    auto* entry = findEntry(handle);
+    if (!entry || entry->revision != revision || !revision->current.load()
+        || !revision->needsProbe.load()) return;
+    entry->info = info;
+    entry->publishedInfo = std::make_shared<const VideoStreamInfo>(info);
+    entry->packedAlpha = info.packedAlpha;
+    std::error_code ec;
+    auto wt = std::filesystem::last_write_time(entry->path, ec);
+    if (!ec) entry->lastWriteTime = wt;
+    if (m_diskCache) m_diskCache->registerMedia(handle, entry->path);
+    revision->needsProbe = false;
 }
 
 MediaHandle MediaPool::invalidatePath(const std::filesystem::path& filePath,
@@ -520,6 +545,13 @@ MediaHandle MediaPool::invalidatePath(const std::filesystem::path& filePath,
             return InvalidMedia;    // not open — next open() reads fresh
         }
         handle = pathIt->second;
+        auto* entry = findEntry(handle);
+        if (!entry || !entry->revision->retire()) return handle;
+    }
+    {
+        std::lock_guard loopLock(m_loopPreDecodeMutex);
+        m_loopPreDecodeActive.erase(handle);
+        m_loopPreDecodeDone.erase(handle);
     }
 
     {
@@ -546,7 +578,11 @@ MediaHandle MediaPool::invalidatePath(const std::filesystem::path& filePath,
         m_lastGoodFrame.erase(handle);
     }
 
-    std::lock_guard lock(m_mutex);
+    // Invalidate queued writes and unlink the old revision outside the
+    // decoder map lock. Rebind only after a successful probe of the new file.
+    if (m_diskCache) m_diskCache->evictMedia(handle, /*unregister=*/true);
+
+    std::unique_lock lock(m_mutex);
     auto it = m_entries.find(handle);
     if (it == m_entries.end())
         return handle;  // entry gone but GPU textures keyed by handle may
@@ -571,8 +607,6 @@ MediaHandle MediaPool::invalidatePath(const std::filesystem::path& filePath,
                  reopenDecoder ? "reopening " : "HANDLE released (not reopening) ");
 
     m_cache->evictMedia(handle);          // drops the pinned still frame too
-    if (m_diskCache)
-        m_diskCache->evictMedia(handle);  // mtime-keyed, but be explicit
 
 #ifdef ROUNDTABLE_HAS_FFMPEG
     if (entry.swsCtx) {
@@ -591,34 +625,23 @@ MediaHandle MediaPool::invalidatePath(const std::filesystem::path& filePath,
     // then close again: the entry decoder only probes (see open()).  If the
     // file is momentarily unreadable mid-write, getFrame() fails gracefully
     // and a later composite retries.
-    if (entry.decoder) {
-        entry.decoder->close();
-        if (reopenDecoder) {
-            if (entry.decoder->open(entry.path)) {
-                entry.info        = entry.decoder->info();
-                entry.packedAlpha = entry.info.packedAlpha;
-                entry.decoder->close();
-                // Track the refreshed file's mtime so open() doesn't re-probe
-                // the same change again on its next call.
-                std::error_code wec;
-                auto wt = std::filesystem::last_write_time(entry.path, wec);
-                if (!wec) entry.lastWriteTime = wt;
-            } else {
-                spdlog::warn("MediaPool: invalidate reopen failed for '{}' "
-                             "(handle {}) — will retry on next getFrame",
-                             pathToUtf8(entry.path.filename()), handle);
-            }
-        } else {
-            spdlog::warn("MediaPool: invalidate '{}' — HANDLE released, "
-                         "decoder left closed (live-replace safe mode)",
-                         pathToUtf8(entry.path.filename()));
-        }
-    }
-
-    // Drop the dedicated scrub decoder so it reopens against the new file.
-    // Retirement waits for an in-flight conversion before freeing swscale.
+    if (entry.decoder) entry.decoder->close();
     retireScrubDecoder(handle);
-    // m_pathToHandle intentionally left intact — handle stays valid.
+    const auto path = entry.path;
+    auto revision = std::make_shared<MediaRevision>();
+    revision->needsProbe = true;
+    entry.revision = revision;
+    lock.unlock();
+
+    // Live replacement leaves handles closed until the next real request.
+    // An explicit probe can also block on I/O, so keep it outside m_mutex.
+    if (reopenDecoder) {
+        VideoDecoder probe;
+        if (probe.open(path))
+            acceptFreshProbe(handle, revision, probe.info());
+        else
+            spdlog::warn("MediaPool: will retry probe on next decode of handle {}", handle);
+    }
     return handle;  // caller evicts this media's GPU textures (keyed by
                     // mediaId): since the handle is preserved, the GPU
                     // texture cache key (handle,frame,tier) is unchanged

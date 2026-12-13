@@ -15,6 +15,8 @@
 #pragma once
 
 #include <QWidget>
+#include <QCache>
+#include <QIcon>
 
 class QTabWidget;
 class QTreeWidget;
@@ -88,6 +90,7 @@ private:
     PuppetLibraryPanel*  m_puppets{nullptr};
 
     bool                 m_iconMode{false};
+    QCache<QString, QIcon> m_icons{32 * 1024}; // approximate KiB at 192 x 192 or 32 x 32
     QToolButton*         m_btnDetail{nullptr};
     QToolButton*         m_btnIcons{nullptr};
 

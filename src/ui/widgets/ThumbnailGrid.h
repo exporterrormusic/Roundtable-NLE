@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,7 @@ struct ThumbnailItem
     uint32_t              labelColor{0xFF888888}; ///< Label color (RGBA)
     bool                  isFolder{false};     ///< True for bin/folder items in icon view
     QString               folderName;          ///< Bin name (non-empty for folder items)
+    uint64_t              sequenceId{0};        ///< Live identity for a synthetic sequence icon
 };
 
 /// Scrollable grid of thumbnail items
@@ -252,6 +254,9 @@ private:
     QPoint m_dragStart;
 
     // Generator
+    void enqueueThumbnail(const std::filesystem::path& path);
+    std::unordered_map<std::filesystem::path, uint64_t> m_requested;
+    uint64_t m_nextRequest{};
     ThumbnailGenerator* m_generator{nullptr};
 
     // Hover-scrub

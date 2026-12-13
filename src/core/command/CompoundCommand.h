@@ -38,6 +38,20 @@ public:
     }
     [[nodiscard]] std::string description() const override;
 
+    [[nodiscard]] bool audioSessionOnly() const noexcept override
+    {
+        for (const auto& cmd : m_commands)
+            if (!cmd || !cmd->audioSessionOnly()) return false;
+        return !m_commands.empty();
+    }
+
+    [[nodiscard]] bool affectsTimeline() const override
+    {
+        for (const auto& cmd : m_commands)
+            if (cmd && cmd->affectsTimeline()) return true;
+        return false;
+    }
+
     /// Number of sub-commands
     [[nodiscard]] size_t size() const noexcept { return m_commands.size(); }
 

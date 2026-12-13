@@ -133,7 +133,9 @@ void TimelineWorkspace::wireClipSelectionSignals() {
             // SequenceClip: open the nested sequence
             if (clip->clipType() == ClipType::Sequence) {
                 auto* seqClip = static_cast<SequenceClip*>(clip);
-                if (m_project && seqClip->sequenceIndex() < m_project->sequenceCount()) {
+                if (!m_project) return;
+                const auto childIndex = m_project->resolveSequenceIndex(*seqClip);
+                if (childIndex < m_project->sequenceCount()) {
                     // Premiere-style: if the playhead sits over this clip, open
                     // the inner sequence at the matching position. Map the
                     // parent-local offset through the clip's source-in + speed
@@ -148,7 +150,7 @@ void TimelineWorkspace::wireClipSelectionSignals() {
                         if (seekTick < 0) seekTick = 0;
                     }
                     auto* mw = qobject_cast<MainWindow*>(window());
-                    if (mw) mw->switchSequence(seqClip->sequenceIndex(), seekTick);
+                    if (mw) mw->switchSequence(childIndex, seekTick);
                 }
                 return;
             }

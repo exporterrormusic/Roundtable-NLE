@@ -30,7 +30,7 @@ std::shared_ptr<CachedFrame> CompositeService::buildSequenceClipFrame(
     if (!context.timeline)
         return frame;
 
-    auto* innerTimeline = resolveSequence(context, seqClip->sequenceIndex());
+    auto* innerTimeline = resolveSequence(context, *seqClip);
     if (!innerTimeline || innerTimeline == context.timeline)
         return frame;
 

@@ -86,6 +86,9 @@ struct AudioTrackSource
     uint64_t            trackId{0};
     std::shared_ptr<AudioSampleProvider> sampleProvider;
     std::shared_ptr<const std::vector<float>> sampleBuffer;
+    // The snapshot owns mapped PCM until its readers have left. Reclamation
+    // happens with retired snapshots on the control thread.
+    std::shared_ptr<const float> sampleLease;
     const float*        samples{nullptr};   // Interleaved float samples
     int64_t             totalFrames{0};     // Total frames in the buffer
     int64_t             startFrame{0};      // Frame offset into the timeline

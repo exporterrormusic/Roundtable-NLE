@@ -4,6 +4,7 @@
 
 #include "widgets/DockTitleBar.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include <QContextMenuEvent>
 #include <QDockWidget>
@@ -17,7 +18,6 @@
 #include <QPainter>
 #include <QResizeEvent>
 #include <QStyle>
-#include <QTabBar>
 
 namespace rt {
 
@@ -30,15 +30,18 @@ DockTitleBar::DockTitleBar(QDockWidget* dock, const QString& title,
     setTitle(title);
     applyTheme();
 
-    // Re-check tabbed state when dock floats/docks
+    // A hidden title receives no Show event when its dock leaves a tab
+    // group. Follow the owner through splits and saved-layout restores.
     connect(m_dock, &QDockWidget::topLevelChanged,
-            this, &DockTitleBar::updateVisibility);
+            this, &DockTitleBar::scheduleVisibilityUpdate);
+    connect(m_dock, &QDockWidget::dockLocationChanged,
+            this, &DockTitleBar::scheduleVisibilityUpdate);
+    connect(m_dock, &QDockWidget::visibilityChanged,
+            this, &DockTitleBar::scheduleVisibilityUpdate);
 }
 
 void DockTitleBar::buildUI()
 {
-    const auto& m = Theme::metrics();
-
     auto* layout = new QHBoxLayout(this);
     layout->setContentsMargins(10, 0, 6, 0);
     layout->setSpacing(4);
@@ -50,7 +53,7 @@ void DockTitleBar::buildUI()
     m_titleLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     layout->addWidget(m_titleLabel);
 
-    setFixedHeight(m.panelHeaderHeight);
+    setFixedHeight(WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this)));
 }
 
 void DockTitleBar::updateTitleLayout()
@@ -79,7 +82,7 @@ void DockTitleBar::resizeEvent(QResizeEvent* event)
 
     // For "Audio Meters", dynamically switch between single-line and stacked
     // based on available width to prevent text from being cut off.
-    if (m_isAudioMeters && m_titleLabel) {
+    if (m_isAudioMeters && m_titleLabel && !WorkspaceTheme::enabled(this)) {
         QFontMetrics fm(m_titleLabel->font());
         int singleWidth = fm.horizontalAdvance(QStringLiteral("Audio Meters"));
         // Account for layout margins (10 left + 6 right = 16) and some padding
@@ -94,7 +97,7 @@ void DockTitleBar::resizeEvent(QResizeEvent* event)
         } else {
             m_titleLabel->setText(QStringLiteral("Audio Meters"));
             m_titleLabel->setAlignment(Qt::AlignVCenter | Qt::AlignCenter);
-            setFixedHeight(Theme::metrics().panelHeaderHeight);
+            setFixedHeight(WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this)));
         }
         updateGeometry();
     }
@@ -108,15 +111,15 @@ void DockTitleBar::setTitle(const QString& title)
 
     if (title == QStringLiteral("Audio Meters")) {
         m_isAudioMeters = true;
-        m_titleLabel->setText(title);
+        m_titleLabel->setText(WorkspaceTheme::enabled(this) ? tr("Audio") : title);
         m_titleLabel->setAlignment(Qt::AlignVCenter | Qt::AlignCenter);
-        setFixedHeight(Theme::metrics().panelHeaderHeight);
+        setFixedHeight(m_tabbed ? 0 : WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this)));
         // resizeEvent will handle switching to stacked if needed
     } else {
         m_isAudioMeters = false;
         m_titleLabel->setText(title);
         m_titleLabel->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
-        setFixedHeight(Theme::metrics().panelHeaderHeight);
+        setFixedHeight(m_tabbed ? 0 : WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this)));
     }
 }
 
@@ -124,7 +127,7 @@ QSize DockTitleBar::sizeHint() const
 {
     if (m_tabbed)
         return {0, 0};
-    return {200, Theme::metrics().panelHeaderHeight};
+    return {200, WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this))};
 }
 
 QSize DockTitleBar::minimumSizeHint() const
@@ -137,21 +140,35 @@ QSize DockTitleBar::minimumSizeHint() const
         int stackedWidth = qMax(fm.horizontalAdvance(QStringLiteral("Audio")),
                                  fm.horizontalAdvance(QStringLiteral("Meters")));
         // Account for layout margins (10 left + 6 right = 16) and some padding
-        return {stackedWidth + 24, Theme::metrics().panelHeaderHeight};
+        return {stackedWidth + 24, WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this))};
     }
-    return {10, Theme::metrics().panelHeaderHeight};
+    return {10, WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this))};
 }
 
 void DockTitleBar::applyTheme()
 {
-    const auto& tc = Theme::colors();
+    const bool dark = WorkspaceTheme::enabled(this);
+    const auto& tc = WorkspaceTheme::colors(dark);
     const auto& ty = Theme::typography();
 
-    m_titleLabel->setStyleSheet(
-        QStringLiteral("QLabel { color: %1; font-size: %2px; font-weight: 600;"
-                        " letter-spacing: 0.5px; background: transparent; }")
-            .arg(Theme::rgb(tc.dockTitleText))
-            .arg(ty.sizeCaption));
+    const QString style =
+        QStringLiteral("QLabel { color: %1; font-size: %2px; font-weight: %4;"
+                        " letter-spacing: %3px; background: transparent; }")
+            .arg(Theme::rgb(dark ? tc.textBright : tc.dockTitleText))
+            .arg(dark ? 12 : ty.sizeCaption)
+            .arg(dark ? 0.0 : 0.5)
+            .arg(dark ? 400 : 600);
+    int header = WorkspaceTheme::headerHeight(dark);
+    if (m_isAudioMeters) {
+        const bool stacked = !dark && QFontMetrics(m_titleLabel->font())
+            .horizontalAdvance(QStringLiteral("Audio Meters")) > width() - 20;
+        m_titleLabel->setText(dark ? tr("Audio") : stacked
+            ? QStringLiteral("Audio\nMeters") : QStringLiteral("Audio Meters"));
+        if (stacked) header += 14;
+    }
+    setFixedHeight(m_tabbed ? 0 : header);
+    if (m_titleLabel->styleSheet() != style)
+        m_titleLabel->setStyleSheet(style);
 }
 
 void DockTitleBar::paintEvent(QPaintEvent* event)
@@ -164,20 +181,34 @@ void DockTitleBar::paintEvent(QPaintEvent* event)
     }
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, false);
-    const auto& tc = Theme::colors();
+    const bool dark = WorkspaceTheme::enabled(this);
+    const auto& tc = WorkspaceTheme::colors(dark);
 
-    // Background — subtle gradient for depth
     p.fillRect(rect(), tc.dockTitleBg);
 
     // Bottom separator
-    p.setPen(tc.border);
-    p.drawLine(0, height() - 1, width(), height() - 1);
+    if (!dark) {
+        p.setPen(tc.border);
+        p.drawLine(0, height() - 1, width(), height() - 1);
+    }
 
-    // Active-panel accent, aligned with the underline used by dock tabs.
-    if (m_dock && m_dock->property("panelFocused").toBool()) {
-        p.setPen(Qt::NoPen);
-        p.setBrush(tc.accent);
-        p.drawRect(0, height() - 2, width(), 2);
+    // In Dual Monitors the selected tab has its own underline. The
+    // workspace draws keyboard focus separately around the whole panel.
+    const bool focused = m_dock && m_dock->property("panelFocused").toBool();
+    if (dark) {
+        const int tabWidth = m_isAudioMeters ? width()
+            : qMin(width(), m_titleLabel->sizeHint().width() + 20);
+        const bool fits = width() >= tabWidth + 12;
+        if (fits && m_dock->features().testFlag(QDockWidget::DockWidgetMovable)) {
+            for (int row = -1; row <= 1; ++row)
+                p.fillRect(tabWidth - 1, height() / 2 + row * 3, 8, 1, tc.textSecondary);
+        }
+        if (focused && width() > 16) {
+            const int underline = fits ? tabWidth : tabWidth - 14;
+            p.fillRect(8, height() - 1, qMin(width() - 16, underline), 1, tc.textPrimary);
+        }
+    } else if (focused) {
+        p.fillRect(0, height() - 2, width(), 2, tc.accent);
     }
 
     --s_paintDepth;
@@ -230,36 +261,36 @@ void DockTitleBar::contextMenuEvent(QContextMenuEvent* event)
 
 bool DockTitleBar::event(QEvent* event)
 {
+    if (event->type() == QEvent::StyleChange && m_titleLabel)
+        applyTheme();
     if (event->type() == QEvent::Show ||
         event->type() == QEvent::ParentChange ||
         event->type() == QEvent::LayoutRequest) {
-        QMetaObject::invokeMethod(this, &DockTitleBar::updateVisibility,
-                                   Qt::QueuedConnection);
+        scheduleVisibilityUpdate();
     }
     return QWidget::event(event);
 }
 
+void DockTitleBar::scheduleVisibilityUpdate()
+{
+    if (m_visibilityQueued) return;
+    m_visibilityQueued = true;
+    QMetaObject::invokeMethod(this, [this] {
+        m_visibilityQueued = false;
+        updateVisibility();
+    }, Qt::QueuedConnection);
+}
+
 bool DockTitleBar::isTabbed() const
 {
-    if (!m_dock) return false;
-
+    if (!m_dock || m_dock->isFloating()) return false;
     auto* mainWin = qobject_cast<QMainWindow*>(m_dock->parentWidget());
-    if (!mainWin) {
-        // Floating docks inside a QDockWidgetGroupWindow
-        if (m_dock->isFloating()) {
-            auto* tlw = m_dock->window();
-            mainWin = qobject_cast<QMainWindow*>(tlw);
-        }
-        if (!mainWin) return false;
-    }
-
-    for (auto* tabBar : mainWin->findChildren<QTabBar*>()) {
-        if (!tabBar->isVisible()) continue;
-        for (int i = 0; i < tabBar->count(); ++i) {
-            if (tabBar->tabText(i) == m_dock->windowTitle())
-                return true;
-        }
-    }
+    if (!mainWin) return false;
+    // Qt can retain old tab bars across a layout switch. A matching text
+    // there (or on a sequence tab) says nothing about this dock's group.
+    for (auto* peer : mainWin->tabifiedDockWidgets(m_dock))
+        if (peer != m_dock && !peer->isHidden() && !peer->isFloating())
+            return true;
     return false;
 }
 
@@ -272,9 +303,10 @@ void DockTitleBar::updateVisibility()
         spdlog::trace("DockTitleBar::updateVisibility: re-entrancy detected, skipping");
         return;
     }
+    const bool tabbed = isTabbed();
+    if (m_tabbed == tabbed && isHidden() == tabbed) return;
     m_updatingVisibility = true;
-
-    m_tabbed = isTabbed();
+    m_tabbed = tabbed;
     // Qt still reserves a custom title bar's size hint when it is merely
     // hidden. Collapse it to a true zero-height shim so tab content starts
     // directly under the QMainWindow tab row.
@@ -283,7 +315,7 @@ void DockTitleBar::updateVisibility()
         setVisible(false);
     } else {
         setVisible(true);
-        setFixedHeight(Theme::metrics().panelHeaderHeight);
+        setFixedHeight(WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this)));
     }
     updateGeometry();
 

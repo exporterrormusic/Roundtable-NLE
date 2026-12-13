@@ -7,6 +7,7 @@
 #include "panels/effects/EffectControlsPanel.h"
 #include "widgets/ScrubbySpinBox.h"
 #include "Theme.h"
+#include "panels/effects/EffectControlsStyle.h"
 
 #include "timeline/Clip.h"
 #include "timeline/KeyframeTrack.h"
@@ -50,9 +51,48 @@ EffectControlsPanel::EffectControlsPanel(QWidget* parent)
     setFocusPolicy(Qt::ClickFocus);
     setAcceptDrops(true);
     setupUI();
+    syncInspectorAppearance();
 }
 
 EffectControlsPanel::~EffectControlsPanel() = default;
+
+void EffectControlsPanel::changeEvent(QEvent* event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::StyleChange || event->type() == QEvent::ParentChange)
+        syncInspectorAppearance();
+}
+
+void EffectControlsPanel::syncInspectorAppearance()
+{
+    if (!m_splitterContainer) return;
+    const bool compact = WorkspaceTheme::enabled(this);
+    if (m_compactInspector == compact) return;
+    m_compactInspector = compact;
+
+    // Keep the keyframe lanes beside their rows, with the existing draggable
+    // splitter. Wide third-party controls can still be reached by scrolling.
+    auto& outgoing = compact ? m_standardSplitterState : m_compactSplitterState;
+    const auto& incoming = compact ? m_compactSplitterState : m_standardSplitterState;
+    outgoing = m_splitter->saveState();
+    effectStyle::refreshHeights(this, compact);
+    if (m_blendModeCombo) {
+        const int padding = compact ? 0 : 2;
+        m_blendModeCombo->parentWidget()->layout()->setContentsMargins(36, padding, 6, padding);
+    }
+    m_scrollArea->setMinimumWidth(compact ? 248 : 380);
+    m_scrollArea->setHorizontalScrollBarPolicy(compact ? Qt::ScrollBarAsNeeded
+                                                     : Qt::ScrollBarAlwaysOff);
+    m_kfTimeline->setMinimumWidth(compact ? 48 : 100);
+    // A long clip label can shrink without forcing both monitors narrower.
+    m_clipNameLabel->setMinimumWidth(compact ? 1 : 0);
+    if (!incoming.isEmpty()) {
+        m_splitter->restoreState(incoming);
+    } else if (compact) {
+        m_splitter->setSizes({280, 48});
+    }
+    m_kfTimeline->update();
+}
 
 void EffectControlsPanel::beginWidgetEdit()
 {
@@ -77,7 +117,7 @@ ScrubbySpinBox* EffectControlsPanel::createScrubby(double min, double max,
     spin->setScrubStep(step);
     spin->setSingleStep(step);
     spin->setDecimals(decimals);
-    spin->setFixedHeight(22);
+    effectStyle::setHeight(spin, 22, 20);
     if (!suffix.isEmpty())
         spin->setSuffix(suffix);
 
@@ -87,13 +127,16 @@ ScrubbySpinBox* EffectControlsPanel::createScrubby(double min, double max,
         "  font-size: %2px; padding: 0 2px; }"
         "QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { width: 0; }")
         .arg(Theme::hex(tc.accent))
-        .arg(Theme::typography().sizeXs));
+        .arg(Theme::typography().sizeXs) + WorkspaceTheme::scrubbyRules()
+        + effectStyle::scoped(QStringLiteral("QDoubleSpinBox"),
+              QStringLiteral("font-size: 12px; font-weight: 400; min-width: 36px;")));
     return spin;
 }
 
 void EffectControlsPanel::setupUI()
 {
     const auto& tc = Theme::colors();
+    const auto& dark = WorkspaceTheme::colors(true);
     const auto& m  = Theme::metrics();
 
     auto* mainLayout = new QVBoxLayout(this);
@@ -102,18 +145,17 @@ void EffectControlsPanel::setupUI()
 
     // ── Header row (clip name + colored type badge) ─────────────────────
     auto* headerBar = new QWidget(this);
-    headerBar->setFixedHeight(28);
-    headerBar->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
-        .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+    effectStyle::setHeight(headerBar, 28, 25);
+    headerBar->setStyleSheet(QStringLiteral("QWidget { background: %1; border-bottom: 1px solid %2; }")
+        .arg(Theme::hex(tc.surface2), Theme::hex(tc.border))
+        + effectStyle::scoped(QStringLiteral("QWidget"),
+              QStringLiteral("background: %1; border-color: %2;").arg(dark.surface0.name(), dark.border.name())));
     auto* headerLayout = new QHBoxLayout(headerBar);
     headerLayout->setContentsMargins(m.spacingMd, 0, m.spacingMd, 0);
     headerLayout->setSpacing(m.spacingMd);
 
     m_clipNameLabel = new QLabel("No clip selected", headerBar);
-    m_clipNameLabel->setStyleSheet(QStringLiteral(
-        "QLabel { color: %1; font-size: %2px; font-weight: bold; background: transparent; }")
-        .arg(Theme::hex(tc.textPrimary))
-        .arg(Theme::typography().sizeXs));
+    m_clipNameLabel->setStyleSheet(effectStyle::sectionTitle());
     headerLayout->addWidget(m_clipNameLabel);
 
     headerLayout->addStretch();
@@ -132,8 +174,10 @@ void EffectControlsPanel::setupUI()
     // ── Search / filter bar ─────────────────────────────────────────────
     auto* searchBar = new QWidget(this);
     searchBar->setFixedHeight(26);
-    searchBar->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
-        .arg(Theme::hex(tc.surface1), Theme::hex(tc.border)));
+    searchBar->setStyleSheet(QStringLiteral("QWidget { background: %1; border-bottom: 1px solid %2; }")
+        .arg(Theme::hex(tc.surface1), Theme::hex(tc.border))
+        + effectStyle::scoped(QStringLiteral("QWidget"),
+              QStringLiteral("background: %1; border-color: %2;").arg(dark.surface0.name(), dark.border.name())));
     auto* searchLayout = new QHBoxLayout(searchBar);
     searchLayout->setContentsMargins(m.spacingMd, 2, m.spacingMd, 2);
     searchLayout->setSpacing(m.spacingXs);
@@ -150,7 +194,12 @@ void EffectControlsPanel::setupUI()
                  Theme::hex(tc.controlBorder),
                  QString::number(m.radiusSm),
                  Theme::hex(tc.accent))
-            .arg(Theme::typography().sizeXs));
+            .arg(Theme::typography().sizeXs)
+        + effectStyle::scoped(QStringLiteral("QLineEdit"),
+              QStringLiteral("color: %1; background: %2; border-color: %3; font-size: 12px;")
+                  .arg(dark.text.name(), dark.inputBg.name(), dark.border.name()))
+        + effectStyle::scoped(QStringLiteral("QLineEdit:focus"),
+              QStringLiteral("border-color: %1;").arg(dark.inputBorderFocus.name())));
     searchLayout->addWidget(m_searchField, 1);
 
     connect(m_searchField, &QLineEdit::textChanged, this, [this](const QString& text) {
@@ -199,9 +248,14 @@ void EffectControlsPanel::setupUI()
     m_scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_scrollArea->setStyleSheet(QStringLiteral(
         "QScrollArea { background: %1; border: none; }")
-        .arg(Theme::hex(tc.surface1)));
+        .arg(Theme::hex(tc.surface1))
+        + effectStyle::scoped(QStringLiteral("QScrollArea"),
+              QStringLiteral("background: %1;").arg(dark.surface0.name())));
 
     m_propContainer = new QWidget;
+    m_propContainer->setObjectName(QStringLiteral("InspectorTree"));
+    m_propContainer->setStyleSheet(
+        effectStyle::scoped(QStringLiteral("#InspectorTree"), QStringLiteral("background: #1e1e1e;")));
     m_propLayout = new QVBoxLayout(m_propContainer);
     m_propLayout->setContentsMargins(0, 0, 0, 0);
     m_propLayout->setSpacing(0);
@@ -234,13 +288,27 @@ void EffectControlsPanel::setupUI()
     });
     connect(m_kfTimeline, &KeyframeTimeline::maskPathChanged,
             this, &EffectControlsPanel::maskChanged);
+    // One Delete / copy target at a time (Premiere): selecting keyframes
+    // drops a selected effect or mask; selecting those drops the keyframes.
+    connect(m_kfTimeline, &KeyframeTimeline::keyframesSelected,
+            this, [this]() {
+        m_selectedEffectIndex = -1;
+        m_selectedAudioFxIndex = -1;
+        m_hasSelectedMask = false;
+        m_selectedMaskEffectId = 0;
+        m_selectedMaskId = 0;
+        m_opacitySelected = false;
+        refreshMaskOwnerHighlight();
+    });
 
     // ── Empty state label ───────────────────────────────────────────────
     m_emptyLabel = new QLabel(tr("Select a clip to view properties"), this);
     m_emptyLabel->setAlignment(Qt::AlignCenter);
     m_emptyLabel->setStyleSheet(QStringLiteral(
         "QLabel { color: %1; font-size: 13px; background: %2; border: none; }")
-        .arg(Theme::hex(tc.textTertiary), Theme::hex(tc.surface1)));
+        .arg(Theme::hex(tc.textTertiary), Theme::hex(tc.surface1))
+        + effectStyle::scoped(QStringLiteral("QLabel"),
+              QStringLiteral("color: %1; background: %2; font-size: 12px;").arg(dark.textSecondary.name(), dark.surface0.name())));
 
     // Stack splitter + empty label — show one at a time
     m_splitterContainer = new QWidget(this);
@@ -257,8 +325,10 @@ void EffectControlsPanel::setupUI()
     // ── Footer (live timecode display) ──────────────────────────────────
     auto* footer = new QWidget(this);
     footer->setFixedHeight(22);
-    footer->setStyleSheet(QStringLiteral("background: %1; border-top: 1px solid %2;")
-        .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+    footer->setStyleSheet(QStringLiteral("QWidget { background: %1; border-top: 1px solid %2; }")
+        .arg(Theme::hex(tc.surface2), Theme::hex(tc.border))
+        + effectStyle::scoped(QStringLiteral("QWidget"),
+              QStringLiteral("background: #1e1e1e; border-color: #303030;")));
     auto* footerLayout = new QHBoxLayout(footer);
     footerLayout->setContentsMargins(m.spacingMd, 0, m.spacingMd, 0);
     footerLayout->setSpacing(0);
@@ -267,7 +337,9 @@ void EffectControlsPanel::setupUI()
     m_footerTimecodeLabel->setStyleSheet(QStringLiteral(
         "QLabel { color: %1; font-size: %2px; font-family: Consolas; background: transparent; }")
         .arg(Theme::hex(tc.textSecondary))
-        .arg(Theme::typography().sizeXxs));
+        .arg(Theme::typography().sizeXxs)
+        + effectStyle::scoped(QStringLiteral("QLabel"),
+              QStringLiteral("color: #249aff; font-size: 11px;")));
     footerLayout->addWidget(m_footerTimecodeLabel);
     footerLayout->addStretch();
 
@@ -283,7 +355,11 @@ void EffectControlsPanel::setupUI()
         "QPushButton { color: %1; font-size: %3px; background: transparent; border: none; padding: 0 2px; }"
         "QPushButton:hover { color: %2; }")
         .arg(Theme::hex(tc.textSecondary), Theme::hex(tc.textBright))
-        .arg(Theme::typography().sizeXxs));
+        .arg(Theme::typography().sizeXxs)
+        + effectStyle::scoped(QStringLiteral("QPushButton:!hover"),
+              QStringLiteral("color: #989898; font-size: 11px;"))
+        + effectStyle::scoped(QStringLiteral("QPushButton:hover"),
+              QStringLiteral("font-size: 12px;")));
     connect(removeAllKfBtn, &QPushButton::clicked,
             this, &EffectControlsPanel::removeAllKeyframes);
     footerLayout->addWidget(removeAllKfBtn);

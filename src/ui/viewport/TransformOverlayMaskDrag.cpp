@@ -275,7 +275,7 @@ void OverlayMaskDrag::release(QMouseEvent* /*event*/)
         emit m_w.maskDragFinished(m_maskIndex, m_startMask,
                                   (*m_w.m_masks)[static_cast<size_t>(m_maskIndex)]);
     }
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
 }
 
 void OverlayMaskDrag::cancel()
@@ -287,7 +287,7 @@ void OverlayMaskDrag::cancel()
         (*m_w.m_masks)[static_cast<size_t>(m_maskIndex)] = m_startMask;
         emit m_w.maskLiveUpdate();
     }
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     m_w.update();
 }
 

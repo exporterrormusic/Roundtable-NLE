@@ -210,19 +210,27 @@ std::string ShotComposer::characterDisplayName(const std::string& storedName) co
 }
 
 void ShotComposer::setCharacterDisplayAlias(const QString& storedName,
-                                            const QString& displayName)
+                                            const QString& displayName, bool persist)
 {
     const std::string folderName = storedName.toStdString();
     const std::string realName = canonicalCharacterName(folderName);
     if (realName.empty())
         return;
 
+    if (!persist) {
+        m_presetManager.useLibraryAlias(realName, displayName.trimmed().toStdString());
+        refreshCharacterAliasViews();
+        return;
+    }
+
     // A sync before ModelManager is attached can use the folder key directly.
     // Remove that stale entry once the canonical shot character is available.
-    if (realName != folderName)
-        m_presetManager.setAlias(folderName, std::string{});
-
-    m_presetManager.setAlias(realName, displayName.trimmed().toStdString());
+    if (!m_presetManager.setAlias(realName, displayName.trimmed().toStdString()) ||
+        (realName != folderName && m_presetManager.aliases().contains(folderName) &&
+         !m_presetManager.setAlias(folderName, std::string{}))) {
+        showPresetSaveError(tr("The character alias could not be saved completely."));
+        return;
+    }
     refreshCharacterAliasViews();
 }
 
@@ -293,7 +301,10 @@ void ShotComposer::promptRenameCharacter(const std::string& realName)
         }
     }
 
-    m_presetManager.setAlias(realName, newName.toStdString());
+    if (!m_presetManager.setAlias(realName, newName.toStdString())) {
+        showPresetSaveError(tr("The character alias could not be saved."));
+        return;
+    }
     refreshCharacterAliasViews();
 }
 
@@ -432,24 +443,29 @@ QWidget* ShotComposer::createCharFilterColumn()
         if (!chosen) return;
 
         if (chosen == favoriteAct) {
-            m_presetManager.setCharacterGroup(
+            if (!m_presetManager.setCharacterGroup(
                 realName, group == ShotPresetManager::CharacterGroup::Favorite
                     ? ShotPresetManager::CharacterGroup::Normal
-                    : ShotPresetManager::CharacterGroup::Favorite);
+                    : ShotPresetManager::CharacterGroup::Favorite))
+                showPresetSaveError(tr("The character group could not be saved."));
             refreshShotList();
             return;
         }
         if (chosen == hideAct) {
-            m_presetManager.setCharacterGroup(
+            if (!m_presetManager.setCharacterGroup(
                 realName, group == ShotPresetManager::CharacterGroup::Hidden
                     ? ShotPresetManager::CharacterGroup::Normal
-                    : ShotPresetManager::CharacterGroup::Hidden);
+                    : ShotPresetManager::CharacterGroup::Hidden))
+                showPresetSaveError(tr("The character group could not be saved."));
             refreshShotList();
             return;
         }
 
         if (chosen == clearAct) {
-            m_presetManager.setAlias(realName, std::string{});
+            if (!m_presetManager.setAlias(realName, std::string{})) {
+                showPresetSaveError(tr("The character alias could not be cleared."));
+                return;
+            }
             refreshCharacterAliasViews();
             return;
         }
@@ -512,6 +528,13 @@ QWidget* ShotComposer::createShowFilterColumn()
     headerRow->addWidget(addShowBtn);
     colLayout->addLayout(headerRow);
 
+    m_migratePresetsBtn = new QPushButton(tr("Organize legacy shots…"));
+    m_migratePresetsBtn->setObjectName("MigrateLegacyShots");
+    m_migratePresetsBtn->setToolTip(tr("Review older shot files before moving them to show folders."));
+    m_migratePresetsBtn->setVisible(!m_presetManager.legacyPresets().empty());
+    colLayout->addWidget(m_migratePresetsBtn);
+    connect(m_migratePresetsBtn, &QPushButton::clicked, this, &ShotComposer::migrateLegacyPresets);
+
     connect(addShowBtn, &QPushButton::clicked, this, [this]() {
         if (m_destroying.load(std::memory_order_acquire)) return;
         bool ok = false;
@@ -520,7 +543,10 @@ QWidget* ShotComposer::createShowFilterColumn()
         if (!ok) return;
         name = name.trimmed();
         if (name.isEmpty()) return;
-        m_presetManager.addShow(name.toStdString());
+        if (!m_presetManager.addShow(name.toStdString())) {
+            showPresetSaveError(tr("The show could not be added."));
+            return;
+        }
         refreshShotList();
         // Select the newly added show so the user can immediately assign shots.
         if (m_showFilterList) {
@@ -616,12 +642,14 @@ QWidget* ShotComposer::createShowFilterColumn()
             if (file.isEmpty()) return;
             settings.setValue("Import/lastDir", QFileInfo(file).absolutePath());
             settings.sync();
-            m_presetManager.setShowThumbnail(show.toStdString(), file.toStdString());
+            if (!m_presetManager.setShowThumbnail(show.toStdString(), file.toStdString()))
+                showPresetSaveError(tr("The show thumbnail could not be saved."));
             refreshShotList();
             return;
         }
         if (clearThumbAct && chosen == clearThumbAct) {
-            m_presetManager.setShowThumbnail(show.toStdString(), std::string{});
+            if (!m_presetManager.setShowThumbnail(show.toStdString(), std::string{}))
+                showPresetSaveError(tr("The show thumbnail could not be cleared."));
             refreshShotList();
             return;
         }
@@ -652,20 +680,26 @@ QWidget* ShotComposer::createShowFilterColumn()
         for (const auto& [k, p] : m_presetManager.allPresets()) {
             if (p.hasShow(show.toStdString())) keysInShow.push_back(k);
         }
+        if (!newName.isEmpty() && knownShows().contains(newName, Qt::CaseInsensitive)) {
+            QMessageBox::warning(this, tr("Rename Show"), tr("That show name is already in use."));
+            return;
+        }
+        for (const auto& oldKey : keysInShow) {
+            const auto preset = m_presetManager.load(oldKey);
+            if (preset && m_presetManager.hasPreset(newStd, preset->name())) {
+                QMessageBox::warning(this, tr("Show Change"),
+                    tr("The destination already contains “%1”. No shots were moved.")
+                        .arg(QString::fromStdString(preset->name())));
+                return;
+            }
+        }
         for (const auto& oldKey : keysInShow) {
             auto preset = m_presetManager.load(oldKey);
             if (!preset) continue;
             preset->setShow(newStd);
-            if (!m_presetManager.save(*preset)) {
-                showPresetSaveError(tr("The show change stopped because a shot could not be saved."));
-                refreshShotList();
-                return;
-            }
-            if (!m_presetManager.remove(oldKey)) {
-                QMessageBox::warning(
-                    this, tr("Show Change Incomplete"),
-                    tr("A shot was saved in the new location, but its old copy could not be removed."
-                       " The remaining shots were not changed."));
+            if (!m_presetManager.saveRenamed(oldKey, *preset)) {
+                showPresetSaveError(tr("Stopped at “%1”. Earlier moves were kept.")
+                                    .arg(QString::fromStdString(oldKey)));
                 refreshShotList();
                 return;
             }
@@ -676,10 +710,10 @@ QWidget* ShotComposer::createShowFilterColumn()
             }
         }
         // Keep the show registry in sync with the rename/remove.
-        if (newStd.empty())
-            m_presetManager.removeShow(show.toStdString());
-        else
-            m_presetManager.renameShow(show.toStdString(), newStd);
+        const bool saved = newStd.empty()
+            ? m_presetManager.removeShow(show.toStdString())
+            : m_presetManager.renameShow(show.toStdString(), newStd);
+        if (!saved) showPresetSaveError(tr("Shot moves finished, but the show list could not be saved."));
 
         // Reflect the change in the COMPOSE shows edit if relevant.
         if (m_showsEdit && m_showsEdit->isEnabled())

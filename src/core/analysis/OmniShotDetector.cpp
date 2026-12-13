@@ -3,11 +3,12 @@
 #include "analysis/OmniShotDetector.h"
 #include "PathUtils.h"
 #include <spdlog/spdlog.h>
+#include <algorithm>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -78,153 +79,189 @@ int parseProgress(const std::string& line) {
     catch (...) { return -1; }
 }
 
+struct Handle
+{
+    HANDLE value{nullptr};
+    Handle() = default;
+    explicit Handle(HANDLE handle) : value(handle) {}
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    ~Handle() { close(); }
+    void close() {
+        if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        value = nullptr;
+    }
+};
+
+std::filesystem::path detectorDirectory()
+{
+    auto root = std::filesystem::path(L"tools/omnishotcut");
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(root / L"detect.py", ec)) return root;
+    if (const auto* appData = _wgetenv(L"LOCALAPPDATA"))
+        return std::filesystem::path(appData) / L"ROUNDTABLE/tools/omnishotcut";
+    return root;
+}
+
+struct DetectionFiles
+{
+    std::filesystem::path dir;
+    DetectionFiles() {
+        static std::atomic<uint64_t> serial{0};
+        dir = std::filesystem::temp_directory_path() /
+            ("rt-shot-" + std::to_string(GetCurrentProcessId()) + "-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+             + "-" + std::to_string(serial++));
+        if (!std::filesystem::create_directory(dir))
+            throw std::runtime_error("Cannot create scene detection directory");
+    }
+    ~DetectionFiles() {
+        std::error_code ec;
+        std::filesystem::remove(dir / L"cuts.json", ec);
+        std::filesystem::remove(dir / L"stderr.txt", ec);
+        std::filesystem::remove(dir, ec);
+    }
+};
+
 } // anon
 
 OmniShotDetector::~OmniShotDetector() { cancel(); m_worker.stop(); }
 void OmniShotDetector::cancel() { m_cancelled.store(true); }
 bool OmniShotDetector::isAvailable() {
-    // Check both install dir and user data dir
-    std::ifstream t1("tools/omnishotcut/detect.py");
-    if (t1.good()) return true;
-    std::ifstream t2(std::string(getenv("LOCALAPPDATA") ? getenv("LOCALAPPDATA") : "") + "/ROUNDTABLE/tools/omnishotcut/detect.py");
-    return t2.good();
+    std::error_code ec;
+    return std::filesystem::is_regular_file(detectorDirectory() / L"detect.py", ec);
 }
 
 void OmniShotDetector::detectAsync(
     const std::filesystem::path& mp, int64_t sf, int64_t ef, float th,
     SceneDetectProgressFn onP, SceneDetectCompleteFn onC, SceneDetectErrorFn onE)
 {
-    m_worker.join();   // the previous detection, if any
-    m_cancelled.store(false); m_running.store(true);
+    cancel();
+    m_worker.join();
+    m_cancelled.store(false);
+    m_running.store(true);
     m_worker.start("Shot detection",
-                   [this, mp, sf, ef, th, onP = std::move(onP), onC = std::move(onC),
-                    onE = std::move(onE)](std::stop_token) {
-                       workerFunc(mp, sf, ef, th, onP, onC, onE);
-                   });
+        [this, mp, sf, ef, th, onP = std::move(onP), onC = std::move(onC),
+         onE = std::move(onE)](std::stop_token) {
+            std::vector<DetectedCut> cuts;
+            std::string error;
+            try {
+                cuts = workerFunc(mp, sf, ef, th, onP);
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+            if (m_cancelled.load()) error = "Scene detection cancelled";
+            m_running.store(false);
+            if (!error.empty()) {
+                if (onE) onE(std::move(error));
+            } else if (onC) {
+                onC(std::move(cuts));
+            }
+        });
 }
 
-void OmniShotDetector::workerFunc(
-    std::filesystem::path mp, int64_t, int64_t, float,
-    SceneDetectProgressFn onP, SceneDetectCompleteFn onC, SceneDetectErrorFn onE)
+std::vector<DetectedCut> OmniShotDetector::workerFunc(
+    const std::filesystem::path& media, int64_t start, int64_t end, float,
+    const SceneDetectProgressFn& onProgress)
 {
-    spdlog::info("OmniShot: {}", pathToUtf8(mp));
+    if (m_cancelled.load()) return {};
+    if (start < 0 || end <= start) throw std::runtime_error("Invalid scene detection range");
+    if (!std::filesystem::is_regular_file(media)) throw std::runtime_error("Cannot read video");
+    const auto root = detectorDirectory();
+    const auto script = root / L"detect.py";
+    const auto checkpoint = root / L"checkpoints/OmniShotCut_ckpt.pth";
+    if (!std::filesystem::is_regular_file(script) || !std::filesystem::is_regular_file(checkpoint))
+        throw std::runtime_error("OmniShotCut tools or model are missing");
 
-    std::string outPath = pathToUtf8(std::filesystem::temp_directory_path() / "omni_out.json");
-    std::string errPath = pathToUtf8(std::filesystem::temp_directory_path() / "omni_err.txt");
-    std::string batPath = pathToUtf8(std::filesystem::temp_directory_path() / "omni_run.bat");
-    std::remove(outPath.c_str());
-    std::remove(errPath.c_str());
-
-    // Build a .bat file so the command runs in cmd.exe (proper PATH, stderr redirect)
-    {
-        std::ofstream bat(batPath);
-        bat << "@echo off\r\n";
-        bat << "cd /d \"" << pathToUtf8(std::filesystem::current_path()) << "\"\r\n";
-        bat << "python tools/omnishotcut/detect.py"
-            << " --input \"" << pathToUtf8(mp) << "\""
-            << " --checkpoint tools/omnishotcut/checkpoints/OmniShotCut_ckpt.pth"
-            << " --output \"" << outPath << "\""
-            << " 2>\"" << errPath << "\"\r\n";
-    }
-
-    std::string cmdStr = "cmd /c \"\"" + batPath + "\"\"";
-    spdlog::info("OmniShot: cmd={}", batPath);
-
-    // ── Create stdout pipe ──
+    DetectionFiles files;
+    const auto output = files.dir / L"cuts.json";
+    const auto errors = files.dir / L"stderr.txt";
+    // All path arguments are files (never a directory with a trailing slash).
+    // Do not pass through a shell, where percent signs expand or & splits commands.
+    std::wstring command = L"python.exe -u \"" + script.wstring() + L"\" --input \"" + media.wstring()
+        + L"\" --checkpoint \"" + checkpoint.wstring() + L"\" --output \"" + output.wstring()
+        + L"\" --start-frame " + std::to_wstring(start) + L" --end-frame " + std::to_wstring(end);
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE hRead = nullptr, hWrite = nullptr;
-    CreatePipe(&hRead, &hWrite, &sa, 0);
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    Handle reader, writer;
+    if (!CreatePipe(&reader.value, &writer.value, &sa, 0)
+        || !SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0))
+        throw std::runtime_error("Cannot create scene detection progress pipe");
+    Handle err(CreateFileW(errors.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    Handle input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (err.value == INVALID_HANDLE_VALUE || input.value == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("Cannot open scene detection log");
+    Handle job(CreateJobObjectW(nullptr, nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job.value || !SetInformationJobObject(job.value, JobObjectExtendedLimitInformation,
+                                                &limits, sizeof(limits)))
+        throw std::runtime_error("Cannot create scene detection process group");
 
-    STARTUPINFOA si{}; si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = hWrite;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = input.value;
+    si.hStdOutput = writer.value;
+    si.hStdError = err.value;
     PROCESS_INFORMATION pi{};
-
-    if (!CreateProcessA(nullptr, cmdStr.data(), nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(hRead); CloseHandle(hWrite);
-        std::remove(batPath.c_str());
-        if (onE) onE("Failed to launch Python (err " + std::to_string(GetLastError()) + ")");
-        m_running.store(false); return;
-    }
-    CloseHandle(hWrite);
-
-    // ── Create a Windows Job Object so ALL descendants (cmd → python →
-    // ffmpeg) are killed together, not just the immediate child. ──────
-    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
-    if (hJob) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation,
-                                &jeli, sizeof(jeli));
-        AssignProcessToJobObject(hJob, pi.hProcess);
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi))
+        throw std::runtime_error("Failed to launch Python (err " + std::to_string(GetLastError()) + ")");
+    Handle process(pi.hProcess), thread(pi.hThread);
+    writer.close();
+    err.close();
+    // Assign before Python can launch ffmpeg.
+    if (!AssignProcessToJobObject(job.value, process.value) || ResumeThread(thread.value) == DWORD(-1)) {
+        TerminateProcess(process.value, 1);
+        throw std::runtime_error("Cannot start the scene detection process group");
     }
 
-    // ── Poll for stdout progress ──
-    auto t0 = std::chrono::steady_clock::now();
     int lastPct = 0;
+    std::string pending;
     while (!m_cancelled.load()) {
-        if (WaitForSingleObject(pi.hProcess, 200) == WAIT_OBJECT_0) break;
-        std::string out = readAll(hRead);
-        if (!out.empty()) {
-            // Parse progress lines
-            std::istringstream iss(out);
-            std::string line;
-            while (std::getline(iss, line)) {
-                int p = parseProgress(line);
-                if (p >= 0 && p > lastPct) { lastPct = p; if (onP) onP(p / 100.0f, 0, 100); }
+        const DWORD status = WaitForSingleObject(process.value, 100);
+        if (status == WAIT_OBJECT_0) break;
+        if (status != WAIT_TIMEOUT) throw std::runtime_error("Scene detection worker failed");
+        pending += readAll(reader.value);
+        size_t pos;
+        while ((pos = pending.find('\n')) != std::string::npos) {
+            const int pct = parseProgress(pending.substr(0, pos));
+            pending.erase(0, pos + 1);
+            if (pct > lastPct && pct < 100) {
+                lastPct = pct;
+                if (onProgress) onProgress(pct / 100.0f, start + (end - start) * pct / 100, end);
             }
         }
+        if (pending.size() > 8192) pending.clear();
     }
-
-    // Read any remaining output
-    std::string outRemain = readAll(hRead);
-    CloseHandle(hRead);
-
-    // ── Check for cancellation BEFORE closing process handles ─────
+    job.close();
     if (m_cancelled.load()) {
-        // Close the job object — KILL_ON_JOB_CLOSE flag terminates the
-        // entire process tree (cmd.exe + python.exe + any ffmpeg children
-        // spawned by detect.py) so nothing gets orphaned.
-        if (hJob) { CloseHandle(hJob); hJob = nullptr; }
-        WaitForSingleObject(pi.hProcess, 5000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        std::remove(outPath.c_str()); std::remove(batPath.c_str());
-        m_running.store(false);
-        return;
+        WaitForSingleObject(process.value, 1000);
+        return {};
     }
 
-    DWORD ec = 0; GetExitCodeProcess(pi.hProcess, &ec);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    if (hJob) CloseHandle(hJob); // clean up job (children should already be gone)
-    if (onP) onP(1.0f, 100, 100);
-
-    // Read error file
-    std::string errText;
-    { std::ifstream ef(errPath); if (ef.is_open()) { std::stringstream ss; ss << ef.rdbuf(); errText = ss.str(); } }
-
-    std::ifstream in(outPath);
-    if (!in.is_open()) {
-        std::string msg = "OmniShotCut failed (code " + std::to_string(ec) + ")";
-        if (!errText.empty()) { msg += ":\n" + errText; spdlog::warn("OmniShot: {}", errText); }
-        if (onE) onE(msg);
-        std::remove(outPath.c_str()); std::remove(errPath.c_str()); std::remove(batPath.c_str());
-        m_running.store(false); return;
+    DWORD exitCode = 0;
+    std::ifstream in(output);
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const auto json = buffer.str();
+    if (const auto error = getJsonStr(json, "error"); !error.empty()) throw std::runtime_error(error);
+    if (!GetExitCodeProcess(process.value, &exitCode) || exitCode != 0
+        || json.find("\"cuts\":") == std::string::npos || json.find(']') == std::string::npos) {
+        std::ifstream log(errors);
+        std::string message(4096, '\0');
+        log.read(message.data(), static_cast<std::streamsize>(message.size()));
+        message.resize(static_cast<size_t>(log.gcount()));
+        throw std::runtime_error("OmniShotCut failed (code " + std::to_string(exitCode) + ")\n" + message);
     }
-
-    std::stringstream buf; buf << in.rdbuf(); in.close();
-    std::remove(outPath.c_str()); std::remove(errPath.c_str()); std::remove(batPath.c_str());
-
-    std::string json = buf.str();
-    std::string err = getJsonStr(json, "error");
-    if (!err.empty()) { if (onE) onE(err); m_running.store(false); return; }
     auto cuts = parseCuts(json);
-    spdlog::info("OmniShot: {} cuts", cuts.size());
-    if (onC) onC(std::move(cuts));
-    m_running.store(false);
+    std::erase_if(cuts, [start, end](const auto& cut) {
+        return cut.frameNumber <= start || cut.frameNumber >= end;
+    });
+    if (onProgress) onProgress(1.0f, end, end);
+    return cuts;
 }
 
 } // namespace rt

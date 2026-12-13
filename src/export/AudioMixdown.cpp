@@ -11,6 +11,9 @@
 #include "timeline/Transition.h"
 #include "audio/AudioFile.h"
 #include "audio/AudioRegionReader.h"
+#include "audio/TimelineAudioMix.h"
+#include "playback/EngineContracts.h"
+#include "project/Project.h"
 #include "audiofx/FxChain.h"
 #include "effects/Effect.h"
 #include "effects/EffectStack.h"
@@ -27,6 +30,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/frame.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 }
@@ -35,6 +39,8 @@ extern "C" {
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <numeric>
+#include <limits>
 
 namespace rt {
 
@@ -62,22 +68,23 @@ struct AudioMixStream::ClipSource
     /// A cross-dissolve touching this clip: a fade-out when the clip is its
     /// left side, a fade-in when it is the right side.
     struct TransitionFade {
-        double tStartSec;
-        double tEndSec;
+        int64_t startTick;
+        int64_t endTick;
         bool   isLeft;  // true = fade-out, false = fade-in
     };
 
     std::string mediaPath;
     int         audioStreamIndex{-1};
+    bool        knownOffline{false};
 
     int64_t mixStart{0};       ///< first output frame, from the range start
     int64_t mixFrames{0};      ///< frames requested from the source region
     int64_t sourceStart{0};    ///< region start, output-rate domain
-    double  readStartSec{0.0};
-    double  clipStartSec{0.0};
-    double  clipEndSec{0.0};
-    double  fadeInSec{0.0};
-    double  fadeOutSec{0.0};
+    int64_t readStartTick{0};
+    int64_t clipOffsetTicks{0};     ///< timeline offset, negative on a pre-roll handle
+    int64_t clipDurationTicks{0};   ///< natural timeline length, excluding handles
+    int64_t fadeInTicks{0};
+    int64_t fadeOutTicks{0};
     std::vector<TransitionFade> transFades;
     std::vector<EffectType>     channelFills;   ///< enabled fill effects, stack order
     audiofx::FxChain fx;
@@ -92,7 +99,7 @@ struct AudioMixStream::ClipSource
     std::vector<float> fxAhead;   ///< processed frames not handed out yet
     KeyframeTrack<float> volumeCurve{1.0f};   ///< clip volume, clip-local ticks
     bool    volumeKeyed{false};               ///< apply volumeCurve per sample
-    float   volume{1.0f};      ///< clip volume x master volume
+    float   volume{1.0f};      ///< clip volume x track volume
     float   pan{0.0f};
 
     // Opened when the clip's first block comes up; released once it is done
@@ -129,9 +136,10 @@ struct AudioMixStream::ClipSource
         return std::abs(speed - 1.0) >= 0.001;
     }
 
-    /// Up to `wanted` output frames (interleaved, sourceChannels) into
-    /// `out`; fewer only when the source has run out.
-    int64_t readOutput(int64_t wanted, std::vector<float>& out);
+    /// Playback bakes fills and latency-compensated clip effects into the
+    /// decoded source before resampling or time stretching.
+    int64_t readProcessed(int64_t wanted, std::vector<float>& out, std::vector<float>& fxScratch);
+    int64_t readOutput(int64_t wanted, std::vector<float>& out, std::vector<float>& fxScratch);
 
     void release()
     {
@@ -147,9 +155,10 @@ struct AudioMixStream::ClipSource
     }
 };
 
-int64_t AudioMixStream::ClipSource::readOutput(int64_t wanted, std::vector<float>& out)
+int64_t AudioMixStream::ClipSource::readOutput(int64_t wanted, std::vector<float>& out,
+                                              std::vector<float>& fxScratch)
 {
-    if (!atSpeed()) return reader->read(wanted, out);
+    if (!atSpeed()) return readProcessed(wanted, out, fxScratch);
 
     const size_t ch = sourceChannels;
     out.resize(static_cast<size_t>(wanted) * ch);
@@ -184,7 +193,7 @@ int64_t AudioMixStream::ClipSource::readOutput(int64_t wanted, std::vector<float
                 flushed = true;
                 continue;
             }
-            const int64_t n = reader->read(kChunkFrames, chunk);
+            const int64_t n = readProcessed(kChunkFrames, chunk, fxScratch);
             if (n <= 0) { sourceEnded = true; continue; }
             stretch->putSamples(chunk.data(), static_cast<unsigned>(n));
         }
@@ -200,7 +209,7 @@ int64_t AudioMixStream::ClipSource::readOutput(int64_t wanted, std::vector<float
     for (; got < wanted; ++got) {
         const auto i0 = static_cast<int64_t>(std::floor(pendingPos));
         while (i0 + 1 >= pendingFrames() && !sourceEnded) {
-            const int64_t n = reader->read(kChunkFrames, chunk);
+            const int64_t n = readProcessed(kChunkFrames, chunk, fxScratch);
             if (n <= 0) { sourceEnded = true; break; }
             pending.insert(pending.end(), chunk.begin(),
                            chunk.begin() + static_cast<ptrdiff_t>(n * ch));
@@ -226,28 +235,43 @@ int64_t AudioMixStream::ClipSource::readOutput(int64_t wanted, std::vector<float
     return got;
 }
 
-AudioMixStream::AudioMixStream(const Timeline& timeline, const AudioMixdownConfig& config)
+AudioMixStream::AudioMixStream(const Timeline& timeline, const AudioMixdownConfig& config,
+                               const RenderSnapshot* snapshot)
     : m_sampleRate(config.sampleRate)
     , m_channels(config.channels)
+    , m_masterVolume(config.masterVolume)
 {
-    if (config.sampleRate == 0 || config.channels == 0) {
-        m_lastError = "AudioMixdown: Invalid output format";
+    const double maxTime = static_cast<double>(std::numeric_limits<int64_t>::max()) /
+                           std::max<int64_t>(config.sampleRate, kTicksPerSecond);
+    if (!config.sampleRate || !config.channels || !std::isfinite(config.masterVolume) ||
+        !std::isfinite(config.startTime) || !std::isfinite(config.endTime) ||
+        config.startTime < 0 || config.startTime >= maxTime || config.endTime >= maxTime) {
+        m_lastError = "AudioMixdown: Invalid output format or time range";
         return;
     }
 
-    // Determine render range
-    const double startSec = config.startTime;
-    double endSec = config.endTime;
-    if (endSec <= startSec) {
-        endSec = ticksToSeconds(timeline.duration());
-    }
-    if (endSec <= startSec) {
+    // Resolve in ticks first, then convert absolute endpoints to output samples.
+    // Truncating floating-point seconds separately for each clip can lose a
+    // sample at a cut and makes a range export differ from the full mix.
+    const timeline_audio::TimelineAudioWindow window{
+        std::llround(config.startTime * kTicksPerSecond),
+        config.endTime > config.startTime
+            ? std::llround(config.endTime * kTicksPerSecond) : timeline.duration()};
+    const auto outputFrame = [this](int64_t tick) {
+        return av_rescale(tick, m_sampleRate, kTicksPerSecond);
+    };
+    const int64_t firstOutput = outputFrame(window.startFrame);
+    if (window.endFrame <= window.startFrame || outputFrame(window.endFrame) <= firstOutput) {
         m_lastError = "AudioMixdown: Empty timeline";
         return;
     }
-
-    m_duration    = endSec - startSec;
-    m_totalFrames = static_cast<int64_t>(m_duration * config.sampleRate);
+    m_duration = ticksToSeconds(window.endFrame - window.startFrame);
+    m_totalFrames = outputFrame(window.endFrame) - firstOutput;
+    const auto resolve = [&](const SequenceClip& nested) -> const Timeline* {
+        if (snapshot) return snapshot->resolveNested(nested);
+        const auto* project = timeline.owningProject();
+        return project ? project->sequence(project->resolveSequenceIndex(nested)) : nullptr;
+    };
 
     // Check for solo tracks
     bool hasSolo = false;
@@ -279,96 +303,69 @@ AudioMixStream::AudioMixStream(const Timeline& timeline, const AudioMixdownConfi
             busIndex = static_cast<int>(m_buses.size()) - 1;
         }
 
+        // Expand the same synthetic clips as playback, resolving exclusively
+        // through the immutable queue snapshot when supplied.
+        std::vector<const AudioClip*> active;
+        std::vector<std::unique_ptr<AudioClip>> nestedClips;
         for (size_t ci = 0; ci < track->clipCount(); ++ci) {
-            const Clip* clip = track->clip(ci);
-            if (!clip || !clip->isAudio()) continue;
-
-            // Get clip timing relative to render range
-            const double clipStartSec = ticksToSeconds(clip->timelineIn());
-            const double clipEndSec   = ticksToSeconds(clip->timelineOut());
-
-            // Skip clips outside render range (with extension margins — see below)
-            if (clipEndSec <= startSec || clipStartSec >= endSec) continue;
-
-            // Cast to AudioClip to get media path and properties
-            const auto* aclip = dynamic_cast<const AudioClip*>(clip);
-            if (!aclip || aclip->mediaPath().empty()) continue;
+            const auto* clip = track->clip(ci);
+            if (!clip || !clip->isEnabled()) continue;
+            if (const auto* audio = dynamic_cast<const AudioClip*>(clip)) {
+                active.push_back(audio);
+            } else if (const auto* nested = dynamic_cast<const SequenceClip*>(clip)) {
+                if (nested->timelineIn() >= window.endFrame || nested->timelineOut() <= window.startFrame)
+                    continue;
+                const size_t first = nestedClips.size();
+                if (!timeline_audio::expandSequenceAudio(
+                        *nested, &timeline, resolve, 0, nestedClips, {}, window)) {
+                    m_lastError = "AudioMixdown: Unresolved, cyclic or too deeply nested audio "
+                        "in sequence clip " + std::to_string(nested->id()) + " at tick " +
+                        std::to_string(std::max(window.startFrame, nested->timelineIn()));
+                    m_totalFrames = 0;
+                    return;
+                }
+                for (size_t i = first; i < nestedClips.size(); ++i)
+                    active.push_back(nestedClips[i].get());
+            }
+        }
+        for (const auto* aclip : active) {
+            if (aclip->mediaPath().empty()) continue;
+            const auto clipId = aclip->id();
+            const auto handles = timeline_audio::computeClipTransitionExtension(track, clipId);
+            const auto region = timeline_audio::computeTimelineAudioRegion(
+                *aclip, &window, handles.beforeTicks, handles.afterTicks);
+            if (!region) continue;
 
             auto source = std::make_unique<ClipSource>();
-
-            // ── Compute transition extensions for crossfades ────────────
-            // Cross-dissolve transitions straddle the edit point: the left
-            // clip needs to be read past its natural end, and the right clip
-            // before its natural start. Without this, the overlap needed for
-            // a crossfade doesn't exist and the transition collapses to
-            // fade-out-to-silence then fade-in.
-            const uint64_t clipId = clip->id();
-            double extBeforeSec = 0.0;
-            double extAfterSec  = 0.0;
-
-            for (size_t tri = 0; tri < track->transitionCount(); ++tri) {
-                const Transition* trans = track->transition(tri);
-                if (!trans) continue;
-                int64_t tStart, tEnd;
-                trans->getRange(tStart, tEnd);
-                const int64_t tDur = tEnd - tStart;
-                if (tDur <= 0) continue;
-
-                if (trans->leftClipId == clipId) {
-                    // Fade-out: clip extends past its natural end
-                    const double after = ticksToSeconds(tEnd - clip->timelineOut());
-                    if (after > extAfterSec) extAfterSec = after;
-                    source->transFades.push_back({ticksToSeconds(tStart), ticksToSeconds(tEnd), true});
-                }
-                if (trans->rightClipId == clipId) {
-                    // Fade-in: clip extends before its natural start
-                    const double before = ticksToSeconds(clip->timelineIn() - tStart);
-                    if (before > extBeforeSec) extBeforeSec = before;
-                    source->transFades.push_back({ticksToSeconds(tStart), ticksToSeconds(tEnd), false});
-                }
-            }
-
-            // ── Extended read range ─────────────────────────────────────
-            // Extend the timeline region by transition pre/post-roll, then
-            // clamp to the render range and source file boundaries.
-            const double readStartSec = std::max(clipStartSec - extBeforeSec, startSec);
-            const double readEndSec   = std::min(clipEndSec   + extAfterSec,  endSec);
-            if (readEndSec <= readStartSec) continue;
-
-            source->mixStart  = static_cast<int64_t>((readStartSec - startSec) * config.sampleRate);
-            source->mixFrames = static_cast<int64_t>((readEndSec - readStartSec) * config.sampleRate);
+            const auto start = outputFrame(region->timelineStartFrame);
+            source->mixStart = start - firstOutput;
+            source->mixFrames = outputFrame(region->timelineEndFrame) - start;
             if (source->mixFrames <= 0) continue;
-
-            // Compute source read offset, backing up by the extension.
-            // The region is SOURCE time: timeline seconds x clip speed.
-            const double clipSpeed = std::max(1e-6, std::abs(aclip->speed()));
-            source->speed         = clipSpeed;
+            source->speed = std::max(1e-6, std::abs(aclip->speed()));
             source->maintainPitch = aclip->maintainPitch();
-            double sourceStartSec = ticksToSeconds(clip->sourceIn());
-            sourceStartSec += (readStartSec - clipStartSec) * clipSpeed;
-            if (sourceStartSec < 0.0) {
-                // Not enough source before sourceIn; shift the timeline
-                // region forward to stay aligned with available source.
-                // The first 'deficit' seconds of the timeline region will
-                // have no source data — this is handled naturally by the
-                // fade envelope (pre-clip-start samples get gain=0).
-                sourceStartSec = 0.0;
-            }
+            source->sourceStart = outputFrame(region->sourceStartFrame);
+            source->readStartTick = region->timelineStartFrame;
+            source->clipOffsetTicks = region->timelineStartFrame - aclip->timelineIn();
+            source->clipDurationTicks = aclip->duration();
 
-            // The region is read in the OUTPUT sample-rate domain (windowed-
-            // sinc conversion when the source rate differs; nearest-neighbor
-            // mapping aliased every 44.1 kHz source in a 48 kHz export —
-            // cleanup audit §5.5).
-            source->sourceStart = std::max<int64_t>(0, static_cast<int64_t>(
-                sourceStartSec * config.sampleRate));
+            for (const auto& transition : track->transitions()) {
+                if (transition.leftClipId != clipId && transition.rightClipId != clipId) continue;
+                int64_t startTick, endTick;
+                transition.getRange(startTick, endTick);
+                if (endTick <= startTick) continue;
+                source->transFades.push_back({startTick - aclip->timelineIn(),
+                                              endTick - aclip->timelineIn(),
+                                              transition.leftClipId == clipId});
+            }
 
             // Open on the clip's chosen audio stream (-1 = auto/best) so the
             // export uses the SAME stream the user picked for preview.
             source->mediaPath        = aclip->mediaPath();
             source->audioStreamIndex = aclip->audioStreamIndex();
+            source->knownOffline     = aclip->isOffline();
 
             // Channel fill effects (applied to stereo sources only).
-            const auto& fxStack = clip->effects();
+            const auto& fxStack = aclip->effects();
             for (size_t ei = 0; ei < fxStack.effectCount(); ++ei) {
                 const auto& fx = fxStack.effect(ei);
                 if (!fx.isEnabled()) continue;
@@ -384,11 +381,8 @@ AudioMixStream::AudioMixStream(const Timeline& timeline, const AudioMixdownConfi
             }
 
             source->busIndex     = busIndex;
-            source->readStartSec = readStartSec;
-            source->clipStartSec = clipStartSec;
-            source->clipEndSec   = clipEndSec;
-            source->fadeInSec    = ticksToSeconds(aclip->fadeInDuration());
-            source->fadeOutSec   = ticksToSeconds(aclip->fadeOutDuration());
+            source->fadeInTicks = aclip->fadeInDuration();
+            source->fadeOutTicks = aclip->fadeOutDuration();
 
             // ── Volume and pan ──────────────────────────────────────────
             // Keyframed volume (rubber band / ducking) follows the curve per
@@ -396,15 +390,22 @@ AudioMixStream::AudioMixStream(const Timeline& timeline, const AudioMixdownConfi
             if (aclip->volume().keyframeCount() > 0) {
                 source->volumeCurve = aclip->volume();
                 source->volumeKeyed = true;
-                source->volume = config.masterVolume;
+                source->volume = track->volume();
             } else {
-                source->volume = aclip->volume().evaluate(0) * config.masterVolume;
+                source->volume = track->volume() * aclip->volume().evaluate(0);
             }
-            source->pan    = aclip->pan().evaluate(clip->timelineIn());
+            source->pan = timeline_audio::clipPan(*track, *aclip);
 
             m_clips.push_back(std::move(source));
         }
     }
+    // The cursor advances monotonically. Do not visit every future and
+    // retired clip in every block of a sparse timeline.
+    m_byStart.resize(m_clips.size());
+    std::iota(m_byStart.begin(), m_byStart.end(), size_t{0});
+    std::sort(m_byStart.begin(), m_byStart.end(), [this](size_t a, size_t b) {
+        return m_clips[a]->mixStart < m_clips[b]->mixStart;
+    });
 }
 
 AudioMixStream::~AudioMixStream() = default;
@@ -412,23 +413,40 @@ AudioMixStream::~AudioMixStream() = default;
 int64_t AudioMixStream::read(float* out, int64_t frames)
 {
     const int64_t blockFrames = std::min(frames, m_totalFrames - m_position);
-    if (!out || blockFrames <= 0) return 0;
+    if (!out || blockFrames <= 0 || !m_lastError.empty()) return 0;
 
     const size_t blockSamples = static_cast<size_t>(blockFrames) * m_channels;
     std::fill(out, out + blockSamples, 0.0f);
     for (auto& bus : m_buses) bus.input.assign(blockSamples, 0.0f);
-    // Clips sum in track order, then clip order, every block: each output
-    // sample accumulates in the same order whatever the block size.
-    for (auto& clip : m_clips) {
-        if (clip->done || clip->mixStart >= m_position + blockFrames) continue;
+    const size_t priorActive = m_active.size();
+    while (m_nextStart < m_byStart.size() &&
+           m_clips[m_byStart[m_nextStart]]->mixStart < m_position + blockFrames) {
+        m_active.push_back(m_byStart[m_nextStart++]);
+    }
+    // Preserve the exact floating point accumulation order across block sizes.
+    if (m_active.size() != priorActive) std::sort(m_active.begin(), m_active.end());
+    size_t keep = 0;
+    for (const size_t index : m_active) {
+        auto& clip = m_clips[index];
         float* target = clip->busIndex >= 0
             ? m_buses[static_cast<size_t>(clip->busIndex)].input.data() : out;
         mixClip(*clip, target, blockFrames);
+        if (!m_lastError.empty()) return 0;
+        if (clip->done) clip.reset();
+        else m_active[keep++] = index;
     }
+    m_active.resize(keep);
     // Track buses run every block (even with no clip in it) and add in.
     for (auto& bus : m_buses) {
         bus.chain.process(bus.input.data(), static_cast<int>(blockFrames));
         for (size_t i = 0; i < blockSamples; ++i) out[i] += bus.input[i];
+    }
+    // Master gain follows all bus effects, including their tails.
+    if (m_masterVolume != 1.0f)
+        for (size_t i = 0; i < blockSamples; ++i) out[i] *= m_masterVolume;
+    if (!audiofx::allFinite(out, blockSamples)) {
+        m_lastError = "AudioMixdown: Non-finite audio at output frame " + std::to_string(m_position);
+        return 0;
     }
     m_position += blockFrames;
     return blockFrames;
@@ -451,45 +469,45 @@ void applyChannelFills(const std::vector<EffectType>& fills, uint16_t channels,
 
 } // namespace
 
-int64_t AudioMixStream::readProcessed(ClipSource& clip, int64_t wanted, std::vector<float>& out)
+int64_t AudioMixStream::ClipSource::readProcessed(int64_t wanted, std::vector<float>& out,
+                                                 std::vector<float>& fxScratch)
 {
-    const size_t ch = clip.sourceChannels;
+    const size_t ch = sourceChannels;
     // No latency: read, channel fills, effects - in place.
-    if (!clip.hasFx || clip.fxLatency == 0) {
-        const int64_t n = clip.readOutput(wanted, out);
+    if (!hasFx || fxLatency == 0) {
+        const int64_t n = reader->read(wanted, out);
         if (n <= 0) return n;
-        applyChannelFills(clip.channelFills, clip.sourceChannels, out.data(), n);
-        if (clip.hasFx) clip.fx.process(out.data(), static_cast<int>(n));
+        applyChannelFills(channelFills, sourceChannels, out.data(), n);
+        if (hasFx) fx.process(out.data(), static_cast<int>(n));
         return n;
     }
 
     // Latency: keep `wanted` processed frames ahead. The effect's first
     // fxLatency output frames are its lead-in silence (dropped); once the
     // source ends, fxLatency frames of silence push its tail out.
-    std::vector<float> chunk;
-    while (static_cast<int64_t>(clip.fxAhead.size() / ch) < wanted) {
+    while (static_cast<int64_t>(fxAhead.size() / ch) < wanted) {
         int64_t n = 0;
-        if (!clip.fxSourceDone) {
-            n = clip.readOutput(wanted, chunk);
-            if (n <= 0) { clip.fxSourceDone = true; n = 0; }
-            else applyChannelFills(clip.channelFills, clip.sourceChannels, chunk.data(), n);
+        if (!fxSourceDone) {
+            n = reader->read(wanted, fxScratch);
+            if (n <= 0) { fxSourceDone = true; n = 0; }
+            else applyChannelFills(channelFills, sourceChannels, fxScratch.data(), n);
         }
-        if (clip.fxSourceDone) {
-            if (clip.fxFlushLeft <= 0) break;
-            n = std::min<int64_t>(clip.fxFlushLeft, std::max<int64_t>(wanted, 1024));
-            chunk.assign(static_cast<size_t>(n) * ch, 0.0f);
-            clip.fxFlushLeft -= n;
+        if (fxSourceDone) {
+            if (fxFlushLeft <= 0) break;
+            n = std::min<int64_t>(fxFlushLeft, std::max<int64_t>(wanted, 1024));
+            fxScratch.assign(static_cast<size_t>(n) * ch, 0.0f);
+            fxFlushLeft -= n;
         }
-        clip.fx.process(chunk.data(), static_cast<int>(n));
-        const int64_t drop = std::min(clip.fxDrop, n);
-        clip.fxDrop -= drop;
-        clip.fxAhead.insert(clip.fxAhead.end(),
-                            chunk.begin() + static_cast<ptrdiff_t>(drop * ch),
-                            chunk.begin() + static_cast<ptrdiff_t>(n * ch));
+        fx.process(fxScratch.data(), static_cast<int>(n));
+        const int64_t drop = std::min(fxDrop, n);
+        fxDrop -= drop;
+        fxAhead.insert(fxAhead.end(),
+                       fxScratch.begin() + static_cast<ptrdiff_t>(drop * ch),
+                       fxScratch.begin() + static_cast<ptrdiff_t>(n * ch));
     }
-    const int64_t give = std::min<int64_t>(wanted, static_cast<int64_t>(clip.fxAhead.size() / ch));
-    out.assign(clip.fxAhead.begin(), clip.fxAhead.begin() + static_cast<ptrdiff_t>(give * ch));
-    clip.fxAhead.erase(clip.fxAhead.begin(), clip.fxAhead.begin() + static_cast<ptrdiff_t>(give * ch));
+    const int64_t give = std::min<int64_t>(wanted, static_cast<int64_t>(fxAhead.size() / ch));
+    out.assign(fxAhead.begin(), fxAhead.begin() + static_cast<ptrdiff_t>(give * ch));
+    fxAhead.erase(fxAhead.begin(), fxAhead.begin() + static_cast<ptrdiff_t>(give * ch));
     return give;
 }
 
@@ -498,9 +516,15 @@ void AudioMixStream::mixClip(ClipSource& clip, float* out, int64_t blockFrames)
     if (!clip.started) {
         clip.started = true;
         auto file = std::make_unique<AudioFile>();
-        if (!file->open(clip.mediaPath, clip.audioStreamIndex)) {
-            spdlog::warn("AudioMixdown: Cannot open '{}' (audio stream {})",
-                         clip.mediaPath, clip.audioStreamIndex);
+        if (!file->open(utf8ToPath(clip.mediaPath), clip.audioStreamIndex)) {
+            // A clip already flagged offline at queue time can use the
+            // existing missing-media policy. Newly lost media is a failure.
+            if (!clip.knownOffline) {
+                m_lastError = "AudioMixdown: Cannot open " + clip.mediaPath +
+                    " (stream " + std::to_string(clip.audioStreamIndex) +
+                    ", tick " + std::to_string(clip.readStartTick) + ")";
+                spdlog::error("{}", m_lastError);
+            }
             clip.release();
             return;
         }
@@ -513,6 +537,16 @@ void AudioMixStream::mixClip(ClipSource& clip, float* out, int64_t blockFrames)
                   static_cast<int64_t>(m_sampleRate) / 10
             : clip.mixFrames;
         if (!reader->begin(*file, clip.sourceStart, sourceFrames, m_sampleRate)) {
+            // A requested range can lie beyond the audio stream of a longer
+            // video. Otherwise an uninitializable reader is a failed source.
+            const auto& info = file->info();
+            const bool pastEnd = info.frames > 0 && info.sampleRate > 0 &&
+                clip.sourceStart >= av_rescale(info.frames, m_sampleRate, info.sampleRate);
+            if (!clip.knownOffline && !pastEnd) {
+                m_lastError = "AudioMixdown: Cannot initialize reader for " + clip.mediaPath +
+                    " (stream " + std::to_string(clip.audioStreamIndex) + ", tick " +
+                    std::to_string(clip.readStartTick) + ")";
+            }
             clip.release();
             return;
         }
@@ -539,104 +573,76 @@ void AudioMixStream::mixClip(ClipSource& clip, float* out, int64_t blockFrames)
     }
 
     const int64_t wanted = last - first;
-    const int64_t framesRead = readProcessed(clip, wanted, m_source);
+    const int64_t framesRead = clip.readOutput(wanted, m_source, m_fxScratch);
+    if (clip.reader->failed()) {
+        m_lastError = "AudioMixdown: Decode failed for " + clip.mediaPath +
+            " (stream " + std::to_string(clip.audioStreamIndex) + ", tick " +
+            std::to_string(clip.readStartTick + av_rescale(first, kTicksPerSecond, m_sampleRate)) +
+            ")";
+        clip.release();
+        return;
+    }
+    if (framesRead < wanted && !clip.knownOffline) {
+        // A short read can be normal at EOF or after a decoder's final
+        // padded frame. An absent source is not a normal short read.
+        std::error_code ec;
+        if (!std::filesystem::exists(utf8ToPath(clip.mediaPath), ec)) {
+            m_lastError = "AudioMixdown: Cannot read " + clip.mediaPath + " (stream " +
+                std::to_string(clip.audioStreamIndex) + ", tick " +
+                std::to_string(clip.readStartTick + av_rescale(first, kTicksPerSecond, m_sampleRate)) +
+                ")";
+            clip.release();
+            return;
+        }
+    }
     if (framesRead <= 0) {
         clip.release();
         return;
     }
 
     const uint16_t srcCh = clip.sourceChannels;
-    float* src = m_source.data();
+    const uint16_t outCh = m_channels;
+    const float* src = m_source.data();
+    float* dst = out + static_cast<size_t>(clip.mixStart + first - m_position) * outCh;
+    float panL, panR;
+    timeline_audio::computePan(clip.pan, srcCh, panL, panR);
 
-    // ── Per-sample fade envelope ────────────────────────────────────────
-    // Combines: per-clip fade in/out + transition crossfades.
-    // Applied multiplicatively to each source sample before mixing.
-    m_gains.resize(static_cast<size_t>(framesRead));
-    for (int64_t i = 0; i < framesRead; ++i) {
-        // Timeline position of this output sample
-        const int64_t f = first + i;
-        const double tSec = clip.readStartSec +
-            static_cast<double>(f) / static_cast<double>(m_sampleRate);
-        float gain = 1.0f;
-
-        // ── Per-clip fade in ────────────────────────────────────────────
-        if (clip.fadeInSec > 0.0) {
-            const double fadePos = tSec - clip.clipStartSec;
-            if (fadePos < 0.0) {
-                gain = 0.0f;  // pre-roll before clip (right-side transition)
-            } else if (fadePos < clip.fadeInSec) {
-                gain *= static_cast<float>(fadePos / clip.fadeInSec);
+    // Cut positions, fade durations and gain keyframes are all timeline ticks.
+    // Speed changes which source sample is heard at each tick.
+    const bool hasEnvelope = clip.volumeKeyed || clip.fadeInTicks > 0 ||
+                             clip.fadeOutTicks > 0 || !clip.transFades.empty();
+    const double ticksPerSample = static_cast<double>(kTicksPerSecond) / m_sampleRate;
+    for (int64_t i = 0; i < framesRead; ++i, src += srcCh, dst += outCh) {
+        float gain = clip.volume;
+        if (hasEnvelope) {
+            const double pos = clip.clipOffsetTicks + (first + i) * ticksPerSample;
+            // An explicit fade-in holds the incoming handle silent through
+            // the clip start, even if a transition requests earlier audio.
+            if (clip.fadeInTicks > 0 && pos < clip.fadeInTicks)
+                gain *= static_cast<float>(std::max(0.0, pos / clip.fadeInTicks));
+            if (pos >= 0.0 && clip.fadeOutTicks > 0 &&
+                pos > clip.clipDurationTicks - clip.fadeOutTicks)
+                gain *= static_cast<float>(std::clamp(
+                    (clip.clipDurationTicks - pos) / clip.fadeOutTicks, 0.0, 1.0));
+            for (const auto& fade : clip.transFades) {
+                const double t = std::clamp(
+                    (pos - fade.startTick) / (fade.endTick - fade.startTick), 0.0, 1.0);
+                gain *= static_cast<float>(fade.isLeft ? 1.0 - t : t);
+            }
+            if (clip.volumeKeyed) {
+                const auto localTick = static_cast<int64_t>(std::max(0.0, pos));
+                gain *= std::max(0.0f, clip.volumeCurve.evaluate(localTick));
             }
         }
 
-        // ── Per-clip fade out ───────────────────────────────────────────
-        if (clip.fadeOutSec > 0.0) {
-            const double fadePos = clip.clipEndSec - tSec;
-            if (fadePos < 0.0) {
-                gain = 0.0f;  // post-roll after clip (left-side transition)
-            } else if (fadePos < clip.fadeOutSec) {
-                gain *= static_cast<float>(fadePos / clip.fadeOutSec);
-            }
-        }
-
-        // ── Transition crossfades ───────────────────────────────────────
-        for (const auto& tf : clip.transFades) {
-            if (tSec >= tf.tStartSec && tSec < tf.tEndSec) {
-                const double dur = tf.tEndSec - tf.tStartSec;
-                const double t = (tSec - tf.tStartSec) / dur;
-                if (tf.isLeft) {
-                    // Fade-out: 1.0 → 0.0
-                    gain *= static_cast<float>(1.0 - std::clamp(t, 0.0, 1.0));
-                } else {
-                    // Fade-in: 0.0 → 1.0
-                    gain *= static_cast<float>(std::clamp(t, 0.0, 1.0));
-                }
-            }
-        }
-
-        if (clip.volumeKeyed) {
-            const auto localTick = static_cast<int64_t>(
-                std::max(0.0, tSec - clip.clipStartSec) * static_cast<double>(kTicksPerSecond));
-            gain *= std::max(0.0f, clip.volumeCurve.evaluate(localTick));
-        }
-        m_gains[static_cast<size_t>(i)] = gain;
-    }
-
-    // ── Mix into the block ──────────────────────────────────────────────
-    const uint16_t channels = m_channels;
-    float* dst = out + static_cast<size_t>(clip.mixStart + first - m_position) * channels;
-    const float volume = clip.volume;
-
-    // Compute stereo pan gains
-    const float panL = std::min(1.0f, 1.0f - clip.pan);
-    const float panR = std::min(1.0f, 1.0f + clip.pan);
-
-    if (srcCh == channels) {
-        // Fast path: same channel count (rate already matches — the reader
-        // delivers output-rate samples)
-        if (channels == 2) {
-            for (int64_t f = 0; f < framesRead; ++f) {
-                const int64_t i = f * 2;
-                const float g = m_gains[static_cast<size_t>(f)] * volume;
-                dst[i]     += src[i]     * g * panL;
-                dst[i + 1] += src[i + 1] * g * panR;
-            }
+        // Match AudioEngine::mixSource. Mono uses equal-power panning,
+        // stereo uses balance, and multichannel sources map common channels.
+        if (srcCh == 1 || srcCh == 2) {
+            dst[0] += src[0] * gain * panL;
+            if (outCh > 1) dst[1] += src[srcCh - 1] * gain * panR;
         } else {
-            for (int64_t f = 0; f < framesRead; ++f) {
-                const int64_t s = f * static_cast<int64_t>(channels);
-                const float g = m_gains[static_cast<size_t>(f)] * volume;
-                for (uint16_t ch = 0; ch < channels; ++ch)
-                    dst[s + ch] += src[s + ch] * g;
-            }
-        }
-    } else {
-        // General path: channel mapping (rate already matches)
-        for (int64_t f = 0; f < framesRead; ++f) {
-            const float g = m_gains[static_cast<size_t>(f)] * volume;
-            for (uint16_t ch = 0; ch < channels; ++ch) {
-                const uint16_t srcChan = (ch < srcCh) ? ch : 0;
-                dst[f * channels + ch] += src[f * srcCh + srcChan] * g;
-            }
+            for (uint16_t c = 0; c < std::min(srcCh, outCh); ++c)
+                dst[c] += src[c] * gain;
         }
     }
 
@@ -651,6 +657,7 @@ MixdownResult AudioMixdown::mix(const Timeline& timeline,
                                  const MixdownProgressFn& progress)
 {
     MixdownResult result;
+    m_lastError.clear();
 
     AudioMixStream stream(timeline, config);
     if (!stream.isValid()) {
@@ -672,7 +679,10 @@ MixdownResult AudioMixdown::mix(const Timeline& timeline,
         const int64_t framesMixed = stream.read(
             result.samples.data() + static_cast<size_t>(pos) * result.channels,
             std::min(kBlockFrames, totalFrames - pos));
-        if (framesMixed <= 0) break;
+        if (framesMixed <= 0) {
+            m_lastError = stream.lastError().empty() ? "Audio mix ended unexpectedly" : stream.lastError();
+            return {};
+        }
         pos += framesMixed;
         if (progress)
             progress(static_cast<float>(pos) / static_cast<float>(totalFrames), "Mixing audio...");
@@ -740,22 +750,30 @@ struct AudioFileWriter::EncodedOut
         }
     }
 
-    void drain()
+    void drain(bool flushing = false)
     {
-        while (avcodec_receive_packet(ctx, pkt) == 0) {
+        int status;
+        while ((status = avcodec_receive_packet(ctx, pkt)) == 0) {
             pkt->stream_index = stream->index;
             av_packet_rescale_ts(pkt, ctx->time_base, stream->time_base);
             if (av_interleaved_write_frame(fmt, pkt) < 0) writeError = true;
             av_packet_unref(pkt);
         }
+        if (status != (flushing ? AVERROR_EOF : AVERROR(EAGAIN))) writeError = true;
     }
 
     void encode(const float* samples, int chunk)
     {
         const uint8_t* srcData[] = { reinterpret_cast<const uint8_t*>(samples) };
-        av_frame_make_writable(frame);
+        if (av_frame_make_writable(frame) < 0) {
+            writeError = true;
+            return;
+        }
         frame->nb_samples = chunk;
-        swr_convert(swr, frame->data, chunk, srcData, chunk);
+        if (swr_convert(swr, frame->extended_data, chunk, srcData, chunk) != chunk) {
+            writeError = true;
+            return;
+        }
 
         frame->pts = pts;
         pts += chunk;
@@ -888,7 +906,8 @@ bool AudioFileWriter::open(const std::filesystem::path& outputPath, AudioCodec c
 
     if (avcodec_open2(ctx, encoder, nullptr) < 0)
         return fail("failed to open audio encoder");
-    avcodec_parameters_from_context(enc->stream->codecpar, ctx);
+    if (avcodec_parameters_from_context(enc->stream->codecpar, ctx) < 0)
+        return fail("failed to set audio stream parameters");
     enc->stream->time_base = ctx->time_base;
 
     if (!(enc->fmt->oformat->flags & AVFMT_NOFILE)) {
@@ -899,13 +918,10 @@ bool AudioFileWriter::open(const std::filesystem::path& outputPath, AudioCodec c
         return fail("failed to write container header for " + outUtf8);
 
     // Resample interleaved float (mix buffer) → the encoder's sample format.
-    AVChannelLayout srcLayout{};
-    av_channel_layout_default(&srcLayout, channels);
-    swr_alloc_set_opts2(&enc->swr,
-                        &ctx->ch_layout, sampleFmt,        ctx->sample_rate,
-                        &srcLayout,      AV_SAMPLE_FMT_FLT, static_cast<int>(sampleRate),
-                        0, nullptr);
-    if (!enc->swr || swr_init(enc->swr) < 0)
+    if (swr_alloc_set_opts2(&enc->swr,
+                            &ctx->ch_layout, sampleFmt, ctx->sample_rate,
+                            &ctx->ch_layout, AV_SAMPLE_FMT_FLT, static_cast<int>(sampleRate),
+                            0, nullptr) < 0 || !enc->swr || swr_init(enc->swr) < 0)
         return fail("failed to init resampler");
 
     enc->frameSize = ctx->frame_size > 0 ? ctx->frame_size : 4096;
@@ -915,7 +931,8 @@ bool AudioFileWriter::open(const std::filesystem::path& outputPath, AudioCodec c
         return fail("failed to allocate audio frame");
     enc->frame->format      = sampleFmt;
     enc->frame->sample_rate = ctx->sample_rate;
-    av_channel_layout_copy(&enc->frame->ch_layout, &ctx->ch_layout);
+    if (av_channel_layout_copy(&enc->frame->ch_layout, &ctx->ch_layout) < 0)
+        return fail("failed to copy audio channel layout");
     enc->frame->nb_samples  = enc->frameSize;
     if (av_frame_get_buffer(enc->frame, 0) < 0)
         return fail("failed to allocate audio frame buffer");
@@ -1003,11 +1020,14 @@ bool AudioFileWriter::finish()
     const int64_t tail = static_cast<int64_t>(enc->fifo.size() / enc->channels);
     if (tail > 0 && !enc->writeError)
         enc->encode(enc->fifo.data(), static_cast<int>(tail));
-    avcodec_send_frame(enc->ctx, nullptr);
-    enc->drain();
-
-    if (!enc->writeError)
-        av_write_trailer(enc->fmt);
+    if (!enc->writeError && avcodec_send_frame(enc->ctx, nullptr) < 0)
+        enc->writeError = true;
+    if (!enc->writeError) enc->drain(true);
+    if (!enc->writeError && av_write_trailer(enc->fmt) < 0)
+        enc->writeError = true;
+    if (enc->fmt->pb && !(enc->fmt->oformat->flags & AVFMT_NOFILE) &&
+        avio_closep(&enc->fmt->pb) < 0)
+        enc->writeError = true;
 
     if (enc->writeError) {
         m_lastError = "AudioMixdown: error writing encoded audio to " + enc->pathUtf8;

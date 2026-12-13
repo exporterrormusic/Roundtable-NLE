@@ -159,9 +159,14 @@ bool FfmpegEncoderBase::initNvencThenCpu(const EncoderConfig& config,
     // ── Phase 3: CPU fallback ────────────────────────────────────────────
     if (!m_codecCtx) {
         const AVCodec* codec = avcodec_find_encoder_by_name(cpuName);
-        if (!codec) codec = avcodec_find_encoder(static_cast<AVCodecID>(cpuFallbackId));
+        // A lookup by codec id can return NVENC, QSV or AMF. Keep the
+        // software path explicit even on systems with no x264/x265 build.
+        if (!codec && cpuFallbackId == AV_CODEC_ID_H264)
+            codec = avcodec_find_encoder_by_name("libopenh264");
+        if (!codec && cpuFallbackId == AV_CODEC_ID_AV1)
+            codec = avcodec_find_encoder_by_name("libaom-av1");
         if (!codec) {
-            m_lastError = std::string(logName()) + ": no encoder found";
+            m_lastError = std::string(logName()) + ": no software encoder available for this codec";
             spdlog::error("{}", m_lastError);
             return false;
         }
@@ -173,13 +178,13 @@ bool FfmpegEncoderBase::initNvencThenCpu(const EncoderConfig& config,
         configureCodecOptions(m_codecCtx, config, /*hwPath=*/false);
 
         if (avcodec_open2(m_codecCtx, codec, nullptr) < 0) {
-            m_lastError = std::string(logName()) + ": failed to open " + cpuName;
+            m_lastError = std::string(logName()) + ": failed to open " + codec->name;
             spdlog::error("{}", m_lastError);
             avcodec_free_context(&m_codecCtx);
             return false;
         }
         m_hwAccel = false;
-        spdlog::info("{}: Using CPU ({})", logName(), cpuName);
+        spdlog::info("{}: Using CPU ({})", logName(), codec->name);
     }
 
     // CUDA input frames upload from NV12 (attachCudaHwFrames' sw_format).

@@ -5,6 +5,7 @@
 
 #include "panels/characters/ShotComposer.h"
 #include "PathUtils.h"
+#include "LibraryFiles.h"
 #include "panels/characters/ShotComposerInternal.h"
 
 #include "Theme.h"
@@ -18,6 +19,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QImage>
@@ -99,7 +101,21 @@ void ShotComposer::refreshShotList()
         if (slot.first.isEmpty()) slot.first = qs;
     }
 
+    // Old PNGs used an ambiguous flattened name. Only read a legacy image
+    // when exactly one key in the entire library could own it.
+    const auto root = QString::fromStdString(pathToUtf8(m_presetManager.directory()));
+    const QDir legacy(QDir(root).filePath("thumbnails"));
+    const bool readLegacy = !root.isEmpty() && !library::isLinked(root) &&
+                            !library::isLinked(legacy.path());
+    const bool readCache = readLegacy && !library::isLinked(legacy.filePath("v2"));
+    QHash<QString, int> owners;
+    auto legacyName = [](const std::string& key) {
+        auto name = QString::fromStdString(key);
+        for (const QChar c : QStringLiteral("/\\:*?\"<>|")) name.replace(c, '_');
+        return name + ".png";
+    };
     for (const auto& [presetKey, presetRef] : m_presetManager.allPresets()) {
+        if (readLegacy) ++owners[legacyName(presetKey).toCaseFolded()];
         const ShotPreset* preset = &presetRef;
 
         ShotInfo si;
@@ -547,8 +563,14 @@ void ShotComposer::refreshShotList()
         // Build thumbnail (keyed by the full show/name key)
         QPixmap thumb;
         QString cachedPath = shotThumbnailPath(fs.key);
-        if (!cachedPath.isEmpty() && QFileInfo::exists(cachedPath)) {
+        if (readCache && QFileInfo::exists(cachedPath) && !library::isLinked(cachedPath)) {
             thumb.load(cachedPath);
+        } else if (readLegacy) {
+            const auto name = legacyName(fs.key);
+            const auto path = legacy.filePath(name);
+            if (owners.value(name.toCaseFolded()) == 1 && library::validLeaf(name) &&
+                QFileInfo::exists(path) && !library::isLinked(path))
+                thumb.load(path);
         }
         if (thumb.isNull()) {
             auto preset = m_presetManager.load(fs.key);

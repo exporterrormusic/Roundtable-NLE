@@ -4,6 +4,8 @@
  */
 
 #include "widgets/ThumbnailGrid.h"
+#include <QCoreApplication>
+#include <QPointer>
 #include "PathUtils.h"
 #include "Theme.h"
 #include "widgets/NaturalSort.h"
@@ -181,6 +183,9 @@ bool ThumbnailGrid::hasItem(const std::filesystem::path& filePath) const
 
 void ThumbnailGrid::clearItems()
 {
+    m_requested.clear();
+    m_hoveredItem = nullptr;
+    m_hoverScrubThumb.reset();
     m_items.clear();
     m_selectedIndex = -1;
     recalcLayout();
@@ -356,6 +361,7 @@ int ThumbnailGrid::cellHeight() const noexcept
 
 void ThumbnailGrid::setThumbnailGenerator(ThumbnailGenerator* gen) noexcept
 {
+    m_requested.clear();
     m_generator = gen;
 }
 
@@ -375,15 +381,29 @@ void ThumbnailGrid::refreshItem(const std::filesystem::path& filePath)
     // requestThumbnail generates from the new file content on disk.
     m_generator->evictPath(filePath);
 
-    // Queue a fresh thumbnail generation.
-    m_generator->requestThumbnail(
-        filePath,
-        [this](const std::filesystem::path& path, std::shared_ptr<Thumbnail> thumb) {
-            QMetaObject::invokeMethod(this,
-                [this, path, thumb]() { onThumbnailReady(path, thumb); },
-                Qt::QueuedConnection);
-        },
-        static_cast<uint32_t>(cellWidth()));
+    m_requested.erase(filePath);
+    enqueueThumbnail(filePath);
+}
+
+void ThumbnailGrid::enqueueThumbnail(const std::filesystem::path& path)
+{
+    const auto ticket = ++m_nextRequest;
+    if (!m_requested.emplace(path, ticket).second) return;
+    // Deliver through the application, never dereference a grid on a worker.
+    // A detached pool or a new project can also reuse the same file path.
+    m_generator->requestThumbnail(path,
+        [grid = QPointer<ThumbnailGrid>(this), ticket](const std::filesystem::path& file,
+                                                      std::shared_ptr<Thumbnail> thumb) {
+            auto* app = QCoreApplication::instance();
+            if (!app) return;
+            QMetaObject::invokeMethod(app, [grid, ticket, file, thumb = std::move(thumb)] {
+                if (!grid) return;
+                auto it = grid->m_requested.find(file);
+                if (it == grid->m_requested.end() || it->second != ticket) return;
+                grid->m_requested.erase(it);
+                grid->onThumbnailReady(file, thumb);
+            }, Qt::QueuedConnection);
+        }, static_cast<uint32_t>(cellWidth()));
 }
 
 void ThumbnailGrid::loadVisibleThumbnails()
@@ -403,16 +423,7 @@ void ThumbnailGrid::loadVisibleThumbnails()
         if (item.visible && !item.thumbnail && !item.isFolder &&
             !isAdjustmentPath(item.filePath))
         {
-            m_generator->requestThumbnail(
-                item.filePath,
-                [this](const std::filesystem::path& path, std::shared_ptr<Thumbnail> thumb)
-                {
-                    // This is called from a worker thread — must post to GUI
-                    QMetaObject::invokeMethod(this,
-                        [this, path, thumb]() { onThumbnailReady(path, thumb); },
-                        Qt::QueuedConnection);
-                },
-                static_cast<uint32_t>(cellWidth()));
+            enqueueThumbnail(item.filePath);
         }
     }
 }
@@ -427,7 +438,6 @@ void ThumbnailGrid::onThumbnailReady(const std::filesystem::path& path,
         {
             item.thumbnail = thumb;
             found = true;
-            break;
         }
     }
     if (!found) {
@@ -829,7 +839,7 @@ void ThumbnailGrid::mouseMoveEvent(QMouseEvent* event)
     // Get frame count from MediaPool
     uint64_t handle = m_hoveredItem->mediaHandle;
     if (handle == 0) return;
-    const auto* info = m_pool->getInfo(handle);
+    const auto info = m_pool->getInfo(handle);
     if (!info || info->frameCount <= 1) return;
 
     int64_t frameNum = static_cast<int64_t>(norm * (info->frameCount - 1));

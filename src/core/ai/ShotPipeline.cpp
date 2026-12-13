@@ -10,6 +10,10 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <exception>
+#include <limits>
+#include <set>
+#include <string_view>
 
 namespace rt {
 
@@ -30,8 +34,38 @@ ShotFraming readFraming(BinaryReader& r)
     f.scale   = r.readF64();
     f.centerX = r.readF64();
     f.centerY = r.readF64();
-    if (!(f.scale > 0.01 && f.scale < 20.0)) f.scale = 0.5;   // corrupt → sane
+    // Dragging allows centres beyond the source rectangle. Do not clamp
+    // an intentional off-screen crop to the spin boxes' display limits.
+    if (!(f.scale > 0.01 && f.scale < 20.0) ||
+        !std::isfinite(f.centerX) || !std::isfinite(f.centerY))
+        r.invalidate();
     return f;
+}
+
+int readBoundedInt(BinaryReader& r, int minimum, int maximum)
+{
+    const auto value = r.readI64();
+    if (value < minimum || value > maximum) {
+        r.invalidate();
+        return 0;
+    }
+    return static_cast<int>(value);
+}
+
+int readFps(BinaryReader& r)
+{
+    // 0 inherits the workflow. MiniMax H3 records at 24 fps.
+    const auto fps = r.readI64();
+    if (fps == 0 || fps == kScailReducedFps || fps == kScailDefaultFps || fps == 24)
+        return static_cast<int>(fps);
+    r.invalidate();
+    return 0;
+}
+
+bool validSeconds(double seconds)
+{
+    // Times are later converted to integral ticks during assembly.
+    return seconds >= 0.0 && seconds < double(std::numeric_limits<int64_t>::max() / kTicksPerSecond);
 }
 
 int evenRound(double v)
@@ -177,86 +211,141 @@ void ShowPipelineState::write(BinaryWriter& w) const
 
 void ShowPipelineState::read(BinaryReader& r)
 {
-    *this = ShowPipelineState{};
-    const uint32_t version = r.readU32();
-    if (version == 0) return;
+    size_t budget = 256u * 1024u * 1024u;
+    (void)read(r, budget);
+}
 
-    const uint32_t recCount = r.readCount();
+bool ShowPipelineState::read(BinaryReader& r, size_t& remainingBudget)
+try
+{
+    const auto reject = [&r] { r.invalidate(); return false; };
+    const uint32_t version = r.readU32();
+    if (!r.ok() || version == 0 || version > kPipelineBlockVersion) return reject();
+
+    ShowPipelineState pending;
+    size_t budget = remainingBudget;
+    // Charge tree payloads plus three links and colour/alignment per node.
+    // The minimum wire sizes count every empty string's four-byte prefix.
+    constexpr size_t nodeOverhead = 4 * sizeof(void*);
+    constexpr size_t recordingBytes = sizeof(decltype(recordings)::value_type) + nodeOverhead;
+    constexpr size_t shotBytes = sizeof(decltype(shots)::value_type) + nodeOverhead;
+    const uint32_t recCount = r.readBudgetedCount(budget, recordingBytes, 52);
+    if (!r.ok()) return false;
     for (uint32_t i = 0; i < recCount; ++i) {
-        std::string path = r.readString();
-        RecordingFraming rec;
-        rec.wide    = readFraming(r);
-        rec.closeUp = readFraming(r);
-        recordings[std::move(path)] = rec;
+        auto path = r.readString(budget);
+        RecordingFraming rec{readFraming(r), readFraming(r)};
+        if (!r.ok() || !pending.recordings.emplace(std::move(path), rec).second)
+            return reject();
     }
 
-    const uint32_t shotCount = r.readCount();
+    // v2 adds a seed, render count and chosen index per shot. v4 adds
+    // two doubles for trim points on each render.
+    const uint32_t shotCount = r.readBudgetedCount(budget, shotBytes, version >= 2 ? 81 : 61);
+    if (!r.ok()) return false;
     for (uint32_t i = 0; i < shotCount; ++i) {
-        std::string key = r.readString();
-        ShotSettings s;
-        s.hasFraming         = r.readU8() != 0;
+        auto key = r.readString(budget);
+        const auto hasFraming = r.readU8();
+        if (!r.ok() || hasFraming > 1) return reject();
+        auto [it, inserted] = pending.shots.try_emplace(std::move(key));
+        if (!inserted) return reject();
+        auto& s = it->second;
+        s.hasFraming         = hasFraming == 1;
         s.framing            = readFraming(r);
-        s.padFrames          = static_cast<int>(r.readI64());
-        s.expression         = r.readString();
-        s.fps                = static_cast<int>(r.readI64());
-        s.exportedFile       = r.readString();
+        s.padFrames          = readBoundedInt(r, -1, 120);
+        s.expression         = r.readString(budget);
+        s.fps                = readFps(r);
+        s.exportedFile       = r.readString(budget);
         s.exportedTailPadSec = r.readF64();
+        if (!r.ok() || !validSeconds(s.exportedTailPadSec)) return reject();
         if (version >= 2) {
             s.seed = r.readI64();
-            const uint32_t renderCount = r.readCount();
+            const uint32_t renderCount = r.readBudgetedCount(
+                budget, sizeof(RenderVersion), version >= 4 ? 56 : 40);
+            if (!r.ok() || s.seed < -1) return reject();
+            s.renders.reserve(renderCount);
             for (uint32_t k = 0; k < renderCount; ++k) {
-                RenderVersion rv;
-                rv.file       = r.readString();
+                auto& rv = s.renders.emplace_back();
+                rv.file       = r.readString(budget);
                 rv.seed       = r.readI64();
-                rv.expression = r.readString();
-                rv.fps        = static_cast<int>(r.readI64());
+                rv.expression = r.readString(budget);
+                rv.fps        = readFps(r);
                 rv.tailPadSec = r.readF64();
                 rv.renderedAt = r.readI64();
                 if (version >= 4) {
                     rv.trimIn  = r.readF64();
                     rv.trimOut = r.readF64();
                 }
-                s.renders.push_back(std::move(rv));
+                // A negative trimOut requests automatic trimming.
+                if (!r.ok() || rv.seed < -1 || rv.renderedAt < 0 ||
+                    !validSeconds(rv.tailPadSec) || !validSeconds(rv.trimIn) ||
+                    !std::isfinite(rv.trimOut) ||
+                    (rv.trimOut >= 0.0 && (!validSeconds(rv.trimOut) || rv.trimOut <= rv.trimIn)))
+                    return reject();
             }
-            s.chosenRender = static_cast<int>(r.readI64());
+            s.chosenRender = readBoundedInt(r, -1, static_cast<int>(renderCount) - 1);
+            if (!r.ok()) return false;
         }
-        shots[std::move(key)] = std::move(s);
     }
 
-    defaultPadFrames  = static_cast<int>(r.readI64());
-    defaultExpression = r.readString();
-    frameCapThreshold = static_cast<int>(r.readI64());
-    outputDir         = r.readString();
+    pending.defaultPadFrames  = readBoundedInt(r, 0, 120);
+    pending.defaultExpression = r.readString(budget);
+    pending.frameCapThreshold = readBoundedInt(r, 0, 10000);
+    pending.outputDir         = r.readString(budget);
     if (version >= 2) {
-        workflowFile          = r.readString();
-        wideReferenceImage    = r.readString();
-        closeUpReferenceImage = r.readString();
-        seed                  = r.readI64();
+        pending.workflowFile          = r.readString(budget);
+        pending.wideReferenceImage    = r.readString(budget);
+        pending.closeUpReferenceImage = r.readString(budget);
+        pending.seed                  = r.readI64();
+        if (pending.seed < -1) return reject();
     }
     if (version >= 3) {
-        background            = r.readString();
-        closeUpBackgroundZoom = r.readF64();
-        segmentGapSec         = r.readF64();
+        pending.background            = r.readString(budget);
+        pending.closeUpBackgroundZoom = r.readF64();
+        pending.segmentGapSec         = r.readF64();
+        // Imported background presets may exceed the spin box ranges.
+        if (!(pending.closeUpBackgroundZoom >= 0.0 &&
+              pending.closeUpBackgroundZoom <= std::numeric_limits<float>::max()) ||
+            !(pending.segmentGapSec >= 0.0 && pending.segmentGapSec <= 60.0))
+            return reject();
     }
     if (version >= 5) {
-        const uint32_t count = r.readCount();
+        const auto count = r.readBudgetedCount(
+            budget, sizeof(std::string_view) + nodeOverhead, 9, shotCount);
+        if (!r.ok() || count != shotCount) return reject();
+        // Review keys refer to existing shots and must be unique. No
+        // additional key copies are needed while the staged map is alive.
+        std::set<std::string_view> reviewed;
         for (uint32_t i = 0; i < count; ++i) {
-            const std::string key = r.readString();
-            const uint8_t review = r.readU8();
-            const std::string file = r.readString();
-            if (auto it = shots.find(key); it != shots.end()) {
-                it->second.review = review <= static_cast<uint8_t>(ShotReview::Retake)
-                    ? static_cast<ShotReview>(review) : ShotReview::Unreviewed;
-                it->second.reviewedRender = file;
-            }
+            const auto key = r.readString(budget);
+            const auto review = r.readU8();
+            const auto it = pending.shots.find(key);
+            if (!r.ok() || review > static_cast<uint8_t>(ShotReview::Retake) ||
+                it == pending.shots.end() || !reviewed.insert(it->first).second)
+                return reject();
+            it->second.review = static_cast<ShotReview>(review);
+            it->second.reviewedRender = r.readString(budget);
+            if (!r.ok()) return false;
         }
     }
     if (version >= 6) {
-        closeUpBackgroundOffsetX = r.readF64();
-        closeUpBackgroundOffsetY = r.readF64();
+        pending.closeUpBackgroundOffsetX = r.readF64();
+        pending.closeUpBackgroundOffsetY = r.readF64();
+        if (!(std::abs(pending.closeUpBackgroundOffsetX) <= std::numeric_limits<float>::max()) ||
+            !(std::abs(pending.closeUpBackgroundOffsetY) <= std::numeric_limits<float>::max()))
+            return reject();
     }
-    if (version >= 7) backgroundFramingRevision = r.readU32();
-    if (version >= 8) timelineTemplate = r.readString();
+    if (version >= 7) pending.backgroundFramingRevision = r.readU32();
+    if (version >= 8) pending.timelineTemplate = r.readString(budget);
+    if (!r.ok() || r.remaining() != 0) return reject();
+
+    *this = std::move(pending);
+    remainingBudget = budget;
+    return true;
+}
+catch (const std::exception&)
+{
+    r.invalidate();
+    return false;
 }
 
 // ─── Framing math + export command ──────────────────────────────────────────

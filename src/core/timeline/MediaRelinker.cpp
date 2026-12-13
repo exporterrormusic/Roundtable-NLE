@@ -71,17 +71,18 @@ int relinkPresetBackground(ShotPresetManager* mgr,
         auto opt = mgr->load(name);
         if (!opt) continue;
         ShotPreset preset = std::move(*opt);
-        bool dirty = false;
+        int changes = 0;
         for (int i = 0; i < preset.backgroundCount(); ++i) {
             BackgroundState* bg = preset.background(i);
             if (bg && bg->path == oldPath) {
                 bg->path = newPath;
-                ++updated;
-                dirty = true;
+                ++changes;
             }
         }
-        if (dirty) {
-            mgr->save(preset);
+        if (changes && mgr->save(preset)) {
+            updated += changes;
+        } else if (changes) {
+            spdlog::warn("MediaRelinker: failed to update preset {}", name);
         }
     }
     spdlog::info("MediaRelinker: updated {} preset BG reference(s)", updated);

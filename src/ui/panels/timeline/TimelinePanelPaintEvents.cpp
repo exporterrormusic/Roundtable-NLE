@@ -85,6 +85,13 @@ bool TimelinePanel::eventFilter(QObject* watched, QEvent* event)
     // scroll-area viewport so that drag-select (marquee) works even when
     // the drag starts in empty space outside any track widget.
     auto* tw = qobject_cast<TimelineTrackWidget*>(watched);
+    if (event->type() == QEvent::Leave && watched == m_verticalScroll->viewport()) {
+        m_toolHoverPos.reset();
+        if (m_dragMode == DragMode::None) {
+            clearToolHover();
+            updateCursorForTool(QApplication::keyboardModifiers());
+        }
+    }
     bool isTrackChild = (tw != nullptr);
     bool isTrackArea = (watched == m_trackContentArea
                      || watched == m_verticalScroll
@@ -186,6 +193,7 @@ bool TimelinePanel::eventFilter(QObject* watched, QEvent* event)
 
 void TimelinePanel::keyPressEvent(QKeyEvent* event)
 {
+    updateCursorModifiers(*event);
     // Forward first to the focus-aware workspace router. It consults the
     // same customizable bindings for Delete, Split and tools, while retaining
     // richer gap/transition/effect behavior than the generic fallback.
@@ -220,6 +228,7 @@ void TimelinePanel::keyPressEvent(QKeyEvent* event)
 // gets eaten by an intermediate container widget in our dock layout.
 void TimelinePanel::keyReleaseEvent(QKeyEvent* event)
 {
+    updateCursorModifiers(*event);
     QWidget* w = parentWidget();
     while (w && !qobject_cast<TimelineWorkspace*>(w))
         w = w->parentWidget();

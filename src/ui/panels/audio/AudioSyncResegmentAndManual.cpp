@@ -32,7 +32,7 @@ namespace rt {
 
 void AudioSync::resegmentByScript()
 {
-    audiosync::resegmentByScript(syncSource(), session().clips);
+    audiosync::resegmentByScript(syncSource(), editSession().clips);
 }
 
 void AudioSync::openManualMatch(int lineNumber)
@@ -122,7 +122,7 @@ void AudioSync::openManualMatch(int lineNumber)
             "Manually match audio",
             [this, lineNumber, character, dialogue, result, &found]() {
                 // Check if this line already has a clip; update it.
-                for (auto& clip : session().clips) {
+                for (auto& clip : editSession().clips) {
                     if (clip.scriptLineNumber == lineNumber) {
                         clip.sourceFile = result.audioFile;
                         clip.start      = result.start;
@@ -146,7 +146,7 @@ void AudioSync::openManualMatch(int lineNumber)
                     newClip.confidence      = 1.0f;
                     newClip.scriptLineNumber = lineNumber;
                     newClip.scriptSegment   = character + ": " + dialogue;
-                    session().clips.push_back(std::move(newClip));
+                    editSession().clips.push_back(std::move(newClip));
                 }
             },
             [this, lineNumber]() {
@@ -176,7 +176,7 @@ bool AudioSync::setTakeInOut(int clipId, double start, double end)
     runClipsMutationWithUndo(
         "Adjust take in/out",
         [this, clipId, start, end]() {
-            for (auto& c : session().clips) {
+            for (auto& c : editSession().clips) {
                 if (c.id != clipId) continue;
                 c.start = start;
                 c.end = end;
@@ -271,7 +271,7 @@ void AudioSync::openTakePlayer(size_t clipIdx)
     runClipsMutationWithUndo(
         "Adjust take in/out",
         [this, clipId, result]() {
-            for (auto& c : session().clips) {
+            for (auto& c : editSession().clips) {
                 if (c.id != clipId) continue;
                 if (std::abs(c.start - result.start) < 1e-6 && std::abs(c.end - result.end) < 1e-6)
                     break;

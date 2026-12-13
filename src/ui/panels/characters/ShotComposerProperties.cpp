@@ -185,7 +185,10 @@ QWidget* ShotComposer::createPropertiesPanel()
                 tr("Show name:"), QLineEdit::Normal, QString(), &ok);
             if (!ok || name.trimmed().isEmpty()) return;
             name = name.trimmed();
-            m_presetManager.addShow(name.toStdString());
+            if (!m_presetManager.addShow(name.toStdString())) {
+                showPresetSaveError(tr("The show could not be added."));
+                return;
+            }
             moveToShow(name);
         });
     });
@@ -243,15 +246,23 @@ QWidget* ShotComposer::createPropertiesPanel()
             && show != QStringLiteral("__UNASSIGNED__");
 
         if (perShow) {
-            m_presetManager.setShowDefaultShot(show.toStdString(),
-                                               charName.toStdString(),
-                                               m_currentShot.name());
+            if (!m_presetManager.setShowDefaultShot(show.toStdString(),
+                                                    charName.toStdString(),
+                                                    m_currentShot.name())) {
+                showPresetSaveError(tr("The show's default shot could not be saved."));
+                return;
+            }
             spdlog::info("ShotComposer: Set '{}' as default shot for '{}' in show '{}'",
                          m_currentShot.name(), charName.toStdString(), show.toStdString());
         } else {
             // Record this shot as the global default for the selected character
-            m_characterDefaults[charName.toStdString()] = m_currentShot.name();
-            saveDefaults();
+            auto defaults = m_characterDefaults;
+            defaults[charName.toStdString()] = m_currentShot.name();
+            if (!m_presetManager.saveDefaults(defaults)) {
+                showPresetSaveError(tr("The default shot could not be saved."));
+                return;
+            }
+            m_characterDefaults = std::move(defaults);
             spdlog::info("ShotComposer: Set '{}' as default shot for '{}'",
                          m_currentShot.name(), charName.toStdString());
         }

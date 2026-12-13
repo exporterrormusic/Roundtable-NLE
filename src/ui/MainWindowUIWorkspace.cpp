@@ -11,6 +11,9 @@
 
 #include "MainWindow.h"
 #include "NotificationCenter.h"
+#include "WorkspaceTheme.h"
+#include <QApplication>
+#include <QScopeGuard>
 
 #include "panels/characters/CharacterShotPanel.h"
 #include "panels/timeline/TimelineWorkspace.h"
@@ -20,6 +23,7 @@
 #include <QSaveFile>
 #include <QFile>
 #include <QLabel>
+#include <QMenuBar>
 #include <QProgressBar>
 #include <QStatusBar>
 #include <QTemporaryDir>
@@ -63,8 +67,89 @@ int MainWindow::dockCount() const noexcept
 // Workspace
 // ═════════════════════════════════════════════════════════════════════════════
 
+namespace {
+constexpr auto kDualMonitorSettings = "WorkspaceLayouts/DualMonitors";
+}
+
+void MainWindow::saveDualMonitorLayout()
+{
+    // Saving an invisible dock host loses the user's closed-panel list.
+    // onPageTabChanged snapshots the still-visible host before switching.
+    if (!dualMonitorWorkspaceActive() || !m_timelineWorkspace ||
+        !m_timelineWorkspace->isVisible()) return;
+    auto settings = rt::appSettings();
+    settings.beginGroup(kDualMonitorSettings);
+    m_timelineWorkspace->saveDockLayout(settings);
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        statusBar()->showMessage(tr("Could not save Dual Monitors layout"), 4000);
+}
+
+void MainWindow::setDualMonitorWorkspace(bool enabled)
+{
+    if (!m_timelineWorkspace || enabled == dualMonitorWorkspaceActive()) return;
+    m_timelineWorkspace->cancelDockDrag();
+    const bool repaint = m_timelineWorkspace->updatesEnabled();
+    if (repaint) m_timelineWorkspace->setUpdatesEnabled(false);
+    const auto resume = qScopeGuard([this, repaint] {
+        if (repaint) m_timelineWorkspace->setUpdatesEnabled(true);
+    });
+    if (currentPage() != Page::Timeline)
+        setCurrentPage(Page::Timeline);
+
+    if (enabled) {
+        // Reuse the complete dock serializer, including floating docks and
+        // the pre-maximize state. A bare QMainWindow::saveState omits these.
+        auto previous = std::make_unique<QTemporaryDir>();
+        if (previous->isValid()) {
+            QSettings layout(previous->filePath("return.ini"), QSettings::IniFormat);
+            m_timelineWorkspace->saveDockLayout(layout);
+            layout.sync();
+            if (layout.status() == QSettings::NoError &&
+                !layout.value("dockState").toByteArray().isEmpty())
+                m_previousLayout = std::move(previous);
+        }
+        if (!m_previousLayout) {
+            statusBar()->showMessage(tr("Could not preserve the current layout"), 4000);
+            return;
+        }
+    } else {
+        saveDualMonitorLayout();
+    }
+
+    showCompactRail(enabled);
+    WorkspaceTheme::toggleRules(menuBar(), enabled, QStringLiteral(
+        "QMenuBar { background: #1e1e1e; color: #c9c9c9; border-bottom: 1px solid #0e0e0f; }"
+        "QMenuBar::item { padding: 7px 11px; font-size: 13px; color: #c9c9c9; }"
+        "QMenuBar::item:selected { background: #343434; color: white; }"));
+    WorkspaceTheme::toggleRules(statusBar(), enabled, QStringLiteral(
+        "QStatusBar { background: #1e1e1e; color: #b4b4b4; border-top: 1px solid #0e0e0f; }"));
+    m_timelineWorkspace->setDualMonitorAppearance(enabled);
+    // Size the workspace at its new rail width before allocating dock sizes.
+    QApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+    if (enabled) {
+        auto settings = rt::appSettings();
+        settings.beginGroup(kDualMonitorSettings);
+        if (!m_timelineWorkspace->restoreDockLayout(settings))
+            m_timelineWorkspace->applyDualMonitorLayout();
+    } else {
+        bool restored = false;
+        {
+            QSettings layout(m_previousLayout->filePath("return.ini"), QSettings::IniFormat);
+            restored = m_timelineWorkspace->restoreDockLayout(layout);
+        }
+        m_previousLayout.reset();
+        if (!restored) {
+            m_timelineWorkspace->resetToDefaultDockLayout();
+            statusBar()->showMessage(tr("Previous layout unavailable. Restored the default layout."), 4000);
+        }
+    }
+    emit workspaceChanged();
+}
+
 void MainWindow::applyDefaultLayout()
 {
+    setDualMonitorWorkspace(false);
     // Restore window geometry from the last session so the window appears
     // at the correct position/size immediately.
     auto settings = rt::appSettings();
@@ -108,8 +193,10 @@ void MainWindow::saveWorkspace(const QString& name)
     settings.setValue("activePage", static_cast<int>(currentPage()));
     settings.setValue("navCollapsed", m_navCollapsed);
 
-    // Save the Timeline workspace dock layout (panel positions, sizes, tab order)
-    if (m_timelineWorkspace)
+    // Session and project saves must not promote an opt-in arrangement.
+    if (dualMonitorWorkspaceActive())
+        saveDualMonitorLayout();
+    else if (m_timelineWorkspace)
         m_timelineWorkspace->saveDockLayout(settings);
 
     settings.endGroup();
@@ -237,6 +324,7 @@ bool MainWindow::restoreWorkspaceFromFile(const QString& filePath)
         return false;
     }
 
+    setDualMonitorWorkspace(false);
     restoreGeometry(geo);
 
     // Read the saved active page (default to Projects for backward compat)
@@ -257,19 +345,19 @@ bool MainWindow::restoreWorkspaceFromFile(const QString& filePath)
     return true;
 }
 
-void MainWindow::restoreWorkspacePreset(const QString& presetName)
+bool MainWindow::restoreWorkspacePreset(const QString& presetName)
 {
-    if (!m_timelineWorkspace) return;
+    if (!m_timelineWorkspace) return false;
     auto s = rt::appSettings();
     s.beginGroup("WorkspacePresets/" + presetName);
-    if (s.childKeys().isEmpty() && s.childGroups().isEmpty()) {
-        spdlog::warn("Workspace preset '{}' not found", presetName.toStdString());
-        s.endGroup();
-        return;
+    if (s.value("dockState").toByteArray().isEmpty()) {
+        spdlog::warn("Workspace preset '{}' has no saved layout", presetName.toStdString());
+        return false;
     }
-    m_timelineWorkspace->restoreDockLayout(s);
-    s.endGroup();
+    setDualMonitorWorkspace(false);
+    if (!m_timelineWorkspace->restoreDockLayout(s)) return false;
     spdlog::info("Workspace preset '{}' restored", presetName.toStdString());
+    return true;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

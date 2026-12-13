@@ -482,7 +482,7 @@ void TimelinePanel::mediaDrop(QDropEvent* event, const GhostDropState& ghost)
         if (m_mediaPool && !firstPath.isEmpty()) {
             uint64_t h = m_mediaPool->open(firstPath.toStdString());
             if (h != 0) {
-                if (const auto* info = m_mediaPool->getInfo(h)) {
+                if (const auto info = m_mediaPool->getInfo(h)) {
                     isAudioDrop = (info->videoStreamIndex < 0);
                     dropMediaHasAudio = info->hasAudio;
                     resolved = true;
@@ -491,7 +491,7 @@ void TimelinePanel::mediaDrop(QDropEvent* event, const GhostDropState& ghost)
             }
         }
         if (!resolved && firstOk && firstHandle != 0 && m_mediaPool) {
-            if (const auto* info = m_mediaPool->getInfo(firstHandle)) {
+            if (const auto info = m_mediaPool->getInfo(firstHandle)) {
                 isAudioDrop = (info->videoStreamIndex < 0);
                 dropMediaHasAudio = info->hasAudio;
             }

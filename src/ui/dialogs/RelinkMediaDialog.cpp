@@ -7,6 +7,12 @@
 #include "project/AssetDatabase.h"
 #include "playback/MediaPool.h"
 #include "Theme.h"
+#include "MediaTaskQueue.h"
+
+#include <QCoreApplication>
+#include <QPointer>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <QFileDialog>
 #include <QHBoxLayout>
@@ -23,6 +29,10 @@ RelinkMediaDialog::RelinkMediaDialog(AssetDatabase* assetDb,
     , m_assetDb(assetDb)
     , m_pool(pool)
 {
+    connect(this, &QDialog::finished, this, [this] {
+        if (m_search) MediaTaskQueue::instance().cancelOwner(m_search);
+        m_search = 0;
+    });
     setWindowTitle(tr("Link Media"));
     setMinimumSize(600, 400);
 
@@ -73,6 +83,11 @@ RelinkMediaDialog::RelinkMediaDialog(AssetDatabase* assetDb,
     populateList();
 }
 
+RelinkMediaDialog::~RelinkMediaDialog()
+{
+    if (m_search) MediaTaskQueue::instance().cancelOwner(m_search);
+}
+
 void RelinkMediaDialog::populateList()
 {
     m_tree->clear();
@@ -121,36 +136,71 @@ void RelinkMediaDialog::relinkAll()
         this, tr("Select folder to search for offline media"));
     if (dir.isEmpty()) return;
 
-    std::filesystem::path searchDir = dir.toStdString();
-    int found = 0;
-
-    for (int i = m_tree->topLevelItemCount() - 1; i >= 0; --i) {
+    using Paths = std::unordered_map<std::string, std::filesystem::path>;
+    using Result = MediaTaskQueue::Result<Paths>;
+    std::unordered_map<uint64_t, std::filesystem::path> originals;
+    std::unordered_set<std::string> wanted;
+    for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
         auto* item = m_tree->topLevelItem(i);
-        uint64_t id = item->data(0, Qt::UserRole).toULongLong();
-        const auto* entry = m_assetDb->findById(id);
-        if (!entry) continue;
-
-        // Search recursively by filename
-        std::string filename = pathToUtf8(entry->absolutePath.filename());
-        for (auto it = std::filesystem::recursive_directory_iterator(
-                 searchDir, std::filesystem::directory_options::skip_permission_denied);
-             it != std::filesystem::recursive_directory_iterator(); ++it) {
-            if (!it->is_regular_file()) continue;
-            if (pathToUtf8(it->path().filename()) == filename) {
-                if (m_assetDb->relinkAsset(id, it->path())) {
-                    m_relinked.push_back(id);
-                    item->setText(2, tr("Relinked"));
-                    item->setForeground(2, Theme::colors().success);
-                    item->setText(1, QString::fromStdString(pathToUtf8(it->path())));
-                    ++found;
-                }
-                break;
-            }
+        const auto id = item->data(0, Qt::UserRole).toULongLong();
+        if (const auto* entry = m_assetDb->findById(id)) {
+            originals.emplace(id, entry->absolutePath);
+            wanted.insert(pathToUtf8(entry->absolutePath.filename()));
         }
     }
 
-    m_statusLabel->setText(tr("Relinked %1 of %2 files")
-        .arg(found).arg(m_tree->topLevelItemCount()));
+    auto& queue = MediaTaskQueue::instance();
+    if (m_search) queue.cancelOwner(m_search);
+    const auto owner = m_search = queue.createOwner();
+    QPointer<RelinkMediaDialog> self(this);
+    const auto root = utf8ToPath(dir.toStdString());
+    const bool accepted = queue.submit<Paths>(
+        owner, "relink:" + std::to_string(owner), MediaTaskQueue::Priority::Interactive,
+        [root, wanted = std::move(wanted)](std::stop_token stop) mutable {
+            namespace fs = std::filesystem;
+            Paths matches;
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end && !wanted.empty(); it.increment(ec)) {
+                if (stop.stop_requested()) return Result::failure("canceled");
+                auto name = pathToUtf8(it->path().filename());
+                if (!wanted.contains(name)) continue;
+                std::error_code status;
+                if (it->is_regular_file(status) && !status) {
+                    // Preserve first-match behavior even with duplicate basenames.
+                    matches.emplace(name, it->path());
+                    wanted.erase(name);
+                }
+            }
+            return Result::success(std::move(matches));
+        },
+        [self, owner, originals = std::move(originals)](Result result) {
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [self, owner, result, originals] {
+                if (!self || self->m_search != owner) return;
+                self->m_search = 0;
+                int found = 0;
+                auto* tree = self->m_tree;
+                for (int i = tree->topLevelItemCount() - 1; result.succeeded() && i >= 0; --i) {
+                    auto* item = tree->topLevelItem(i);
+                    const auto id = item->data(0, Qt::UserRole).toULongLong();
+                    const auto* entry = self->m_assetDb->findById(id);
+                    const auto original = originals.find(id);
+                    if (!entry || original == originals.end() || original->second != entry->absolutePath)
+                        continue;
+                    const auto match = result.value->find(pathToUtf8(entry->absolutePath.filename()));
+                    if (match == result.value->end() || !self->m_assetDb->relinkAsset(id, match->second))
+                        continue;
+                    self->m_relinked.push_back(id);
+                    item->setText(2, tr("Relinked"));
+                    item->setForeground(2, Theme::colors().success);
+                    item->setText(1, QString::fromStdString(pathToUtf8(match->second)));
+                    ++found;
+                }
+                self->m_statusLabel->setText(tr("Relinked %1 of %2 files")
+                    .arg(found).arg(tree->topLevelItemCount()));
+            }, Qt::QueuedConnection);
+        });
+    if (!accepted) m_search = 0;
 }
 
 void RelinkMediaDialog::locateFile(QTreeWidgetItem* item)
@@ -168,7 +218,7 @@ void RelinkMediaDialog::locateFile(QTreeWidgetItem* item)
         filter);
     if (file.isEmpty()) return;
 
-    if (m_assetDb->relinkAsset(id, file.toStdString())) {
+    if (m_assetDb->relinkAsset(id, utf8ToPath(file.toStdString()))) {
         m_relinked.push_back(id);
         item->setText(1, file);
         item->setText(2, tr("Relinked"));

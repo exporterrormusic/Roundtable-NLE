@@ -34,6 +34,22 @@
 DockTabDragFilter::DockTabDragFilter(QMainWindow* dockHost, QObject* parent)
     : QObject(parent), m_dockHost(dockHost) {}
 
+void DockTabDragFilter::setEdgeDragWatcher(DockEdgeDragWatcher* watcher)
+{
+    if (m_edgeWatcher)
+        disconnect(m_edgeWatcher.data(), nullptr, this, nullptr);
+    m_edgeWatcher = watcher;
+    if (watcher)
+        connect(watcher, &DockEdgeDragWatcher::trackingCancelled, this, &DockTabDragFilter::clearPress);
+}
+
+void DockTabDragFilter::clearPress()
+{
+    m_pressedDock.clear();
+    m_pressedBar.clear();
+    m_dragging = false;
+}
+
 bool DockTabDragFilter::eventFilter(QObject* watched, QEvent* event)
 {
     auto* tabBar = qobject_cast<QTabBar*>(watched);
@@ -42,54 +58,61 @@ bool DockTabDragFilter::eventFilter(QObject* watched, QEvent* event)
     switch (event->type()) {
     case QEvent::MouseButtonPress: {
         auto* me = static_cast<QMouseEvent*>(event);
-        if (me->button() == Qt::LeftButton) {
-            int idx = tabBar->tabAt(me->pos());
-            if (idx >= 0) {
-                m_pressedTab    = idx;
-                m_pressPos      = me->globalPosition().toPoint();
-                m_dragging      = false;
-                m_detached      = false;
-            }
+        if (me->button() != Qt::LeftButton) break;
+        clearPress();
+        // A movable QTabBar can reorder tabs before the pointer leaves it.
+        // Keep the actual dock selected at press, not its former index.
+        m_pressedDock = dockForTabIndex(tabBar, tabBar->tabAt(me->position().toPoint()));
+        if (m_pressedDock) {
+            m_pressedBar = tabBar;
+            m_pressPos = me->globalPosition().toPoint();
         }
         break;
     }
     case QEvent::MouseMove: {
-        if (m_pressedTab < 0 || m_detached) break;
+        if (m_pressedBar != tabBar || !m_pressedDock) break;
         auto* me = static_cast<QMouseEvent*>(event);
-        if (!(me->buttons() & Qt::LeftButton)) break;
-        QPoint delta = me->globalPosition().toPoint() - m_pressPos;
-        if (!m_dragging) {
-            if (delta.manhattanLength() < 30) break;
-            m_dragging = true;
+        if (!(me->buttons() & Qt::LeftButton)) {
+            clearPress();
+            break;
         }
-        QPoint localPos = tabBar->mapFromGlobal(me->globalPosition().toPoint());
-        QRect  barRect  = tabBar->rect().adjusted(0, -10, 0, 10);
-        if (barRect.contains(localPos)) break;
+        const QPoint cursorPos = me->globalPosition().toPoint();
+        if (!m_dragging && (cursorPos - m_pressPos).manhattanLength() < 30) break;
+        m_dragging = true;
+        if (tabBar->rect().adjusted(0, -10, 0, 10).contains(tabBar->mapFromGlobal(cursorPos)))
+            break;
 
-        QDockWidget* dock = dockForTabIndex(tabBar, m_pressedTab);
-        if (!dock) break;
+        const auto dock = m_pressedDock;
+        clearPress();
+        if (dock->isFloating() || !dock->features().testFlag(QDockWidget::DockWidgetFloatable))
+            break;
+        bool stillMember = false;
+        for (int i = 0; i < tabBar->count(); ++i) {
+            if (tabBar->tabText(i) == dock->windowTitle()) {
+                stillMember = true;
+                break;
+            }
+        }
+        if (!stillMember) break;
 
-        m_detached = true;
-        m_pressedTab = -1;
-        QPoint cursorPos = QCursor::pos();
         dock->setFloating(true);
+        if (!dock || !dock->isFloating()) return true;
         QSize dockSize = dock->size();
         if (dockSize.width() < 200)  dockSize.setWidth(400);
         if (dockSize.height() < 150) dockSize.setHeight(300);
         dock->resize(dockSize);
-        dock->move(cursorPos.x() - dockSize.width() / 2,
-                   cursorPos.y() - 15);
+        dock->move(cursorPos.x() - dockSize.width() / 2, cursorPos.y() - 15);
         dock->show();
         dock->raise();
-        notifyEdgeWatcher(dock);
+        if (m_edgeWatcher)
+            m_edgeWatcher->beginExternalDrag(dock);
         return true;
     }
-    case QEvent::MouseButtonRelease: {
-        m_pressedTab = -1;
-        m_dragging   = false;
-        m_detached   = false;
+    case QEvent::MouseButtonRelease:
+    case QEvent::Hide:
+    case QEvent::UngrabMouse:
+        if (m_pressedBar == tabBar) clearPress();
         break;
-    }
     default:
         break;
     }
@@ -99,25 +122,14 @@ bool DockTabDragFilter::eventFilter(QObject* watched, QEvent* event)
 QDockWidget* DockTabDragFilter::dockForTabIndex(QTabBar* tabBar, int index) const
 {
     if (index < 0 || index >= tabBar->count()) return nullptr;
-    QString tabText = tabBar->tabText(index);
-    auto* parentMW = qobject_cast<QMainWindow*>(tabBar->window());
-    if (parentMW) {
-        for (auto* dock : parentMW->findChildren<QDockWidget*>()) {
-            if (dock->windowTitle() == tabText)
-                return dock;
-        }
-    }
-    for (auto* dock : m_dockHost->findChildren<QDockWidget*>()) {
+    const QString tabText = tabBar->tabText(index);
+    auto* group = qobject_cast<QMainWindow*>(tabBar->parentWidget());
+    if (!group) group = m_dockHost;
+    for (auto* dock : group->findChildren<QDockWidget*>()) {
         if (dock->windowTitle() == tabText)
             return dock;
     }
     return nullptr;
-}
-
-void DockTabDragFilter::notifyEdgeWatcher(QDockWidget* dock)
-{
-    if (m_edgeWatcher)
-        m_edgeWatcher->beginExternalDrag(dock);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -168,16 +180,18 @@ static LRESULT CALLBACK DockResizeSubclassProc(
 
 void installDockResizeSubclass(QDockWidget* dock)
 {
-    WId wid = dock->effectiveWinId();
+    // A delayed retry must never subclass the containing workspace after
+    // the floating dock has already been dropped back into a group.
+    if (!dock || !dock->isFloating() || dock->window() != dock) return;
+    const WId wid = dock->effectiveWinId();
     if (!wid) {
         QTimer::singleShot(150, dock, [dock]() {
             installDockResizeSubclass(dock);
         });
         return;
     }
-    HWND hwnd = reinterpret_cast<HWND>(wid);
-    HWND topHwnd = GetAncestor(hwnd, GA_ROOT);
-    if (topHwnd && topHwnd != hwnd) hwnd = topHwnd;
+    const HWND hwnd = reinterpret_cast<HWND>(wid);
+    if (GetAncestor(hwnd, GA_ROOT) != hwnd || QWidget::find(wid) != dock) return;
     SetWindowSubclass(hwnd, DockResizeSubclassProc, 1, 0);
 }
 

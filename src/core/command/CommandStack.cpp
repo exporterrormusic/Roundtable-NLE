@@ -22,7 +22,8 @@ CommandStack::~CommandStack() = default;
 
 bool CommandStack::absorbedByOpenGesture(std::unique_ptr<Command>& cmd, bool alreadyApplied)
 {
-    if (!m_editSession || !m_editSession->isOpen()) return false;
+    // A timeline delta cannot reproduce changes to the audio session store.
+    if (!m_editSession || !m_editSession->isOpen() || cmd->audioSessionOnly()) return false;
     // The gesture's before/after diff records whatever this command changed,
     // so keeping its own undo too would revert the change twice. The step
     // takes the command's (more precise) name.
@@ -68,22 +69,22 @@ void CommandStack::execute(std::unique_ptr<Command> cmd)
     m_mergeSealed = false;
     if (canMerge && !m_undoStack.empty() && m_undoStack.back()->typeId() >= 0
         && m_undoStack.back()->typeId() == cmd->typeId()
+        && m_undoStack.back()->audioSessionOnly() == cmd->audioSessionOnly()
         && m_undoStack.back()->mergeWith(*cmd))
     {
         spdlog::trace("Merged command: {}", m_undoStack.back()->description());
-        notifyChange();
-        notifyHistory(HistoryEvent::Recorded);
+        notifyChange(HistoryEvent::Recorded, cmd->audioSessionOnly());
         return;
     }
 
+    const bool audioOnly = cmd->audioSessionOnly();
     m_undoStack.push_back(std::move(cmd));
 
     trimToMaxDepth();
-    notifyChange();
-    notifyHistory(HistoryEvent::Recorded);
-
-    spdlog::trace("Executed command: {} (undo depth: {})",
-                  m_undoStack.back()->description(), m_undoStack.size());
+    if (!m_undoStack.empty())
+        spdlog::trace("Executed command: {} (undo depth: {})",
+                      m_undoStack.back()->description(), m_undoStack.size());
+    notifyChange(HistoryEvent::Recorded, audioOnly);
 }
 
 void CommandStack::pushWithoutExecute(std::unique_ptr<Command> cmd)
@@ -100,14 +101,14 @@ void CommandStack::pushWithoutExecute(std::unique_ptr<Command> cmd)
     // Push onto undo stack without calling cmd->execute().
     // The caller is responsible for having already applied the change.
     m_mergeSealed = true;
+    const bool audioOnly = cmd->audioSessionOnly();
     m_undoStack.push_back(std::move(cmd));
     m_redoStack.clear();
     trimToMaxDepth();
-    notifyChange();
-    notifyHistory(HistoryEvent::Recorded);
-
-    spdlog::trace("Pushed (no-exec) command: {} (undo depth: {})",
-                  m_undoStack.back()->description(), m_undoStack.size());
+    if (!m_undoStack.empty())
+        spdlog::trace("Pushed (no-exec) command: {} (undo depth: {})",
+                      m_undoStack.back()->description(), m_undoStack.size());
+    notifyChange(HistoryEvent::Recorded, audioOnly);
 }
 
 bool CommandStack::undo()
@@ -129,8 +130,7 @@ bool CommandStack::undo()
     spdlog::trace("Undid command: {}", cmd->description());
 
     m_redoStack.push_back(std::move(cmd));
-    notifyChange();
-    notifyHistory(HistoryEvent::Undone);
+    notifyChange(HistoryEvent::Undone, m_redoStack.back()->audioSessionOnly());
     return true;
 }
 
@@ -151,8 +151,7 @@ bool CommandStack::redo()
     spdlog::trace("Redid command: {}", cmd->description());
 
     m_undoStack.push_back(std::move(cmd));
-    notifyChange();
-    notifyHistory(HistoryEvent::Redone);
+    notifyChange(HistoryEvent::Redone, m_undoStack.back()->audioSessionOnly());
     return true;
 }
 
@@ -204,8 +203,7 @@ void CommandStack::clear()
     m_undoStack.clear();
     m_redoStack.clear();
     m_mergeSealed = true;
-    notifyChange();
-    notifyHistory(HistoryEvent::Cleared);
+    notifyChange(HistoryEvent::Cleared, false);
 }
 
 CommandStack::HistorySnapshot CommandStack::historySnapshot() const
@@ -258,11 +256,6 @@ void CommandStack::trimToMaxDepth()
     }
 }
 
-void CommandStack::notifyChange()
-{
-    if (m_callback) m_callback();
-}
-
 size_t CommandStack::addHistoryListener(HistoryListener listener)
 {
     const size_t id = m_nextHistoryListenerId++;
@@ -278,8 +271,17 @@ void CommandStack::removeHistoryListener(size_t id)
         m_historyListeners.end());
 }
 
-void CommandStack::notifyHistory(HistoryEvent event)
+void CommandStack::notifyChange(HistoryEvent event, bool audioSessionOnly)
 {
+    // A listener can trigger another command. Restore the outer event for
+    // subsequent listeners even if the nested callback throws.
+    struct RestoreScope {
+        bool& current;
+        bool previous;
+        ~RestoreScope() { current = previous; }
+    } restore{m_audioSessionChange, std::exchange(m_audioSessionChange, audioSessionOnly)};
+    if (m_callback) m_callback();
+
     // Copy: a listener may remove itself (or another) while being told.
     const auto listeners = m_historyListeners;
     for (const auto& [id, listener] : listeners)
@@ -307,13 +309,13 @@ void CommandStack::endMacro()
     if (m_macroDepth == 0 && m_activeMacro && !m_activeMacro->empty()) {
         std::string desc = m_activeMacro->description();
         size_t count = m_activeMacro->size();
+        const bool audioOnly = m_activeMacro->audioSessionOnly();
 
         m_undoStack.push_back(std::move(m_activeMacro));
         m_redoStack.clear();
         m_mergeSealed = true;
         trimToMaxDepth();
-        notifyChange();
-        notifyHistory(HistoryEvent::Recorded);
+        notifyChange(HistoryEvent::Recorded, audioOnly);
 
         spdlog::trace("Pushed macro command: {} ({} children, undo depth: {})",
                       desc, count, m_undoStack.size());

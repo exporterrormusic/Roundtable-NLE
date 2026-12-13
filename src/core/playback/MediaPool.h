@@ -68,13 +68,41 @@ struct WorkerGpuState;
 using MediaHandle = uint64_t;
 constexpr MediaHandle InvalidMedia = 0;
 
-/// Info about a media entry in the pool
+/// Identity retained by workers for one revision of the source.
+struct MediaRevision {
+    std::atomic<bool> current{true};
+    std::atomic<bool> needsProbe{false};
+
+    // Serialize only publication against retirement. Never hold this lock
+    // while decoding, waiting on a worker, or acquiring the media pool lock.
+    template<class Store>
+    bool publish(Store&& store)
+    {
+        std::lock_guard lock(mutex);
+        if (!current.load()) return false;
+        store();
+        return true;
+    }
+
+    bool retire()
+    {
+        std::lock_guard lock(mutex);
+        return current.exchange(false);
+    }
+private:
+    std::mutex mutex;
+};
+
 struct MediaEntry
 {
     MediaHandle                    handle{0};
     std::filesystem::path          path;
     std::unique_ptr<VideoDecoder>  decoder;
     VideoStreamInfo                info;
+    // Immutable across a replacement. Readers may outlive the pool lock,
+    // the active revision, or even the entry itself.
+    std::shared_ptr<const VideoStreamInfo> publishedInfo;
+    std::shared_ptr<MediaRevision> revision = std::make_shared<MediaRevision>();
     int                            refCount{0};
 
     /// On-disk mtime captured when this entry's stream info was last probed.
@@ -198,6 +226,7 @@ struct FrameResult
 /// Task for the background prefetch thread.
 struct PrefetchTask
 {
+    std::shared_ptr<MediaRevision> revision;
     MediaHandle            handle{0};
     std::filesystem::path  filePath;
     int64_t                frameNumber{0};
@@ -223,6 +252,7 @@ struct PrefetchTask
 /// Per-handle state for the prefetch worker (separate decoder, sws ctx).
 struct PrefetchDecoderState
 {
+    std::shared_ptr<MediaRevision> revision;
     std::unique_ptr<VideoDecoder>  decoder;
     int64_t                        lastDecodedFrame{-1};
     /// Wall-clock time of last use — used for LRU eviction so freshly
@@ -273,10 +303,13 @@ struct ScrubDecoderSlot
     std::mutex           mutex;
     PrefetchDecoderState state;
     bool                 retired{false};
-    /// Export slots only: the frame the last exact request returned. A
-    /// source frame repeats when a 24p clip sits in a 30p sequence or a clip
-    /// is slowed down; answering the repeat from here saves a keyframe seek.
-    std::shared_ptr<CachedFrame> lastExactFrame;
+    /// Export slots only: the newest exact frames, oldest first. A source
+    /// frame repeats when a 24p clip sits in a 30p sequence or a clip is
+    /// slowed down, and Optical Flow / Frame Blending step back and forth
+    /// between two neighbours; answering those from here saves a keyframe
+    /// seek, which can mean decoding the file from its start.
+    static constexpr size_t kRecentExactFrames = 3;
+    std::deque<std::shared_ptr<CachedFrame>> recentExactFrames;
     /// Export slots only: GPU state for converting decoded pictures on the
     /// GPU (the prefetch workers' path) instead of swscale on the CPU.
     std::shared_ptr<WorkerGpuState> exportGpu;
@@ -483,7 +516,7 @@ public:
     // ── Queries ─────────────────────────────────────────────────────────
 
     /// Get stream info for an opened media.
-    [[nodiscard]] const VideoStreamInfo* getInfo(MediaHandle handle) const;
+    [[nodiscard]] std::shared_ptr<const VideoStreamInfo> getInfo(MediaHandle handle) const;
 
     /// Get the file path for a handle.
     [[nodiscard]] std::filesystem::path getPath(MediaHandle handle) const;
@@ -725,7 +758,8 @@ private:
     // (Public startLoopPreDecode declared above.)
     void loopPreDecodeWorker(MediaHandle handle, std::filesystem::path path,
                              VideoStreamInfo info, bool packedAlpha,
-                             ResolutionTier tier, int64_t startFrameHint);
+                             ResolutionTier tier, int64_t startFrameHint,
+                             std::shared_ptr<MediaRevision> revision);
 
     mutable std::mutex                             m_mutex;
     std::unordered_map<MediaHandle, MediaEntry>     m_entries;
@@ -845,6 +879,7 @@ private:
     // composite during atlas re-upload + simultaneous prefetch).
     static constexpr int LOOP_PREDECODE_MAX_CONCURRENT = 1;
     struct LoopPreDecodeTask {
+        std::shared_ptr<MediaRevision> revision;
         int64_t                 priority;   // earliest playback start tick (lower = sooner)
         uint64_t                seq;        // FIFO tiebreaker
         MediaHandle             handle;
@@ -889,6 +924,8 @@ private:
     /// The handle's slot (created on first use). The decoder itself is
     /// opened by the caller under slot->mutex.
     std::shared_ptr<ScrubDecoderSlot> getScrubDecoder(MediaHandle handle);
+    void acceptFreshProbe(MediaHandle handle, const std::shared_ptr<MediaRevision>& revision,
+                          const VideoStreamInfo& info);
     void retireScrubDecoder(MediaHandle handle);
     void retireAllScrubDecoders();
 

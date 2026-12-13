@@ -109,6 +109,8 @@ void Compositor::updateSSBO()
         params.isPMA[i]     = layer.isPMA ? 1 : 0;
         params.needsSwapRB[i] = layer.needsSwapRB ? 1 : 0;
         params.hasMask[i]   = layer.hasMask ? 1 : 0;
+        params.sharesBackdrop[i] = layer.sharesBackdrop ? 1 : 0;
+        params.groupRole[i] = static_cast<int32_t>(layer.groupRole);
     }
 
     // Zero out unused slots
@@ -127,6 +129,8 @@ void Compositor::updateSSBO()
         params.isPMA[i]     = 0;
         params.needsSwapRB[i] = 0;
         params.hasMask[i]   = 0;
+        params.sharesBackdrop[i] = 0;
+        params.groupRole[i] = 0;
     }
 
     m_layerParamsBuffers[m_outputRingIdx].upload(&params, sizeof(params));
@@ -346,6 +350,7 @@ bool Compositor::compositeSync()
 
 bool Compositor::resize(uint32_t width, uint32_t height)
 {
+    std::lock_guard lock(m_readbackMutex);
     if (!m_initialized) return false;
     if (width == m_config.outputWidth && height == m_config.outputHeight) return true;
 
@@ -353,6 +358,7 @@ bool Compositor::resize(uint32_t width, uint32_t height)
 
     m_config.outputWidth  = width;
     m_config.outputHeight = height;
+    for (auto& generation : m_readbackGeneration) ++generation;
 
     for (auto& staging : m_readbackStaging)
         staging.destroy(); // recreated per slot on next readback
@@ -390,7 +396,9 @@ VkDescriptorImageInfo Compositor::outputDescriptorInfo() const
 
 bool Compositor::readbackOutput(std::vector<uint8_t>& outPixels)
 {
+    std::lock_guard lock(m_readbackMutex);
     if (!m_initialized) return false;
+    ++m_readbackGeneration[m_outputRingIdx];
 
     const uint32_t w = m_config.outputWidth;
     const uint32_t h = m_config.outputHeight;
@@ -441,13 +449,14 @@ bool Compositor::readbackOutput(std::vector<uint8_t>& outPixels)
     m_cmdPool->endSingleTime(cmd, m_queue);
 
     // Read from staging buffer
-    outPixels.resize(static_cast<size_t>(imageSize));
     void* mapped = readbackStaging.map();
     if (!mapped)
     {
         spdlog::error("Compositor: Failed to map readback buffer");
         return false;
     }
+    readbackStaging.invalidate(imageSize);
+    outPixels.resize(static_cast<size_t>(imageSize));
     std::memcpy(outPixels.data(), mapped, static_cast<size_t>(imageSize));
     readbackStaging.unmap();
 
@@ -460,7 +469,9 @@ bool Compositor::readbackOutput(std::vector<uint8_t>& outPixels)
 
 bool Compositor::recordReadback(VkCommandBuffer cmd)
 {
+    std::lock_guard lock(m_readbackMutex);
     if (!m_initialized) return false;
+    ++m_readbackGeneration[m_outputRingIdx];
 
     const uint32_t w = m_config.outputWidth;
     const uint32_t h = m_config.outputHeight;
@@ -527,10 +538,13 @@ bool Compositor::mapAndCopyReadback(std::vector<uint8_t>& outPixels)
 }
 
 bool Compositor::mapAndCopyReadbackSlot(uint32_t slot,
-                                        std::vector<uint8_t>& outPixels)
+                                        std::vector<uint8_t>& outPixels,
+                                        uint64_t generation)
 {
+    std::lock_guard lock(m_readbackMutex);
     if (!m_initialized) return false;
     if (slot >= kOutputRing) return false;
+    if (generation && generation != m_readbackGeneration[slot]) return false;
     auto& readbackStaging = m_readbackStaging[slot];
 
     // Guard against destroyed staging buffer (e.g. compositor resized
@@ -540,12 +554,14 @@ bool Compositor::mapAndCopyReadbackSlot(uint32_t slot,
     const VkDeviceSize imageSize = static_cast<VkDeviceSize>(m_config.outputWidth)
                                    * m_config.outputHeight * 4;
 
-    outPixels.resize(static_cast<size_t>(imageSize));
+    if (readbackStaging.size() < imageSize) return false;
     void* mapped = readbackStaging.map();
     if (!mapped) {
         spdlog::error("Compositor: Failed to map readback staging buffer");
         return false;
     }
+    readbackStaging.invalidate(imageSize);
+    outPixels.resize(static_cast<size_t>(imageSize));
     std::memcpy(outPixels.data(), mapped, static_cast<size_t>(imageSize));
     readbackStaging.unmap();
     return true;

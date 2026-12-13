@@ -36,6 +36,7 @@ bool isActiveAt(const Clip& c, int64_t tick) noexcept
 /// extras at `localTick`.
 bool isIdentityVideoClip(VideoClip& vc, int64_t localTick) noexcept
 {
+    if (vc.isOffline() || vc.sourceRotation() != 0) return false;
     if (vc.isVideoCharacter()) return false;            // always 0.85× contain-fit
     if (vc.opacity().evaluate(localTick) < kOpaque) return false;
     if (std::abs(vc.positionX().evaluate(localTick)) > kPosEps) return false;
@@ -56,7 +57,7 @@ bool isIdentityVideoClip(VideoClip& vc, int64_t localTick) noexcept
     // contiguous source frames.
     if (vc.timeInterpolation() != TimeInterpolation::FrameSampling) return false;
     if (std::abs(vc.speed() - 1.0) > 1e-9) return false;
-    if (!vc.speedRamp().isStatic()) return false;
+    if (!vc.speedRamp().isStatic() || vc.speedRamp().defaultValue() != 1.0f) return false;
     return true;
 }
 
@@ -73,10 +74,12 @@ PassthroughTarget evaluatePassthroughAt(Timeline& timeline, int64_t tick)
         Track* tr = timeline.track(ti);
         if (!tr || tr->isDivider()) continue;
         if (tr->type() != TrackType::Video) continue;   // audio tracks don't composite
+        if (tr->isSoloed()) return result;  // let the compositor resolve solo routing
+        if (tr->isMuted()) continue;
 
         for (size_t ci = 0; ci < tr->clipCount(); ++ci) {
             Clip* c = tr->clip(ci);
-            if (!c || !isActiveAt(*c, tick)) continue;
+            if (!c || !c->isEnabled() || !isActiveAt(*c, tick)) continue;
 
             const ClipType ct = c->clipType();
 

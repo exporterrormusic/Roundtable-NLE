@@ -5,6 +5,7 @@
 
 #include "panels/timeline/TimelinePanel.h"
 
+#include "project/Project.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
@@ -26,6 +27,7 @@
 #include "PathUtils.h"
 #include "analysis/OmniShotDetector.h"
 #include "decode/VideoDecoder.h"
+#include "decode/VideoFrameMapping.h"
 #include "Constants.h"
 
 #include <QMenu>
@@ -48,6 +50,7 @@
 #include <QFileDialog>
 #include <QDir>
 #include <QProgressDialog>
+#include <QPointer>
 #include <QMessageBox>
 #include <QTimer>
 #include <QScrollArea>
@@ -110,8 +113,14 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
 
     // ── Open Nested Sequence ────────────────────────────────────────────
     QAction* openNestedAction = nullptr;
+    uint64_t nestedId = 0;
     if (auto* seqClip = dynamic_cast<SequenceClip*>(clip)) {
         openNestedAction = menu.addAction("Open Nested Sequence");
+        if (const auto* project = m_timeline->owningProject()) {
+            if (const auto* nested = project->sequence(project->resolveSequenceIndex(*seqClip)))
+                nestedId = nested->id();
+        }
+        openNestedAction->setEnabled(nestedId != 0);
     }
 
     menu.addSeparator();
@@ -358,9 +367,15 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
         }
     }
     else if (openNestedAction && chosen == openNestedAction) {
-        auto* seqClip = dynamic_cast<SequenceClip*>(clip);
-        if (seqClip) {
-            emit openNestedSequence(seqClip->sequenceIndex());
+        // The menu ran its own event loop. The clip or its cached index may
+        // have been replaced, so find the original child by identity again.
+        if (const auto* project = m_timeline ? m_timeline->owningProject() : nullptr) {
+            for (size_t i = 0; i < project->sequenceCount(); ++i) {
+                if (project->sequence(i)->id() == nestedId) {
+                    emit openNestedSequence(i);
+                    break;
+                }
+            }
         }
     }
     else if (chosen == speedAction) {
@@ -569,14 +584,17 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
                     QString("Cannot open media: %1").arg(QString::fromStdString(probe.lastError())));
             } else {
                 const auto& vinfo = probe.info();
-                double fps = vinfo.fps > 0 ? vinfo.fps : 24.0;
-                double clipSpeed = std::max(clip->speed(), 0.01);
-
-                // sourceIn/duration are in timeline ticks — convert to source seconds and then frames
-                double srcInSec  = ticksToSeconds(clip->sourceIn()) * clipSpeed;
-                double srcOutSec = ticksToSeconds(clip->sourceIn() + clip->duration()) * clipSpeed;
-                int64_t startFrame = static_cast<int64_t>(srcInSec * fps);
-                int64_t endFrame   = static_cast<int64_t>(srcOutSec * fps);
+                const auto first = mapTickToSourceFrame(*vc, vc->timelineIn(), &vinfo);
+                const auto last = mapTickToSourceFrame(*vc, vc->timelineOut(), &vinfo);
+                const double fps = first.fps;
+                // sourceIn is already a source offset. Scale only the clip's elapsed time.
+                const int64_t startFrame = std::max<int64_t>(0, static_cast<int64_t>(
+                    std::floor(std::min(first.position, last.position))));
+                const int64_t endFrame = std::max<int64_t>(startFrame + 1, static_cast<int64_t>(
+                    std::ceil(std::max(first.position, last.position))));
+                const auto media = vc->mediaPath();
+                const auto capturedTimeline = m_timeline;
+                const auto capturedClipId = ref.clipId;
                 probe.close();
 
                 // Threshold dialog
@@ -593,18 +611,11 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
                 progress->setMinimumDuration(0);
                 progress->setValue(0);
 
-                // Only the id survives the wait; position is re-read after.
-                uint64_t capturedClipId = ref.clipId;
-
-                auto* detector = new OmniShotDetector();
-
-                // Wire cancel button
-                connect(progress, &QProgressDialog::canceled, this, [detector]() {
-                    detector->cancel();
-                });
+                auto detector = std::make_shared<OmniShotDetector>();
 
                 // Use a timer to poll progress from the worker thread
-                auto* pollTimer = new QTimer(this);
+                auto* pollTimer = new QTimer(progress);
+                pollTimer->setSingleShot(true);
                 struct PollState {
                     std::atomic<float> percent{0.0f};
                     std::atomic<bool>  done{false};
@@ -613,10 +624,11 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
                     std::vector<DetectedCut> cuts;
                     std::mutex         mutex;
                 };
-                auto* state = new PollState();
+                auto state = std::make_shared<PollState>();
+                connect(progress, &QProgressDialog::canceled, progress, [detector]() { detector->cancel(); });
 
                 detector->detectAsync(
-                    vc->mediaPath(), startFrame, endFrame,
+                    media, startFrame, endFrame,
                     static_cast<float>(threshold),
                     // onProgress (worker thread)
                     [state](float pct, int64_t /*frame*/, int64_t /*total*/) {
@@ -638,37 +650,33 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
                 );
 
                 connect(pollTimer, &QTimer::timeout, this,
-                    [this, progress, pollTimer, detector, state,
-                     capturedClipId, fps]()
+                    [this, progress = QPointer<QProgressDialog>(progress), pollTimer, state,
+                     capturedClipId, capturedTimeline, media, first, last, fps]()
                 {
                     if (m_destroying.load(std::memory_order_acquire)) { pollTimer->stop(); return; }
                     // Update progress bar
-                    float pct = state->percent.load();
-                    progress->setValue(static_cast<int>(pct * 100.0f));
+                    if (!state->done.load()) {
+                        if (!progress->wasCanceled())
+                            progress->setValue(std::min(99, static_cast<int>(state->percent.load() * 100.0f)));
+                        if (progress) pollTimer->start();
+                        return;
+                    }
 
-                    if (!state->done.load()) return;
-
-                    // Done — clean up timer
-                    pollTimer->stop();
-                    pollTimer->deleteLater();
+                    const bool cancelled = progress->wasCanceled();
                     progress->close();
                     progress->deleteLater();
+                    if (cancelled || m_timeline != capturedTimeline) return;
 
                     if (state->errored.load()) {
                         std::string errMsg;
                         { std::lock_guard lock(state->mutex); errMsg = state->errorMsg; }
                         QMessageBox::warning(this, "Scene Detection",
                             QString("Detection failed: %1").arg(QString::fromStdString(errMsg)));
-                        delete detector;
-                        delete state;
                         return;
                     }
 
                     std::vector<DetectedCut> cuts;
                     { std::lock_guard lock(state->mutex); cuts = std::move(state->cuts); }
-
-                    delete detector;
-                    delete state;
 
                     if (cuts.empty()) {
                         QMessageBox::information(this, "Scene Detection",
@@ -685,8 +693,8 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
 
                     // Build a compound command that splits the clip at each cut point.
                     // Split right-to-left so earlier split positions stay valid.
-                    std::sort(cuts.begin(), cuts.end(), [](const DetectedCut& a, const DetectedCut& b) {
-                        return a.frameNumber > b.frameNumber; // descending
+                    std::sort(cuts.begin(), cuts.end(), [reverse = first.position > last.position](const DetectedCut& a, const DetectedCut& b) {
+                        return reverse ? a.frameNumber < b.frameNumber : a.frameNumber > b.frameNumber;
                     });
 
                     // Convert cut frame numbers to timeline ticks
@@ -698,7 +706,7 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
                     // opened. Re-find it by id and read its CURRENT position.
                     size_t videoTrackIdx = SIZE_MAX;
                     const VideoClip* videoClip = nullptr;
-                    if (m_timeline) {
+                    if (m_timeline && m_timeline == capturedTimeline) {
                         for (size_t ti = 0; ti < m_timeline->trackCount() && !videoClip; ++ti) {
                             Track* t = m_timeline->track(ti);
                             if (!t) continue;
@@ -714,9 +722,15 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
                             "The clip was removed before the cuts could be applied.");
                         return;
                     }
-                    const double clipSpeed = std::max(videoClip->speed(), 0.01);
+                    if (videoClip->mediaPath() != media || m_timeline->track(videoTrackIdx)->isLocked()
+                        || !m_commandStack) return;
                     const int64_t liveTimelineIn = videoClip->timelineIn();
-                    const int64_t liveSourceIn = videoClip->sourceIn();
+                    const int64_t liveTimelineOut = videoClip->timelineOut();
+                    const auto sourceAt = [videoClip, fps](int64_t tick) {
+                        return ticksToSeconds(unclampedSourceTick(*videoClip, tick)) * fps;
+                    };
+                    if (std::abs(sourceAt(liveTimelineIn) - first.position) > 1e-6
+                        || std::abs(sourceAt(liveTimelineOut) - last.position) > 1e-6) return;
 
                     auto compound = std::make_unique<CompoundCommand>("Detect Scene Cuts");
 
@@ -739,6 +753,7 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
                                 && ac->mediaPath() == videoClip->mediaPath()
                                 && ac->timelineIn() == liveTimelineIn;
                             if (linked || legacyPair) {
+                                if (at->isLocked()) return;
                                 audioTrackIdx = ai;
                                 audioClipId = ac->id();
                                 break;
@@ -751,22 +766,29 @@ void TimelinePanel::showClipContextMenu(const QPointF& globalPos, const ClipRef&
                     // splitting right-to-left means we always split the same original clip.
                     uint64_t currentClipId = capturedClipId;
 
+                    // Resolve all positions before any split replaces the source clip.
+                    std::vector<int64_t> splits;
                     for (const auto& cut : cuts) {
-                        // Frame → source seconds → source ticks
-                        double cutSrcSec = static_cast<double>(cut.frameNumber) / fps;
-                        int64_t cutSrcTick = secondsToTicks(cutSrcSec);
-
-                        // Convert source tick to timeline position
-                        int64_t splitTick = liveTimelineIn +
-                            static_cast<int64_t>(
-                                static_cast<double>(cutSrcTick - liveSourceIn) / clipSpeed);
+                        int64_t lo = liveTimelineIn, hi = liveTimelineOut;
+                        while (lo < hi) {
+                            const auto mid = lo + (hi - lo) / 2;
+                            const auto position = sourceAt(mid);
+                            const bool before = first.position > last.position
+                                ? position >= cut.frameNumber : position < cut.frameNumber;
+                            if (before) lo = mid + 1;
+                            else hi = mid;
+                        }
+                        if (lo > liveTimelineIn && lo < liveTimelineOut && (splits.empty() || splits.back() != lo))
+                            splits.push_back(lo);
+                    }
+                    for (const auto splitTick : splits) {
 
                         auto splitCmd = EditOperations::splitClip(
                             *m_timeline, videoTrackIdx, currentClipId, splitTick);
                         if (splitCmd) {
                             splitCmd->execute();
                             compound->addExecuted(std::move(splitCmd));
-                        }
+                        } else continue;
                         // Also split linked audio at the same timeline position
                         if (audioTrackIdx != SIZE_MAX && audioClipId != 0) {
                             auto audioSplit = EditOperations::splitClip(

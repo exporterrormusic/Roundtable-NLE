@@ -7,6 +7,7 @@
 
 #include "panels/timeline/TimelinePanel.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 #include "widgets/TimelineRuler.h"
 #include "widgets/TimelineTrackWidget.h"
 #include "widgets/NLEScrollBar.h"
@@ -69,7 +70,6 @@ TimelinePanel::TimelinePanel(QWidget* parent)
     : QWidget(parent)
 {
     m_waveformTaskOwner = MediaTaskQueue::instance().createOwner();
-    m_thumbnailTaskOwner = MediaTaskQueue::instance().createOwner();
     setAcceptDrops(true);
     setAttribute(Qt::WA_OpaquePaintEvent);
     setupLayout();
@@ -83,7 +83,6 @@ TimelinePanel::~TimelinePanel()
     m_dragEscapeFilter.reset();   // it calls back into this panel
     auto& tasks = MediaTaskQueue::instance();
     tasks.cancelOwner(m_waveformTaskOwner);
-    tasks.cancelOwner(m_thumbnailTaskOwner);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -107,9 +106,8 @@ void TimelinePanel::setupLayout()
     // overlay are offset by the handle width.
     constexpr int kHandleW = 3; // must match m_headerSplitter->setHandleWidth()
     m_headerSpacer = new QWidget(this);
+    m_headerSpacer->setCursor(Qt::ArrowCursor);
     m_headerSpacer->setFixedSize(TrackHeader::kHeaderWidth + kHandleW, TimelineRuler::kRulerHeight);
-    m_headerSpacer->setStyleSheet(QStringLiteral("background-color: %1;")
-        .arg(Theme::hex(Theme::colors().surface1)));
 
     m_ruler = new TimelineRuler(this);
     m_ruler->setLayoutEngine(&m_layoutEngine);
@@ -120,11 +118,13 @@ void TimelinePanel::setupLayout()
 
     // Middle row: track headers + track content via resizable QSplitter
     m_trackHeaderArea = new QWidget();
+    m_trackHeaderArea->setObjectName(QStringLiteral("timelineHeaderRows"));
     auto* headerLayout = new QVBoxLayout(m_trackHeaderArea);
     headerLayout->setContentsMargins(0, 0, 0, 0);
     headerLayout->setSpacing(0);
 
     m_headerScroll = new QScrollArea(this);
+    m_headerScroll->setCursor(Qt::ArrowCursor);
     m_headerScroll->setWidgetResizable(true);
     m_headerScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_headerScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -139,8 +139,10 @@ void TimelinePanel::setupLayout()
     m_verticalScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_verticalScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_verticalScroll->setFrameShape(QFrame::NoFrame);
+    m_verticalScroll->verticalScrollBar()->setCursor(Qt::ArrowCursor);
 
     m_trackContentArea = new QWidget();
+    m_trackContentArea->setObjectName(QStringLiteral("timelineClipRows"));
     auto* trackLayout = new QVBoxLayout(m_trackContentArea);
     trackLayout->setContentsMargins(0, 0, 0, 0);
     trackLayout->setSpacing(0);
@@ -165,6 +167,8 @@ void TimelinePanel::setupLayout()
     // Synchronise vertical scroll positions between header and content areas.
     connect(m_verticalScroll->verticalScrollBar(), &QScrollBar::valueChanged,
             m_headerScroll->verticalScrollBar(), &QScrollBar::setValue);
+    connect(m_verticalScroll->verticalScrollBar(), &QScrollBar::valueChanged,
+            this, &TimelinePanel::updateRazorHover);
     connect(m_headerScroll->verticalScrollBar(), &QScrollBar::valueChanged,
             m_verticalScroll->verticalScrollBar(), &QScrollBar::setValue);
 
@@ -178,9 +182,6 @@ void TimelinePanel::setupLayout()
 
     // Style the splitter: dark background matching theme, thin black handle
     m_headerSplitter->setHandleWidth(3);
-    m_headerSplitter->setStyleSheet(QStringLiteral(
-        "QSplitter { background: #16161e; }"
-        "QSplitter::handle { background: #000000; }"));
 
     // Keep header spacer and scroll spacer in sync with the splitter.
     // Spacer must cover header width + handle so ruler aligns with viewport.
@@ -210,9 +211,9 @@ void TimelinePanel::setupLayout()
     bottomRow->setSpacing(0);
 
     m_scrollSpacer = new QWidget(this);
+    m_scrollSpacer->setCursor(Qt::ArrowCursor);
     m_scrollSpacer->setFixedSize(TrackHeader::kHeaderWidth + kHandleW, NLEScrollBar::kBarHeight);
-    m_scrollSpacer->setStyleSheet(QStringLiteral("background-color: %1;")
-        .arg(Theme::hex(Theme::colors().surface2)));
+    refreshTimelineAppearance();
 
     m_scrollBar = new NLEScrollBar(this);
     m_scrollBar->setLayoutEngine(&m_layoutEngine);
@@ -303,8 +304,32 @@ void TimelinePanel::setupLayout()
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-//  resizeEvent
+//  Workspace appearance
 // ═════════════════════════════════════════════════════════════════════════════
+
+void TimelinePanel::refreshTimelineAppearance()
+{
+    const bool dual = WorkspaceTheme::enabled(this);
+    const auto& c = WorkspaceTheme::colors(dual);
+    const int rulerHeight = dual ? 38 : TimelineRuler::kRulerHeight;
+    m_headerSpacer->setFixedHeight(rulerHeight);
+    m_ruler->setFixedHeight(rulerHeight);
+    m_headerSpacer->setStyleSheet(QStringLiteral("background-color: %1;")
+        .arg(Theme::hex(dual ? QColor::fromRgb(0x1e1e1e) : c.surface1)));
+    m_scrollSpacer->setStyleSheet(QStringLiteral("background-color: %1;")
+        .arg(Theme::hex(dual ? QColor::fromRgb(0x1e1e1e) : c.surface2)));
+    m_headerSplitter->setStyleSheet(dual ? QStringLiteral(
+        "QSplitter, QWidget#timelineHeaderRows { background: #1e1e1e; }"
+        "QWidget#timelineClipRows { background: #191919; }"
+        "QSplitter::handle { background: #303030; }"
+        "QSplitter::handle:hover { background: #68b9ff; }")
+        : QStringLiteral(
+        "QSplitter { background: #16161e; }"
+        "QSplitter::handle { background: #000000; }"));
+    m_ruler->update();
+    for (const auto& header : m_trackHeaders) if (header) header->update();
+    for (const auto& track : m_trackWidgets) if (track) track->update();
+}
 
 void TimelinePanel::resizeEvent(QResizeEvent* event)
 {

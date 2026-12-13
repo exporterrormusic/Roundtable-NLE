@@ -14,25 +14,29 @@
 // ═════════════════════════════════════════════════════════════════════════════
 
 DockEdgeOverlay::DockEdgeOverlay(QWidget* parent)
-    : QWidget(nullptr,
-              Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus)
+    : QWidget(parent, Qt::ToolTip | Qt::FramelessWindowHint |
+                      Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput)
     , m_anchor(parent)
 {
     setAttribute(Qt::WA_TransparentForMouseEvents);
-    setAttribute(Qt::WA_NoSystemBackground);
+    setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_ShowWithoutActivating);
-    setAttribute(Qt::WA_OpaquePaintEvent);
     hide();
 }
 
 void DockEdgeOverlay::showZone(const QRect& zone, bool isTab)
 {
-    if (!m_anchor) { hide(); return; }
+    if (!m_anchor || zone.isEmpty()) { hide(); return; }
+    const QRect bounds(m_anchor->mapToGlobal(zone.topLeft()), zone.size());
+    const bool visible = isVisible();
+    if (visible && m_lastBounds == bounds && m_isTab == isTab) return;
     m_isTab = isTab;
-    QPoint globalTL = m_anchor->mapToGlobal(zone.topLeft());
-    setGeometry(QRect(globalTL, zone.size()));
-    show();
-    raise();
+    m_lastBounds = bounds;
+    if (geometry() != bounds) setGeometry(bounds);
+    if (!visible) {
+        show();
+        raise();
+    }
     update();
 }
 

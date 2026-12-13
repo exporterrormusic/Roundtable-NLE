@@ -97,27 +97,50 @@ struct TransitionPushConstants
 };
 static_assert(sizeof(TransitionPushConstants) == 32);
 
-// ── Per-source transform data (uploaded as SSBO, binding 3) ────────────────
+// ── Per-source clip data (uploaded as SSBO, binding 3) ──────────────────────
+
+/// Must match ClipSource in transition_sources.glsl (std430).
+struct TransitionClipParams
+{
+    glm::mat4 transform{1.0f};    ///< Viewport UV → clip UV
+    glm::mat4 motionStart{1.0f};  ///< Transform at shutter exposure start
+    glm::mat4 motionEnd{1.0f};    ///< Transform at shutter exposure end
+    glm::vec4 crop{0.0f};         ///< Crop (L, R, T, B) as [0,1]
+    glm::vec4 content{0.0f, 0.0f, 1.0f, 1.0f};  ///< Non-transparent bounds (L, T, R, B)
+    float     opacity{1.0f};
+    int32_t   motionSamples{1};   ///< 1 = no motion blur, max 8
+    int32_t   hasMask{0};         ///< 1 if a clip mask is bound (binding 4 / 5)
+    int32_t   isPMA{0};           ///< 1 if the texture has premultiplied alpha
+    int32_t   swapRB{0};          ///< 1 to swap R↔B after sampling
+    int32_t   _pad[3]{};
+};
+static_assert(sizeof(TransitionClipParams) == 256);
 
 struct TransitionSourceParams
 {
-    glm::mat4 transformA{1.0f};  ///< Viewport UV → source A texture UV
-    glm::mat4 transformB{1.0f};  ///< Viewport UV → source B texture UV
-    glm::vec4 cropA{0.0f};       ///< Source A crop (L, R, T, B) as [0,1]
-    glm::vec4 cropB{0.0f};       ///< Source B crop (L, R, T, B) as [0,1]
-    int32_t   isPackedA{0};      ///< 1 if source A is packed-alpha
-    int32_t   isPackedB{0};      ///< 1 if source B is packed-alpha
-    int32_t   _pad[2]{};         ///< Alignment padding (std430)
+    TransitionClipParams a;
+    TransitionClipParams b;
 };
-static_assert(sizeof(TransitionSourceParams) == 176);
+static_assert(sizeof(TransitionSourceParams) == 512);
 
-/// Convenience struct for passing source info to render().
+/// One clip's side of a transition: its texture plus everything the
+/// compositor would apply to it in clip space.
 struct TransitionSourceInfo
 {
     VkDescriptorImageInfo textureInfo{};
     glm::mat4 transform{1.0f};
     glm::vec4 crop{0.0f};
     bool      isPacked{false};
+    /// Clip opacity mask in the source's own UV space.
+    bool      hasMask{false};
+    VkDescriptorImageInfo maskInfo{};
+    glm::vec4 content{0.0f, 0.0f, 1.0f, 1.0f};
+    float     opacity{1.0f};
+    bool      isPMA{false};
+    bool      needsSwapRB{false};
+    int32_t   motionSampleCount{1};
+    glm::mat4 motionTransformStart{1.0f};
+    glm::mat4 motionTransformEnd{1.0f};
 };
 
 // ── Statistics ──────────────────────────────────────────────────────────────
@@ -227,8 +250,8 @@ private:
     bool createDescriptorResources();
 
     void updateSourceDescriptors(RenderTarget& target,
-                                 const VkDescriptorImageInfo& sourceA,
-                                 const VkDescriptorImageInfo& sourceB);
+                                 const TransitionSourceInfo& sourceA,
+                                 const TransitionSourceInfo& sourceB);
 
     VkPipeline getPipeline(GpuTransitionType type) const;
 

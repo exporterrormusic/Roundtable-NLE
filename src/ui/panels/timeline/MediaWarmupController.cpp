@@ -85,7 +85,7 @@ int MediaWarmupController::migrateDeferredLegacyMediaMasks()
                 if (video->mediaPath().empty()) continue;
                 const MediaHandle handle = mediaPool->open(video->mediaPath());
                 if (handle == InvalidMedia) continue;
-                const VideoStreamInfo* info = mediaPool->getInfo(handle);
+                const auto info = mediaPool->getInfo(handle);
                 if (info && info->width > 0 && info->height > 0) {
                     video->setSourceMetadata(
                         info->width, info->height, info->rotation);
@@ -107,7 +107,7 @@ int MediaWarmupController::migrateDeferredLegacyMediaMasks()
                     !image->mediaPath().empty()) {
                     handle = mediaPool->open(image->mediaPath());
                     if (handle != InvalidMedia) {
-                        const VideoStreamInfo* info = mediaPool->getInfo(handle);
+                        const auto info = mediaPool->getInfo(handle);
                         if (info && info->width > 0 && info->height > 0) {
                             sourceW = info->width;
                             sourceH = info->height;
@@ -331,7 +331,7 @@ void MediaWarmupController::start()
 
                 if (pool) {
                     uint64_t handle = pool->open(path);
-                    const auto* mediaInfo =
+                    const auto mediaInfo =
                         handle != 0 ? pool->getInfo(handle) : nullptr;
                     if (handle == 0) {
                         spdlog::warn("preOpenVideoMedia(bg): failed to open '{}'", path);

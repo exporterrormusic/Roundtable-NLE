@@ -28,6 +28,7 @@
 #include "cache/FrameCache.h"
 #include "effects/Effect.h"
 #include "effects/EffectStack.h"
+#include "effects/EffectRegistry.h"
 #include "effects/LUT.h"
 #include "timeline/Transition.h"
 #include "timeline/Clip.h"
@@ -39,11 +40,14 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 using namespace rt;
 using namespace rt::render_graph;
 using rt::composite_detail::setLayerTransforms;
+using rt::composite_detail::echoGroupBegin;
+using rt::composite_detail::transitionPeerLayer;
 
 static GpuTransitionType toGpuTransitionType(TransitionType tt) noexcept
 {
@@ -258,9 +262,10 @@ void CompositeEngine::recordPasses(FrameRecording& frame)
         // this session are skipped entirely.  gpuLayers[] keeps its
         // pre-pass state — effectively a passthrough.  Prevents the
         // engine from re-dispatching a known-broken shader 60 fps.
-        if (pass.optional && !m_disabledPasses.empty() &&
+        if (!frame.forceSyncReadback && pass.optional && !m_disabledPasses.empty() &&
             m_disabledPasses.count(pass.name) > 0)
         {
+            frame.passesOk = false;
             continue;
         }
 
@@ -443,6 +448,7 @@ void CompositeEngine::recordUploadPass(FrameRecording& frame, uint32_t passIdx)
                 if (result.success) {
                     temporalSourceInfos[li] = result.descriptor;
                 } else {
+                    frame.uploadOk = false;
                     spdlog::debug("[RENDER_GRAPH] temporal source "
                                   "upload failed for layer {}", li);
                 }
@@ -479,11 +485,11 @@ void CompositeEngine::recordEffectPass(FrameRecording& frame, uint32_t passIdx)
         const auto& layer = layers[li];
         if (!gpuLayers[li].enabled) break;
 
-        const bool temporalRequested =
-            layer.temporalMode != 0 &&
-            layer.temporalPhase > 0.000001f &&
-            temporalSourceInfos[li].imageView != VK_NULL_HANDLE;
-        if (temporalRequested && m_temporalInterpolator &&
+        const bool temporalRequested = layer.temporalMode != 0 &&
+                                       layer.temporalPhase > 0.000001f;
+        bool temporalDone = false;
+        if (temporalRequested && temporalSourceInfos[li].imageView != VK_NULL_HANDLE &&
+            m_temporalInterpolator &&
             m_temporalInterpolator->isInitialized()) {
             uint32_t temporalW = layer.frameWidth
                 ? layer.frameWidth : outW;
@@ -526,8 +532,12 @@ void CompositeEngine::recordEffectPass(FrameRecording& frame, uint32_t passIdx)
                     layer.temporalPhase, layer.temporalMode,
                     wasPacked, wasPacked,
                     static_cast<uint32_t>(timingSlot),
-                    static_cast<uint32_t>(li))) {
+                    static_cast<uint32_t>(li),
+                    layer.temporalDraft
+                        ? TemporalInterpolator::kDraftNetworkPixels
+                        : TemporalInterpolator::kMaxNetworkPixels)) {
                 makeComputeOutputSampleable(cmd, temporalOut.image());
+                temporalDone = true;
 
                 gpuLayers[li].textureInfo =
                     temporalOut.descriptorInfo();
@@ -541,16 +551,16 @@ void CompositeEngine::recordEffectPass(FrameRecording& frame, uint32_t passIdx)
             }
         }
 
+        if (temporalRequested && !temporalDone) frame.passesOk = false;
         // Temporal synthesis is deliberately before the effect chain.
         // A layer with no effects can proceed directly to composite.
         if (layer.effects.empty()) break;
 
+        // OTS / Message Window build a whole-frame picture (FullFrame).
         const bool ots = std::any_of(
             layer.effects.begin(), layer.effects.end(),
             [](const EffectStack::EffectSnapshot& snap) {
-                return snap.type == EffectType::OtsLeft ||
-                       snap.type == EffectType::OtsRight ||
-                       snap.type == EffectType::OtsIntro;
+                return effectDef(snap.type).has(EffectFlag::FullFrame);
             });
 
         ++effectLayerCount;
@@ -585,8 +595,10 @@ void CompositeEngine::recordEffectPass(FrameRecording& frame, uint32_t passIdx)
                     ? m_effectProcessorResolver(effectW, effectH)
                     : ctx.effectProcessor(effectW, effectH));
         EffectProcessor* activeEffectProcessor = activeEffectLease.get();
-        if (!activeEffectProcessor || !activeEffectProcessor->isInitialized())
+        if (!activeEffectProcessor || !activeEffectProcessor->isInitialized()) {
+            frame.passesOk = false;
             break;
+        }
         slot.retainForCurrentSlot(activeEffectLease);
 
         VkDescriptorImageInfo srcInfo = gpuLayers[li].textureInfo;
@@ -623,6 +635,10 @@ void CompositeEngine::recordEffectPass(FrameRecording& frame, uint32_t passIdx)
                 if (snapshotEffectOutput(cmd, *activeEffectProcessor, snap,
                                          ctx, effectW, effectH))
                     gpuLayers[li].textureInfo = snap.descriptorInfo();
+                else
+                    frame.passesOk = false;
+            } else {
+                frame.passesOk = false;
             }
 
             {
@@ -659,12 +675,85 @@ void CompositeEngine::recordEffectPass(FrameRecording& frame, uint32_t passIdx)
             // Non-OTS: keep the transform from the upload pass
             // (already set via buildViewportTransform with correct
             // srcW/srcH during the Upload pass handler).
-        } else if (pass.optional) {
-            if (m_disabledPasses.insert(pass.name).second)
+        } else {
+            frame.passesOk = false;
+            if (pass.optional && !frame.forceSyncReadback && m_disabledPasses.insert(pass.name).second)
                 spdlog::warn("[RENDER_GRAPH] Effect pass '{}' failed — disabled for session", pass.name);
         }
         break;
     }
+}
+
+/// One clip's side of a transition: its texture plus everything the
+/// compositor would apply to it in clip space.
+static TransitionSourceInfo transitionSource(const CompositorLayer& layer)
+{
+    TransitionSourceInfo src{};
+    src.textureInfo = layer.textureInfo;
+    src.transform   = layer.transform;
+    src.crop        = glm::vec4(layer.cropLeft, layer.cropRight,
+                                layer.cropTop, layer.cropBottom);
+    src.isPacked    = layer.isPacked;
+    src.hasMask     = layer.hasMask;
+    src.maskInfo    = layer.maskTextureInfo;
+    src.content     = glm::vec4(layer.contentLeft, layer.contentTop,
+                                layer.contentRight, layer.contentBottom);
+    src.opacity     = layer.opacity;
+    src.isPMA       = layer.isPMA;
+    src.needsSwapRB = layer.needsSwapRB;
+    src.motionSampleCount    = layer.motionSampleCount;
+    src.motionTransformStart = layer.motionTransformStart;
+    src.motionTransformEnd   = layer.motionTransformEnd;
+    return src;
+}
+
+/// The blend mode the compositor uses for a layer: premultiplied sources
+/// always composite as Normal (see composite.comp).
+static BlendMode effectiveBlendMode(const CompositorLayer& layer)
+{
+    return layer.isPMA ? BlendMode::Normal : layer.blendMode;
+}
+
+std::optional<CompositorLayer> CompositeEngine::clipPicture(
+    FrameRecording& frame, size_t index)
+{
+    const auto& layers = frame.layers;
+    const auto& gpuLayers = frame.gpuLayers;
+    if (!layers[index].echoMember)
+        return gpuLayers[index].enabled
+            ? std::optional<CompositorLayer>(gpuLayers[index]) : std::nullopt;
+
+    std::vector<CompositorLayer> copies;
+    for (size_t i = echoGroupBegin(layers, index); i <= index; ++i)
+        if (gpuLayers[i].enabled) copies.push_back(gpuLayers[i]);
+    if (copies.empty() || !m_renderPool) return std::nullopt;
+    copies.front().groupRole = CompositorLayer::GroupRole::Begin;
+
+    const size_t which = frame.echoGroupsFlattened++ / kEchoGroupsPerCompositor;
+    if (which >= m_echoCompositors.size()) {
+        auto created = std::make_unique<Compositor>();
+        CompositorConfig config{};
+        config.outputWidth = frame.outW;
+        config.outputHeight = frame.outH;
+        if (!created->init(GpuContext::get().device(), GpuContext::get().allocator(),
+                           *m_renderPool, m_renderQueue, config)) {
+            spdlog::error("Echo: could not create the compositor for a transition");
+            return std::nullopt;
+        }
+        m_echoCompositors.push_back(std::move(created));
+    }
+    Compositor& flatten = *m_echoCompositors[which];
+    if (!flatten.resize(frame.outW, frame.outH)) return std::nullopt;
+    flatten.setPreserveAlpha(true);
+    flatten.setOutputSwizzleRB(false);
+    flatten.setLayers(copies);
+    if (!flatten.composite(frame.cmd)) return std::nullopt;
+    makeComputeOutputSampleable(frame.cmd, flatten.outputImage());
+
+    CompositorLayer picture = fullFrameLayer(flatten.outputDescriptorInfo());
+    picture.opacity = layers[index].groupOpacity;
+    picture.blendMode = static_cast<BlendMode>(layers[index].groupBlendMode);
+    return picture;
 }
 
 void CompositeEngine::recordTransitionPass(FrameRecording& frame, uint32_t passIdx)
@@ -672,8 +761,6 @@ void CompositeEngine::recordTransitionPass(FrameRecording& frame, uint32_t passI
     VkCommandBuffer cmd = frame.cmd;
     const int timingSlot = frame.timingSlot;
     const auto& layers = frame.layers;
-    const uint32_t outW = frame.outW;
-    const uint32_t outH = frame.outH;
     const auto& transitionRenderer = frame.transitionRenderer;
     int& transitionCount = frame.transitionCount;
     auto& layerInfo = frame.layerPasses;
@@ -683,114 +770,160 @@ void CompositeEngine::recordTransitionPass(FrameRecording& frame, uint32_t passI
     for (size_t wi = 0; wi < layers.size(); ++wi) {
         if (layerInfo[wi].transitionPassIdx != passIdx)
             continue;
-        if (!transitionRenderer || !transitionRenderer->isInitialized())
+        if (!transitionRenderer || !transitionRenderer->isInitialized()) {
+            frame.passesOk = false;
             break;
+        }
         // Fault isolation: skip transition if the A side never
         // uploaded (peer-side enabled is checked further down).
-        if (!gpuLayers[wi].enabled)
+        const std::optional<CompositorLayer> clip = clipPicture(frame, wi);
+        if (!clip) {
+            frame.passesOk = false;
             break;
+        }
 
         const auto& layer = layers[wi];
-        TransitionSourceInfo srcA{};
+        TransitionSourceInfo srcA = transitionSource(*clip);
         TransitionSourceInfo srcB{};
-        srcA.textureInfo = gpuLayers[wi].textureInfo;
-        srcA.transform   = gpuLayers[wi].transform;
-        srcA.crop        = glm::vec4(gpuLayers[wi].cropLeft,
-                                     gpuLayers[wi].cropRight,
-                                     gpuLayers[wi].cropTop,
-                                     gpuLayers[wi].cropBottom);
-        srcA.isPacked    = gpuLayers[wi].isPacked;
+        // Each side keeps its own blend mode; the solid colour of a fade is
+        // always Normal. With nothing on the other side, one mode is enough.
+        const BlendMode clipMode = effectiveBlendMode(*clip);
+        BlendMode modeA = clipMode;
+        BlendMode modeB = clipMode;
+        // The solid colour of a one-clip fade. A masked clip fades inside its
+        // mask, so its colour takes the clip's own shape and mask; otherwise
+        // the colour fills the frame.
+        auto solidSource = [&](const VkDescriptorImageInfo& colour) {
+            TransitionSourceInfo solid{};
+            if (clip->hasMask) {
+                solid = transitionSource(*clip);
+                solid.isPacked    = false;
+                solid.isPMA       = false;
+                solid.needsSwapRB = false;
+                solid.opacity     = 1.0f;
+                solid.content     = glm::vec4(0.0f, 0.0f, 1.0f, 1.0f);
+            }
+            solid.textureInfo = colour;
+            return solid;
+        };
 
         size_t pi = SIZE_MAX;
         if (layer.wipePeerClipId == 0) {
             // Singleton transition (fade to/from color)
             if (layer.wipeType == TransitionType::FadeToWhite) {
-                srcB.textureInfo = transitionRenderer->whiteDescriptorInfo();
+                srcB = solidSource(transitionRenderer->whiteDescriptorInfo());
+                modeB = BlendMode::Normal;
             } else if (layer.wipeType == TransitionType::FadeFromWhite) {
                 srcB = srcA;
-                srcA = TransitionSourceInfo{};
-                srcA.textureInfo = transitionRenderer->whiteDescriptorInfo();
+                srcA = solidSource(transitionRenderer->whiteDescriptorInfo());
+                modeA = BlendMode::Normal;
             } else if (layer.wipeType == TransitionType::FadeToBlack) {
-                srcB.textureInfo = transitionRenderer->blackDescriptorInfo();
+                srcB = solidSource(transitionRenderer->blackDescriptorInfo());
+                modeB = BlendMode::Normal;
             } else if (layer.wipeType == TransitionType::FadeFromBlack) {
                 srcB = srcA;
-                srcA = TransitionSourceInfo{};
-                srcA.textureInfo = transitionRenderer->blackDescriptorInfo();
-            } else if (layer.wipeType == TransitionType::CrossDissolve) {
-                // Single-clip dissolve. Honor direction the same way
-                // FadeFrom*/FadeTo* do, so the boundary frame is
-                // correct:
-                //   incoming (fade-in at clip head, leftClipId==0):
-                //     mix(transparent, clip, p) — p=0 → transparent,
-                //     p=1 → clip. Without the swap, p=0 rendered
-                //     mix(clip, transparent, 0)=clip, i.e. a 1-frame
-                //     fully-opaque flash before the fade-in.
-                //   outgoing (fade-out at clip tail): mix(clip,
-                //     transparent, p) — p=0 → clip, p=1 → transparent.
-                if (!layer.isWipeOutgoing) {
-                    srcB = srcA;
-                    srcA = TransitionSourceInfo{};
-                    srcA.textureInfo =
-                        transitionRenderer->transparentDescriptorInfo();
-                } else {
-                    srcB.textureInfo =
-                        transitionRenderer->transparentDescriptorInfo();
-                }
+                srcA = solidSource(transitionRenderer->blackDescriptorInfo());
+                modeA = BlendMode::Normal;
+            } else if (layer.isWipeOutgoing) {
+                // At a clip tail: clip → transparent.
+                srcB.textureInfo =
+                    transitionRenderer->transparentDescriptorInfo();
             } else {
-                srcB.textureInfo = transitionRenderer->transparentDescriptorInfo();
+                // At a clip head: transparent → clip, so the clip is
+                // revealed instead of being wiped away and popping back.
+                srcB = srcA;
+                srcA = TransitionSourceInfo{};
+                srcA.textureInfo =
+                    transitionRenderer->transparentDescriptorInfo();
             }
         } else {
             // Find peer layer
-            for (size_t wj = 0; wj < layers.size(); ++wj) {
-                if (wj != wi && layers[wj].clipId == layer.wipePeerClipId) {
-                    pi = wj;
-                    break;
-                }
-            }
-            if (pi == SIZE_MAX || !gpuLayers[pi].enabled) break;
-            srcB.textureInfo = gpuLayers[pi].textureInfo;
-            srcB.transform   = gpuLayers[pi].transform;
-            srcB.crop        = glm::vec4(gpuLayers[pi].cropLeft,
-                                         gpuLayers[pi].cropRight,
-                                         gpuLayers[pi].cropTop,
-                                         gpuLayers[pi].cropBottom);
-            srcB.isPacked    = gpuLayers[pi].isPacked;
+            pi = transitionPeerLayer(layers, wi);
+            if (pi == SIZE_MAX) { frame.passesOk = false; break; }
+            const std::optional<CompositorLayer> peer = clipPicture(frame, pi);
+            if (!peer) { frame.passesOk = false; break; }
+            srcB = transitionSource(*peer);
+            modeB = effectiveBlendMode(*peer);
         }
 
         GpuTransitionType gt = toGpuTransitionType(layer.wipeType);
-        int32_t dirOvr = transitionDirectionOverride(layer.wipeType);
-        const uint32_t transitionTargetSlot =
-            layerInfo[wi].transitionTargetSlot;
+        const int32_t dirOvr = transitionDirectionOverride(layer.wipeType);
+        float progress = layer.wipeProgress;
 
-        if (transitionRenderer->render(cmd, srcA, srcB,
-            gt, layer.wipeProgress, dirOvr, 0.0f, layer.wipeSoftness,
-            static_cast<uint32_t>(timingSlot),
-            transitionTargetSlot))
-        {
-            ++transitionCount;
-            gpuLayers[wi].textureInfo =
+        if (gt == GpuTransitionType::DipColor &&
+            (modeA != BlendMode::Normal || modeB != BlendMode::Normal)) {
+            // Split the dip into its two dissolves so the clip can keep its
+            // blend mode while the colour stays Normal.
+            TransitionSourceInfo colour{};
+            colour.textureInfo = dirOvr == 1
+                ? transitionRenderer->whiteDescriptorInfo()
+                : transitionRenderer->blackDescriptorInfo();
+            if (progress < 0.5f) {
+                srcB = colour;
+                modeB = BlendMode::Normal;
+                progress = progress * 2.0f;
+            } else {
+                srcA = colour;
+                modeA = BlendMode::Normal;
+                progress = progress * 2.0f - 1.0f;
+            }
+            gt = GpuTransitionType::Dissolve;
+        }
+
+        auto renderTo = [&](const TransitionSourceInfo& a,
+                            const TransitionSourceInfo& b, uint32_t target) {
+            return transitionRenderer->render(
+                cmd, a, b, gt, progress, dirOvr, 0.0f, layer.wipeSoftness,
+                static_cast<uint32_t>(timingSlot), target);
+        };
+        auto transitionLayer = [&](uint32_t target, BlendMode mode) {
+            CompositorLayer out = fullFrameLayer(
                 transitionRenderer->outputDescriptorInfo(
-                    static_cast<uint32_t>(timingSlot),
-                    transitionTargetSlot);
-            gpuLayers[wi].opacity    = 1.0f;
-            gpuLayers[wi].isPacked   = false;
-            gpuLayers[wi].isPMA      = false;
-            gpuLayers[wi].cropLeft   = 0.0f;
-            gpuLayers[wi].cropRight  = 0.0f;
-            gpuLayers[wi].cropTop    = 0.0f;
-            gpuLayers[wi].cropBottom = 0.0f;
-            gpuLayers[wi].blendMode  = BlendMode::Normal;
-            setStaticTransform(gpuLayers[wi],
-                Compositor::buildViewportTransform(
-                    outW, outH, outW, outH,
-                    0.0f, 0.0f, 1.0f, 1.0f, 0.0f, false));
+                    static_cast<uint32_t>(timingSlot), target));
+            out.blendMode = mode;
+            return out;
+        };
+
+        const uint32_t targetSlot = layerInfo[wi].transitionTargetSlot;
+        const uint32_t secondSlot = layerInfo[wi].transitionSecondTargetSlot;
+        bool rendered = false;
+        if (modeA == modeB || secondSlot == UINT32_MAX) {
+            rendered = renderTo(srcA, srcB, targetSlot);
+            if (rendered)
+                gpuLayers[wi] = transitionLayer(targetSlot, modeA);
+        } else {
+            // Different blend modes can't share one image. Render what each
+            // clip contributes (the other one fully transparent) and let the
+            // compositor blend both onto the same backdrop.
+            TransitionSourceInfo hiddenA = srcA;
+            TransitionSourceInfo hiddenB = srcB;
+            hiddenA.opacity = 0.0f;
+            hiddenB.opacity = 0.0f;
+            rendered = renderTo(srcA, hiddenB, targetSlot) &&
+                       renderTo(hiddenA, srcB, secondSlot);
+            if (rendered) {
+                gpuLayers[wi] = transitionLayer(targetSlot, modeA);
+                CompositorLayer second = transitionLayer(secondSlot, modeB);
+                second.sharesBackdrop = true;
+                frame.transitionSecondHalves[wi] = second;
+            }
+        }
+
+        if (rendered) {
+            ++transitionCount;
+            // The output replaces both clips, with all their echo copies.
+            for (size_t i = echoGroupBegin(layers, wi); i < wi; ++i)
+                gpuLayers[i].enabled = false;
+            frame.echoGroupFinished[wi] = layers[wi].echoMember;
             if (pi != SIZE_MAX)
-                gpuLayers[pi].enabled = false;
-        } else if (pass.optional) {
+                for (size_t i = echoGroupBegin(layers, pi); i <= pi; ++i)
+                    gpuLayers[i].enabled = false;
+        } else {
+            frame.passesOk = false;
             // Phase D: transition failed.  Disable for the rest
             // of the session (gpuLayers[wi] keeps pre-transition
             // state — clean visual passthrough).
-            if (m_disabledPasses.insert(pass.name).second) {
+            if (pass.optional && !frame.forceSyncReadback && m_disabledPasses.insert(pass.name).second) {
                 spdlog::warn("[RENDER_GRAPH] Transition pass '{}' failed "
                              "— disabled for the rest of this session",
                              pass.name);
@@ -845,6 +978,7 @@ void CompositeEngine::recordCompositePass(FrameRecording& frame)
     std::vector<CompositorLayer> workingLayers;
     workingLayers.reserve(gpuLayers.size());
     bool workingIsSingleFlattenedFrame = false;
+    bool echoGroupOpen = false;
 
     const bool finalPreserveAlpha = compositor->preserveAlpha();
     const bool finalOutputSwizzle = compositor->outputSwizzleRB();
@@ -860,9 +994,26 @@ void CompositeEngine::recordCompositePass(FrameRecording& frame)
     for (size_t li = 0; li < layers.size(); ++li) {
         const auto& layer = layers[li];
         if (!layer.isAdjustmentLayer) {
+            const bool echoCopy =
+                layer.echoMember && !frame.echoGroupFinished[li];
             if (gpuLayers[li].enabled) {
                 workingLayers.push_back(gpuLayers[li]);
+                if (echoCopy && !echoGroupOpen) {
+                    workingLayers.back().groupRole =
+                        CompositorLayer::GroupRole::Begin;
+                    echoGroupOpen = true;
+                }
+                if (frame.transitionSecondHalves[li])
+                    workingLayers.push_back(*frame.transitionSecondHalves[li]);
                 workingIsSingleFlattenedFrame = false;
+            }
+            if (layer.echoGroupEnd && echoGroupOpen) {
+                CompositorLayer groupEnd;
+                groupEnd.groupRole = CompositorLayer::GroupRole::End;
+                groupEnd.opacity = layer.groupOpacity;
+                groupEnd.blendMode = static_cast<BlendMode>(layer.groupBlendMode);
+                workingLayers.push_back(groupEnd);
+                echoGroupOpen = false;
             }
             continue;
         }
@@ -874,6 +1025,7 @@ void CompositeEngine::recordCompositePass(FrameRecording& frame)
         if (adjustmentStrength <= 0.000001f)
             continue;
         if (!adjustmentReady) {
+            frame.passesOk = false;
             static std::atomic<bool> s_warned{false};
             if (!s_warned.exchange(true))
                 spdlog::warn("Adjustment-layer effects unavailable; using passthrough");
@@ -892,6 +1044,7 @@ void CompositeEngine::recordCompositePass(FrameRecording& frame)
             compositor->setLayers(workingLayers);
             if (!compositor->composite(cmd)) {
                 adjustmentReady = false;
+                frame.passesOk = false;
                 break;
             }
             makeComputeOutputSampleable(cmd, compositor->outputImage());
@@ -909,6 +1062,7 @@ void CompositeEngine::recordCompositePass(FrameRecording& frame)
         if (const auto& lut = m_adjustmentEffectProcessor->activeLUT3D())
             slot.retainForCurrentSlot(lut);
         if (!adjustmentOk) {
+            frame.passesOk = false;
             spdlog::warn("Adjustment-layer effect stack failed for clip {}",
                          layer.clipId);
             continue;
@@ -918,12 +1072,16 @@ void CompositeEngine::recordCompositePass(FrameRecording& frame)
         if (!snapshotEffectOutput(
                 cmd, *m_adjustmentEffectProcessor, snapshot,
                 ctx, outW, outH)) {
+            frame.passesOk = false;
             spdlog::warn("Adjustment-layer output snapshot failed for clip {}",
                          layer.clipId);
             continue;
         }
 
         VkDescriptorImageInfo adjustmentResult = snapshot.descriptorInfo();
+        if (adjustmentStrength < 0.999999f &&
+            (!transitionRenderer || layerInfo[li].transitionTargetSlot == UINT32_MAX))
+            frame.passesOk = false;
         if (adjustmentStrength < 0.999999f && transitionRenderer &&
             layerInfo[li].transitionTargetSlot != UINT32_MAX) {
             TransitionSourceInfo originalSource{};
@@ -958,6 +1116,7 @@ void CompositeEngine::recordCompositePass(FrameRecording& frame)
                         static_cast<uint32_t>(timingSlot), targetSlot);
                 ++transitionCount;
             } else {
+                frame.passesOk = false;
                 spdlog::warn(
                     "Adjustment-layer dissolve failed for clip {}; "
                     "using the fully processed frame",

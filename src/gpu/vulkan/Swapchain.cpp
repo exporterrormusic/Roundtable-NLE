@@ -235,8 +235,15 @@ uint32_t Swapchain::acquireNextImage(VkDevice device, VkSemaphore imageAvailable
         if (result == VK_ERROR_OUT_OF_DATE_KHR)
             return UINT32_MAX;
     }
+    else if (result == VK_TIMEOUT || result == VK_NOT_READY)
+    {
+        // Every image is still on its way to the screen (busy GPU or desktop
+        // compositor). The swapchain is fine.
+        return UINT32_MAX;
+    }
     else if (result != VK_SUCCESS)
     {
+        m_needsRecreation = true;
         spdlog::error("Failed to acquire swapchain image (VkResult: {})",
                       static_cast<int>(result));
         return UINT32_MAX;

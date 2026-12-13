@@ -27,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -199,6 +200,7 @@ private:
         std::filesystem::path path;
         ThumbnailCallback     callback;
         uint32_t              maxWidth;
+        uint64_t              generation;
     };
 
     void workerLoop();
@@ -231,6 +233,8 @@ private:
     // Configuration
     uint32_t              m_defaultWidth{160};
     uint32_t              m_defaultHeight{120};
+    std::atomic<uint64_t> m_generation{0};
+    std::shared_mutex     m_poolLifetime;
     MediaPool*            m_pool{nullptr};
     std::filesystem::path m_cacheDir;
 };

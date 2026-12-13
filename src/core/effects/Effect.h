@@ -97,6 +97,11 @@ enum class EffectType : uint8_t
     Echo,
     // Cyan see-through hologram look. Appended to keep serialized ids stable.
     Hologram,
+    // The game's comms window: the layer framed in a tilted hologram
+    // screen at one of nine frame positions. Appended to keep ids stable.
+    MessageWindow,
+    // Pale, see-through, softly glowing spirit look. Appended to keep ids stable.
+    Ghost,
     Count
 };
 
@@ -108,6 +113,11 @@ inline constexpr size_t kGlitchTimeSlot = 15;
 /// Shader param slot that EffectStack fills with the 0–1 beat-pulse envelope
 /// for beat-reactive effects. Shaders read pc.params[14].
 inline constexpr size_t kBeatPulseSlot = 14;
+
+/// Shader param slot that EffectStack fills with the clip's length in
+/// seconds for effects flagged EffectFlag::ClipLength (0 = unknown).
+/// Shaders read pc.params[16].
+inline constexpr size_t kClipLengthSlot = 16;
 
 /// Display name, and the effect families EffectStack::evaluate() feeds a
 /// clock to (procedural: clip-local seconds at kGlitchTimeSlot; beat:

@@ -177,6 +177,17 @@ public:
     /// Thread-safe: pipeline present thread writes, UI thread reads.
     [[nodiscard]] std::shared_ptr<CachedFrame> lastDisplayedFrame() const;
 
+    /// Async GUI queue diagnostics. A handoff is a successful viewport
+    /// call, which may still defer or retry the actual swapchain present.
+    struct QueuedPresentStats {
+        uint64_t requests{};
+        uint64_t superseded{};
+        uint64_t cancelled{};
+        uint64_t handoffs{};
+        uint64_t failed{};
+    };
+    [[nodiscard]] QueuedPresentStats queuedPresentStats() const;
+
     /// Direct access to the playback scheduler.
     [[nodiscard]] PlaybackScheduler* pipeline() const noexcept;
 
@@ -308,7 +319,8 @@ private:
     uint32_t m_outputHeight{1080};
 
     // Last rendered tick (to avoid redundant renders)
-    int64_t  m_lastRenderedTick{-1};
+    int64_t  m_lastRenderedTick{-1};   ///< last exact still requested; -1 = render again
+    bool     m_wasPlaying{false};      ///< poll-to-poll, to see playback stop
     int64_t  m_lastRenderedFrame{-1}; ///< Last composited project frame number
 
     // Scrub debounce — store pending scrub tick, render on next poll
@@ -317,6 +329,7 @@ private:
     bool     m_isScrubbing{false};
     int      m_scrubSettleCounter{0};  ///< Post-scrub re-render countdown
     int      m_editSettleCounter{0};  ///< Post-edit re-render countdown (full res)
+    static constexpr int kSettleRenderEvery = 15;  ///< settle cycles per re-render (~240 ms)
 
     // Scrub composite throttle: skip every other frame during scrubbing
     // to reduce GPU driver load (prevents NV driver stack overflow from
@@ -365,11 +378,15 @@ private:
     //
     // Solution: store the latest frame from the presenter thread and
     // queue at most ONE invokeMethod at a time.  When processed, it picks
-    // up the latest frame and clears the flag.
-    std::mutex                              m_queuedPresentMtx;
+    // up the latest frame. A nonempty slot means one event is pending.
+    friend struct ProgramMonitorQueueTestAccess;
+    mutable std::mutex                      m_queuedPresentMtx;
     std::shared_ptr<CachedFrame>            m_queuedPresentFrame;
-    std::atomic<bool>                       m_queuedPresentPending{false};
-    void flushQueuedPresent();
+    QueuedPresentStats m_queuedPresentStats;
+    uint64_t m_presentGeneration{};
+    bool queuePresent(const std::shared_ptr<CachedFrame>& frame);
+    void cancelQueuedPresent();
+    void flushQueuedPresent(uint64_t generation);
 
     /// Most recently presented frame, regardless of whether it came from
     /// the direct UI path or the async producer/presenter pipeline.

@@ -37,6 +37,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -140,6 +141,20 @@ struct CompositorLayer
     bool       hasMask{false};
     VkDescriptorImageInfo maskTextureInfo{};  ///< Sampler + imageView + layout for mask
 
+    /// When true, blend against what was below the PREVIOUS layer and add the
+    /// two results. The two halves of a transition between clips with
+    /// different blend modes are drawn this way: each half keeps its own mode
+    /// and neither one covers the other.
+    bool       sharesBackdrop{false};
+
+    /// Layers from a Begin layer up to an End marker combine with each other
+    /// first, starting from transparent (an Echo clip's copies). The End
+    /// marker has no picture of its own: it blends the combined result onto
+    /// what was below the group with its opacity and blendMode. A group left
+    /// open ends after the last layer.
+    enum class GroupRole : int32_t { None = 0, Begin = 1, End = 2 };
+    GroupRole  groupRole{GroupRole::None};
+
     // ── A/B pair metadata ─────────────────────────────────────────────
     /// Index of the A/B pair this layer belongs to (for pair-aware blending).
     uint32_t   pairIndex{0};
@@ -187,6 +202,8 @@ struct alignas(16) LayerParamsGPU
     int32_t   isPMA[kMaxCompositorLayers];         // 32 * 4  = 128 bytes  (premultiplied-alpha flag)
     int32_t   needsSwapRB[kMaxCompositorLayers];  // 32 * 4  = 128 bytes  (R↔B swap for nested seq)
     int32_t   hasMask[kMaxCompositorLayers];      // 32 * 4  = 128 bytes  (opacity mask flag)
+    int32_t   sharesBackdrop[kMaxCompositorLayers]; // 32 * 4 = 128 bytes (blend below the previous layer)
+    int32_t   groupRole[kMaxCompositorLayers];      // 32 * 4 = 128 bytes (CompositorLayer::GroupRole)
     int32_t   layerCount{0};                      // 4 bytes
     // Padding to 16-byte alignment (std430)
     int32_t   _pad[3]{};
@@ -331,8 +348,14 @@ public:
     /// Stable readback token for a recorded frame. Lazy CPU fallback may run
     /// after newer composites have advanced the output ring.
     [[nodiscard]] uint32_t outputSlot() const noexcept { return m_outputRingIdx; }
+    [[nodiscard]] uint64_t readbackGeneration(uint32_t slot) const
+    {
+        std::lock_guard lock(m_readbackMutex);
+        return m_readbackGeneration.at(slot);
+    }
     bool mapAndCopyReadbackSlot(uint32_t slot,
-                                std::vector<uint8_t>& outPixels);
+                                std::vector<uint8_t>& outPixels,
+                                uint64_t generation = 0);
 
     // ── Statistics ──────────────────────────────────────────────────────
 
@@ -444,6 +467,8 @@ private:
 
     // Per-output-slot readback buffers avoid overlapping transfer writes.
     std::array<Buffer, kOutputRing> m_readbackStaging;
+    mutable std::mutex m_readbackMutex;
+    std::array<uint64_t, kOutputRing> m_readbackGeneration{};
     std::array<std::shared_ptr<Buffer>, kOutputRing> m_nv12Staging;   // NV12 export readback, per slot
 
     // Placeholder texture for unused layer slots

@@ -4,96 +4,49 @@
  */
 
 #include "ProjectController.h"
+#include "LibraryFiles.h"
 #include "MainWindow.h"
+#include "NotificationCenter.h"
 #include "PathUtils.h"
+#include "QtHelpers.h"
+#include "Settings.h"
 #include "ShutdownPhases.h"
-#include "ShortcutManager.h"
-#include "Theme.h"
-#include "widgets/DockTitleBar.h"
-#include "dialogs/ProjectSettingsDialog.h"
-#include "dialogs/KeyboardShortcutsDialog.h"
-#include "dialogs/AppPreferencesDialog.h"
-
-// Pages / panels
-#include "panels/audio/AudioSync.h"
-#include "panels/characters/CharacterBrowser.h"
-#include "panels/characters/CharacterShotPanel.h"
-#include "panels/export/ExportPanel.h"
-#include "panels/project/ProjectPanel.h"
-#include "panels/characters/ShotComposer.h"
-#include "panels/timeline/TimelineWorkspace.h"
-
-// Delegated panel headers (for accessor forwarding)
-#include "panels/effects/EffectsPanel.h"
-#include "panels/project/HistoryPanel.h"
-#include "panels/effects/KeyframeEditor.h"
-#include "panels/monitors/ProgramMonitor.h"
-#include "viewport/Viewport.h"
-#include "panels/project/ProjectBin.h"
-#include "panels/properties/PropertiesPanel.h"
-#include "panels/effects/EffectControlsPanel.h"
-#include "panels/monitors/SourceMonitor.h"
-#include "panels/timeline/TimelinePanel.h"
-
-// Core
 #include "CrashHandler.h"
-#include "command/CommandStack.h"
-#include "audio/AudioEngine.h"
-#include "cache/FrameCache.h"
+#include "panels/audio/AudioSync.h"
+#include "panels/monitors/ProgramMonitor.h"
+#include "panels/timeline/TimelineWorkspace.h"
 #include "playback/PlaybackController.h"
 #include "CompositeService.h"
-#include "spine/ModelManager.h"
-#include "timeline/Timeline.h"
-#include "timeline/Track.h"
-#include "timeline/AudioClip.h"
-#include "timeline/Clip.h"
-#include "timeline/SpineClip.h"
-#include "timeline/VideoClip.h"
-
 #include "project/AutoSave.h"
 #include "project/Project.h"
+#include "project/ProjectSaveState.h"
 #include "project/ProjectSerializer.h"
-#include "spine/ShotPreset.h"
-#include "SrtIO.h"
+#include "../version.h"
 
 #include <QAction>
-#include <QActionGroup>
 #include <QApplication>
-#include <QCloseEvent>
-#include <QDir>
-#include <QDockWidget>
-#include <QFileDialog>
-#include <QFileInfo>
-#include <QFrame>
-#include <QAbstractButton>
 #include <QClipboard>
-#include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
-#include <QGuiApplication>
-#include <QKeyEvent>
-#include <QMenuBar>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFileInfo>
+#include <QHBoxLayout>
 #include <QInputDialog>
+#include <QLabel>
+#include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
+#include <QPointer>
 #include <QProcess>
-#include <QSettings>
-#include <QStackedWidget>
+#include <QPushButton>
 #include <QStatusBar>
+#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
-#include <QButtonGroup>
-#include <QHBoxLayout>
-#include <QLabel>
-#include <QPushButton>
+#include <QUuid>
 #include <QVBoxLayout>
-
-#include "../version.h"
-#include <QTabBar>
-#include <QTimer>
-#include <QVBoxLayout>
-
-#include "Settings.h"
 
 #include <spdlog/spdlog.h>
 
@@ -101,7 +54,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
-#include <set>
 #include <thread>
 
 
@@ -114,7 +66,114 @@ constexpr auto kGpuRecoveryProjectKey = "GpuRecovery/originalProjectPath";
 constexpr auto kGpuRestartGuardKey = "GpuRecovery/restartGuardUntilMs";
 constexpr qint64 kGpuRestartGuardMs = 2 * 60 * 1000;
 
-// A lost graphics device can leave a vendor driver call permanently blocked.
+constexpr auto kRecoveryIdentity = "Recovery/identity";
+constexpr auto kRecoveryFile = "Recovery/verifiedFile";
+constexpr auto kRecoveryUntitled = "Recovery/untitled";
+constexpr auto kGpuUntitledKey = "GpuRecovery/untitled";
+
+QString recoveryPathText(const std::filesystem::path& path)
+{
+    return QString::fromStdString(pathToUtf8(path));
+}
+
+struct RecoveryWrite {
+    std::filesystem::path identity;
+    std::filesystem::path path;
+    bool untitled{false};
+    QString error;
+};
+
+size_t recoveryRetention()
+{
+    return static_cast<size_t>(std::max(1, appSettings().value("MaxAutoSaves", 20).toInt()));
+}
+
+// Both the worker and the synchronous last-chance GPU path get immutable
+// bytes. Neither can publish into the original .rtp or change a dirty flag.
+RecoveryWrite writeRecovery(const std::filesystem::path& identity, bool untitled,
+                            const std::string& name, const std::vector<uint8_t>& data,
+                            size_t keep, std::stop_token stop = {})
+{
+    RecoveryWrite result{identity, identity, untitled, {}};
+    try {
+        const auto folder = AutoSave::autoSaveFolder(identity);
+        if (folder.empty()) {
+            result.error = QObject::tr("No recovery folder is available.");
+            return result;
+        }
+        result.path = folder;
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        if (ec) {
+            result.error = QString::fromStdString(ec.message());
+            return result;
+        }
+        result.path = AutoSave::makeTimestampedPath(folder, name);
+        std::string error;
+        if (stop.stop_requested()) {
+            result.error = QObject::tr("Recovery cancelled.");
+        } else if (!ProjectSerializer::saveSnapshot(data, result.path, error)) {
+            result.error = QString::fromStdString(error);
+        } else if (!stop.stop_requested()) {
+            AutoSave::pruneAutoSaves(folder, keep, result.path);
+        }
+    } catch (const std::exception& ex) {
+        result.error = QString::fromUtf8(ex.what());
+    } catch (...) {
+        result.error = QObject::tr("Unknown recovery write error.");
+    }
+    return result;
+}
+
+bool rememberRecovery(const std::filesystem::path& identity, bool untitled,
+                      const std::filesystem::path& file, bool gpu = false)
+{
+    auto settings = appSettings();
+    settings.setValue(kRecoveryIdentity, recoveryPathText(identity));
+    settings.setValue(kRecoveryFile, recoveryPathText(file));
+    settings.setValue(kRecoveryUntitled, untitled);
+    if (gpu) {
+        settings.setValue(kGpuRecoveryFileKey, recoveryPathText(file));
+        settings.setValue(kGpuRecoveryProjectKey, recoveryPathText(identity));
+        settings.setValue(kGpuUntitledKey, untitled);
+    }
+    settings.sync();
+    return settings.status() == QSettings::NoError;
+}
+
+void clearRecoveryBookmark(QSettings& settings)
+{
+    // An explicit empty marker distinguishes a completed session from the
+    // first launch after upgrading, where only LastProjectPath is available.
+    settings.setValue(kRecoveryIdentity, QString{});
+    settings.remove(kRecoveryFile);
+    settings.remove(kRecoveryUntitled);
+    settings.sync();
+}
+
+struct RecoveryChoice {
+    std::filesystem::path identity;
+    AutoSave::Entry entry;
+    bool untitled;
+};
+
+QString snapshotDescription(const RecoveryChoice& choice)
+{
+    const QFileInfo file(choice.entry.path);
+    QString owner = recoveryPathText(choice.identity);
+    if (choice.untitled) {
+        ProjectSerializer::Metadata metadata;
+        owner = QObject::tr("Unsaved project");
+        if (ProjectSerializer::readMetadata(choice.entry.path, metadata) && !metadata.name.empty())
+            owner = QObject::tr("Unsaved — %1").arg(QString::fromStdString(metadata.name));
+    }
+    return QObject::tr("%1   %2 MB   %3\n%4%5")
+        .arg(file.lastModified().toString("yyyy-MM-dd HH:mm:ss.zzz"))
+        .arg(static_cast<double>(choice.entry.size) / (1024.0 * 1024.0), 0, 'f', 2)
+        .arg(owner, file.fileName(),
+             choice.entry.legacy ? QObject::tr("  (legacy copy, opens as unsaved)") : QString{});
+}
+
 // Normal shutdown remains orderly, but fatal shutdown gets a last-resort bound
 // so Restart/Quit cannot strand an invisible process indefinitely.
 void armFatalShutdownWatchdog()
@@ -134,174 +193,328 @@ void armFatalShutdownWatchdog()
 // ═════════════════════════════════════════════════════════════════════════════
 
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Restore from Auto-Save
-// ═══════════════════════════════════════════════════════════════════════════
+QString ProjectController::untitledRoot() const
+{
+    if (!m_untitledRoot.isEmpty()) return m_untitledRoot;
+    return QDir(userDataDir()).filePath("Recovery/Unsaved");
+}
+
+std::filesystem::path ProjectController::recoveryIdentity()
+{
+    const auto& projectPath = m_mw->currentProject()->filePath();
+    if (!projectPath.empty()) return projectPath;
+    if (m_untitledIdentity.empty()) {
+        // A synthetic locator namespaces recovery files. It is never assigned
+        // to Project::filePath, so Ctrl+S still opens the Save As dialog.
+        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        m_untitledIdentity = QFileInfo(QDir(untitledRoot()).filePath(id + "/Untitled.rtp"))
+                                 .filesystemAbsoluteFilePath();
+    }
+    return m_untitledIdentity;
+}
+
+void ProjectController::retireRecovery()
+{
+    if (m_gpuRecovery) return;
+    ++m_recoveryEpoch;
+    m_recoveryQueued = false;
+    m_recoveryWriter.requestStop();
+    const auto* project = m_mw->currentProject();
+    auto settings = appSettings();
+    if (project) {
+        const auto& identity = project->filePath().empty() ? m_untitledIdentity : project->filePath();
+        if (!settings.contains(kRecoveryIdentity) ||
+            (!identity.empty() && settings.value(kRecoveryIdentity).toString() == recoveryPathText(identity)))
+            clearRecoveryBookmark(settings);
+    }
+    m_untitledIdentity.clear();
+}
+
+void ProjectController::reportRecoveryFailure(const QString& path, const QString& error)
+{
+    const QString message = tr("%1\n%2").arg(QDir::toNativeSeparators(path), error);
+    spdlog::error("Auto-save failed: {}", message.toStdString());
+    m_mw->statusBar()->showMessage(tr("Auto-save failed — %1").arg(message), 10000);
+    if (auto* center = m_mw->notificationCenter()) {
+        center->post(NotificationCenter::Severity::Error, tr("Auto-save failed"), message,
+            tr("Retry"), [guard = QPointer<ProjectController>(this), epoch = m_recoveryEpoch] {
+                if (guard && guard->m_recoveryEpoch == epoch)
+                    guard->onAutoSave();
+            });
+    }
+}
+
+void ProjectController::onAutoSave()
+{
+    if (m_mw->isDestroying() || m_gpuRecovery || !ensureAudioProject()) return;
+    ++m_recoveryRevision;
+    if (m_recoveryQueued) return;
+    m_recoveryQueued = true;
+    if (m_recoveryWriting) return; // One trailing capture, even for a burst of renders.
+    QTimer::singleShot(0, this, [this, epoch = m_recoveryEpoch] {
+        if (epoch == m_recoveryEpoch) startRecoveryWrite();
+    });
+}
+
+void ProjectController::startRecoveryWrite()
+{
+    m_recoveryQueued = false;
+    auto* project = m_mw->currentProject();
+    if (!project || m_mw->isDestroying() || m_gpuRecovery) return;
+
+    const uint64_t epoch = m_recoveryEpoch;
+    const uint64_t revision = m_recoveryRevision;
+    try {
+        // Project contains mutable timelines, tracks and media pointers. Only
+        // the UI thread can traverse those. Hand the worker a frozen v48 image
+        // for disk I/O, promotion, verification and scoped retention.
+        const auto sessions = project->audioSessions();
+        if (!project->isModified() && (!sessions || !sessions->hasUnsavedChanges())) return;
+        const auto state = captureSaveState(*project);
+        auto bytes = ProjectSerializer{}.serializeWithState(*project, state);
+        const auto identity = recoveryIdentity();
+        const bool untitled = project->filePath().empty();
+        m_recoveryWriting = true;
+        m_recoveryWriter.start("Project recovery",
+            [this, epoch, revision, identity, untitled, name = state.name,
+             bytes = std::move(bytes), keep = recoveryRetention()](std::stop_token stop) {
+                auto result = writeRecovery(identity, untitled, name, bytes, keep, stop);
+                QMetaObject::invokeMethod(this, [this, epoch, revision, result = std::move(result)] {
+                    m_recoveryWriting = false;
+                    if (m_mw->isDestroying() || m_gpuRecovery) return;
+                    if (epoch == m_recoveryEpoch && m_mw->currentProject() &&
+                        recoveryIdentity() == result.identity) {
+                        const auto path = recoveryPathText(result.path);
+                        if (!result.error.isEmpty()) {
+                            reportRecoveryFailure(path, result.error);
+                        } else if (!rememberRecovery(result.identity, result.untitled, result.path)) {
+                            reportRecoveryFailure(path, tr("Copy saved, but automatic recovery could not be registered."));
+                        } else if (revision == m_recoveryRevision) {
+                            m_mw->statusBar()->showMessage(tr("Recovery copy saved"), 2000);
+                        }
+                    }
+                    if (m_recoveryQueued) startRecoveryWrite();
+                }, Qt::QueuedConnection);
+            });
+    } catch (const std::exception& ex) {
+        m_recoveryWriting = false;
+        reportRecoveryFailure(recoveryPathText(recoveryIdentity()), QString::fromUtf8(ex.what()));
+    }
+}
+
+std::filesystem::path ProjectController::saveGpuRecoverySnapshot()
+{
+    // No queued writer may prune the emergency copy or supersede its marker.
+    m_gpuRecovery = true;
+    m_recoveryQueued = false;
+    m_recoveryWriter.stop();
+    m_recoveryWriting = false;
+    try {
+        auto* project = ensureAudioProject();
+        if (!project) return {};
+        const auto state = captureSaveState(*project);
+        const auto result = writeRecovery(recoveryIdentity(), project->filePath().empty(), state.name,
+            ProjectSerializer{}.serializeWithState(*project, state), recoveryRetention());
+        if (!result.error.isEmpty()) {
+            spdlog::error("GPU recovery failed at '{}': {}", pathToUtf8(result.path),
+                          result.error.toStdString());
+            return {};
+        }
+        if (!rememberRecovery(result.identity, result.untitled, result.path, true)) {
+            spdlog::error("GPU copy saved but could not register restart: {}", pathToUtf8(result.path));
+            return {};
+        }
+        return result.path;
+    } catch (const std::exception& ex) {
+        spdlog::error("GPU recovery snapshot failed: {}", ex.what());
+        return {};
+    }
+}
 
 void ProjectController::onRestoreFromAutoSave()
 {
-    if (!m_mw->currentProject()) {
-        QMessageBox::information(m_mw, "Restore from Auto-Save",
-            "No project is open. Open a project first.");
-        return;
-    }
-
-    auto projPath = m_mw->currentProject()->filePath();
-    if (projPath.empty()) {
-        QMessageBox::information(m_mw, "Restore from Auto-Save",
-            "Project has not been saved yet — no auto-saves exist.");
-        return;
-    }
-
-    auto folder = AutoSave::autoSaveFolder(projPath);
-    std::error_code ec;
-    if (!std::filesystem::exists(folder, ec)) {
-        QMessageBox::information(m_mw, "Restore from Auto-Save",
-            "No auto-save folder found for this project.");
-        return;
-    }
-
-    // Collect all auto-save files sorted newest-first
-    struct Entry {
-        std::filesystem::path path;
-        std::filesystem::file_time_type time;
-        uintmax_t size;
+    std::vector<RecoveryChoice> choices;
+    auto collect = [&](const std::filesystem::path& owner, bool untitled) {
+        for (auto& entry : AutoSave::listAutoSaves(owner, !untitled))
+            choices.push_back({owner, std::move(entry), untitled});
     };
-    std::vector<Entry> files;
-    for (auto& entry : std::filesystem::directory_iterator(folder, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        auto ext = pathToUtf8(entry.path().extension());
-        if (ext != ".rtp") continue;
-        auto wt = entry.last_write_time(ec);
-        if (ec) continue;
-        files.push_back({entry.path(), wt, entry.file_size(ec)});
-    }
 
-    if (files.empty()) {
-        QMessageBox::information(m_mw, "Restore from Auto-Save",
-            "No auto-save files found.");
+    if (auto* project = m_mw->currentProject()) {
+        collect(recoveryIdentity(), project->filePath().empty());
+    } else {
+        // File > Restore also works on the Projects page after a restart,
+        // including when an earlier recovery prompt was declined.
+        const QDir root(untitledRoot());
+        for (const auto& folder : root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+            if (QUuid(folder.fileName()).isNull()) continue;
+            collect(folder.filesystemAbsoluteFilePath() / "Untitled.rtp", true);
+        }
+        std::sort(choices.begin(), choices.end(), [](const auto& a, const auto& b) {
+            return a.entry.time > b.entry.time;
+        });
+    }
+    if (choices.empty()) {
+        QMessageBox::information(m_mw, tr("Restore from Auto-Save"), m_mw->currentProject()
+            ? tr("No recovery copies were found for this project.")
+            : tr("No unsaved sessions were found. Open a saved project to see its recovery copies."));
         return;
     }
 
-    std::sort(files.begin(), files.end(),
-              [](const Entry& a, const Entry& b) { return a.time > b.time; });
-
-    // Build a list of display names
-    QStringList items;
-    for (const auto& f : files) {
-        auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-            f.time - std::filesystem::file_time_type::clock::now()
-            + std::chrono::system_clock::now());
-        auto tt = std::chrono::system_clock::to_time_t(sctp);
-        std::tm local{};
-#ifdef _WIN32
-        localtime_s(&local, &tt);
-#else
-        localtime_r(&tt, &local);
-#endif
-        char buf[64];
-        std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &local);
-        double sizeMB = static_cast<double>(f.size) / (1024.0 * 1024.0);
-        items.append(QString("%1  (%2 MB)")
-            .arg(buf)
-            .arg(sizeMB, 0, 'f', 1));
+    QDialog dialog(m_mw);
+    dialog.setWindowTitle(tr("Restore from Auto-Save"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* list = new QListWidget(&dialog);
+    list->setObjectName("RecoveryCopies");
+    list->setAlternatingRowColors(true);
+    list->setSpacing(3);
+    layout->addWidget(list);
+    for (const auto& choice : choices) {
+        auto* item = new QListWidgetItem(snapshotDescription(choice), list);
+        const auto path = recoveryPathText(choice.entry.path);
+        item->setData(Qt::UserRole, path);
+        item->setToolTip(QDir::toNativeSeparators(path));
     }
+    list->setCurrentRow(0);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Open | QDialogButtonBox::Cancel, &dialog);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(list, &QListWidget::itemDoubleClicked, &dialog, &QDialog::accept);
+    dialog.resize(720, 420);
+    const auto epoch = m_recoveryEpoch;
+    if (dialog.exec() != QDialog::Accepted || !list->currentItem() || epoch != m_recoveryEpoch)
+        return;
 
-    bool ok = false;
-    QString selected = QInputDialog::getItem(
-        m_mw, "Restore from Auto-Save",
-        "Select an auto-save to restore:\n"
-        "(Current unsaved changes will be lost)",
-        items, 0, false, &ok);
-
-    if (!ok || selected.isEmpty()) return;
-
-    int idx = items.indexOf(selected);
-    if (idx < 0 || idx >= static_cast<int>(files.size())) return;
-
-    auto reply = QMessageBox::warning(m_mw, "Restore from Auto-Save",
-        QString("This will replace the current project state with:\n\n%1\n\n"
-                "Any unsaved changes will be lost. Continue?")
-            .arg(QString::fromStdString(pathToUtf8(files[static_cast<size_t>(idx)].path.filename()))),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-
-    if (reply != QMessageBox::Yes) return;
-
-    m_mw->showBusyIndicator(tr("Restoring auto-save..."));
-    ProjectSerializer serializer;
-    auto project = serializer.load(files[static_cast<size_t>(idx)].path);
-    if (project) {
-        project->setFilePath(projPath);
-        project->setModified(true);
-        setCurrentProject(std::move(project));
-
-        // setCurrentProject() resets the Audio tab and does NOT repopulate
-        // it — restore the audio-sync blob the same way the normal open path
-        // does, or the restored project shows an empty Audio tab.
-        if (m_mw->audioSync() && m_mw->currentProject()) {
-            const auto& blob = m_mw->currentProject()->audioSyncBlob();
-            if (!blob.empty())
-                m_mw->audioSync()->deserializeFromBlob(blob);
-            else
-                m_mw->audioSync()->restoreProjectState(
-                    QString::fromStdString(m_mw->currentProject()->name()));
-            m_lastSavedAudioSyncBlob = m_mw->audioSync()->serializeToBlob();
+    const QString selected = list->currentItem()->data(Qt::UserRole).toString();
+    for (const auto& choice : choices) {
+        if (selected == recoveryPathText(choice.entry.path)) {
+            restoreSnapshot(choice.identity, choice.untitled, choice.entry.path, false, false);
+            return;
         }
-
-        m_mw->hideBusyIndicator();
-        m_mw->statusBar()->showMessage("Restored from auto-save", 5000);
-        spdlog::info("Restored project from auto-save: {}",
-                     pathToUtf8(files[static_cast<size_t>(idx)].path));
-    } else {
-        m_mw->hideBusyIndicator();
-        QMessageBox::warning(m_mw, "Restore Failed",
-            "Could not load the selected auto-save file.");
     }
 }
-void ProjectController::onAutoSave()
+
+bool ProjectController::restoreSnapshot(const std::filesystem::path& identity, bool untitled,
+                                        const std::filesystem::path& selected, bool automatic, bool gpu)
 {
-    if (!m_mw->currentProject()) return;
-
-    bool audioSyncDirty = false;
-    std::vector<uint8_t> currentAudioSyncBlob;
-    if (m_mw->audioSync()) {
-        currentAudioSyncBlob = m_mw->audioSync()->serializeToBlob();
-        audioSyncDirty = (currentAudioSyncBlob != m_lastSavedAudioSyncBlob);
+    // Re-list after the modal picker. A stale marker or a pruned selection
+    // cannot authorize loading an arbitrary file or a sibling project's data.
+    const auto files = AutoSave::listAutoSaves(identity, !untitled && (!automatic || gpu));
+    auto start = std::find_if(files.begin(), files.end(),
+        [&](const auto& entry) { return entry.path == selected; });
+    bool fallback = start == files.end();
+    if (!automatic && fallback) {
+        QMessageBox::warning(m_mw, tr("Restore Failed"),
+            tr("The selected copy is no longer available. Reopen the recovery list."));
+        return false;
     }
+    if (fallback) start = files.begin();
 
-    if (!m_mw->currentProject()->isModified() && !audioSyncDirty) return;
+    const auto epoch = m_recoveryEpoch;
+    std::filesystem::path unreadableAudio;
+    for (auto it = start; it != files.end(); ++it) {
+        // Legacy names are only hints. The user must choose the exact entry
+        // and it must open as a separate unsaved document.
+        if (it->legacy && (fallback || it->path != selected)) continue;
+        auto project = ProjectSerializer{}.load(it->path);
+        if (!project || !project->timeline()) {
+            spdlog::warn("Skipping unreadable recovery copy '{}'", pathToUtf8(it->path));
+            fallback = true;
+            continue;
+        }
+        std::unique_ptr<DecodedAudioSync> audio;
+        if (!project->audioSyncBlob().empty()) {
+            audio = AudioSync::decodeBlob(project->audioSyncBlob());
+            if (!audio) {
+                spdlog::warn("Skipping recovery copy with invalid AudioSync '{}'", pathToUtf8(it->path));
+                if (unreadableAudio.empty()) unreadableAudio = it->path;
+                fallback = true;
+                continue;
+            }
+        }
 
-    auto projPath = m_mw->currentProject()->filePath();
-    if (projPath.empty()) return;  // not yet saved to disk
+        const bool asCopy = untitled || it->legacy;
+        if (!gpu || fallback || it->legacy) {
+            QString prompt = fallback
+                ? tr("The requested copy could not be opened. Restore this earlier copy instead?")
+                : tr("Restore this recovery copy?");
+            prompt += "\n\n" + snapshotDescription({identity, *it, untitled});
+            prompt += asCopy ? tr("\n\nThis opens an unsaved project. Use Save As to keep it.")
+                             : tr("\n\nThe original stays unchanged until you save.");
+            if (QMessageBox::question(m_mw, tr("Recover Auto-Save"), prompt,
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) != QMessageBox::Yes) {
+                if (automatic) {
+                    auto settings = appSettings();
+                    clearRecoveryBookmark(settings);
+                }
+                return false;
+            }
+        }
+        if (epoch != m_recoveryEpoch || !checkUnsavedChanges()) return false;
 
-    // Save to "Roundtable Auto-Save" folder with timestamped filename
-    auto folder = AutoSave::autoSaveFolder(projPath);
-    std::error_code ec;
-    std::filesystem::create_directories(folder, ec);
-    if (ec) {
-        spdlog::warn("Auto-save: failed to create folder '{}': {}",
-                     pathToUtf8(folder), ec.message());
+        project->setFilePath(asCopy ? std::filesystem::path{} : identity);
+        installProject(std::move(project), std::move(audio));
+        if (untitled) m_untitledIdentity = identity;
+        auto* recovered = m_mw->currentProject();
+        recovered->setModified(true);
+        if (!it->legacy && !rememberRecovery(identity, untitled, it->path))
+            reportRecoveryFailure(recoveryPathText(it->path), tr("Could not register recovery for restart."));
+        m_mw->statusBar()->showMessage(tr("Recovered %1 — save to keep these edits.")
+            .arg(QFileInfo(it->path).fileName()), 7000);
+        return true;
+    }
+    if (!unreadableAudio.empty()) {
+        offerAudioSyncCopy(unreadableAudio);
+        return false;
+    }
+    QMessageBox::warning(m_mw, tr("Recovery Failed"),
+        tr("No readable copy was found for %1.\nThe original and recovery files were left untouched.")
+            .arg(QDir::toNativeSeparators(recoveryPathText(identity))));
+    return false;
+}
+
+void ProjectController::recoverPendingSnapshot()
+{
+    auto settings = appSettings();
+    const QString gpuFile = settings.value(kGpuRecoveryFileKey).toString();
+    if (!gpuFile.isEmpty()) {
+        const QString owner = settings.value(kGpuRecoveryProjectKey).toString();
+        if (!owner.isEmpty()) {
+            restoreSnapshot(QFileInfo(owner).filesystemFilePath(),
+                settings.value(kGpuUntitledKey, false).toBool(),
+                QFileInfo(gpuFile).filesystemFilePath(), true, true);
+        }
+        settings.remove(kGpuRecoveryFileKey);
+        settings.remove(kGpuRecoveryProjectKey);
+        settings.remove(kGpuUntitledKey);
+        settings.sync();
         return;
     }
 
-    auto savePath = AutoSave::makeTimestampedPath(
-        folder, m_mw->currentProject()->name());
+    // A clean close records LastProjectPath too late to identify a crash.
+    // Use the verified recovery bookmark. Read the old setting only when
+    // upgrading a profile with no recovery bookmark yet.
+    const bool upgrading = !settings.contains(kRecoveryIdentity);
+    const QString owner = settings.value(upgrading ? "LastProjectPath" : kRecoveryIdentity).toString();
+    if (owner.isEmpty()) return;
+    const auto identity = QFileInfo(owner).filesystemFilePath();
+    const bool untitled = !upgrading && settings.value(kRecoveryUntitled, false).toBool();
+    auto file = upgrading ? AutoSave::findNewestAutoSave(identity)
+        : QFileInfo(settings.value(kRecoveryFile).toString()).filesystemFilePath();
+    if (file.empty()) return;
 
-    // Capture AudioSync state into blob before serializing
-    if (m_mw->audioSync())
-        m_mw->currentProject()->setAudioSyncBlob(std::move(currentAudioSyncBlob));
-
-    ProjectSerializer serializer;
-    if (serializer.save(*m_mw->currentProject(), savePath)) {
-        // Prune old auto-saves (keep max 20)
-        auto s = rt::appSettings();
-        size_t maxKeep = static_cast<size_t>(s.value("MaxAutoSaves", 20).toInt());
-        AutoSave::pruneAutoSaves(folder, maxKeep);
-
-        spdlog::info("Auto-saved to {}", pathToUtf8(savePath));
-
-        m_mw->statusBar()->showMessage("Auto-saved", 2000);
+    if (!untitled) {
+        std::error_code ec;
+        const auto saved = std::filesystem::last_write_time(identity, ec);
+        if (!ec) {
+            const auto recovered = std::filesystem::last_write_time(file, ec);
+            if (!ec && (recovered < saved || (upgrading && recovered == saved))) {
+                clearRecoveryBookmark(settings);
+                return;
+            }
+        }
     }
+    restoreSnapshot(identity, untitled, file, true, false);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -311,7 +524,6 @@ void ProjectController::onAutoSave()
 void ProjectController::checkCrashRecovery()
 {
     auto settings = rt::appSettings();
-    QString lastPath = settings.value("LastProjectPath").toString();
 
     // ── Phase 7.A: Crash marker recovery ───────────────────────────────
     // Check if ROUNDTABLE crashed on the previous launch.  If so, show a
@@ -457,159 +669,7 @@ void ProjectController::checkCrashRecovery()
         CrashHandler::clearCrashMarker();
     }
 
-    // A graceful device-lost exit writes a specific snapshot marker. Load
-    // that snapshot directly instead of presenting the generic newer-file
-    // prompt: Restart Now promised to restore this exact state.
-    const QString gpuRecoveryFile = settings.value(kGpuRecoveryFileKey).toString();
-    if (!gpuRecoveryFile.isEmpty()) {
-        const QString originalPath = settings.value(kGpuRecoveryProjectKey, lastPath).toString();
-        const auto recoveryPath = std::filesystem::path(gpuRecoveryFile.toStdWString());
-        std::error_code existsError;
-
-        ProjectSerializer serializer;
-        auto project = std::filesystem::exists(recoveryPath, existsError)
-            ? serializer.load(recoveryPath)
-            : nullptr;
-
-        if (!project || originalPath.isEmpty()) {
-            settings.remove(kGpuRecoveryFileKey);
-            settings.remove(kGpuRecoveryProjectKey);
-            settings.sync();
-            spdlog::error("GPU recovery snapshot could not be loaded: {}",
-                          pathToUtf8(recoveryPath));
-            QMessageBox::warning(
-                m_mw, "Recovery Failed",
-                "The project recovery copy created after the GPU failure "
-                "could not be loaded. The file was left in the project's "
-                "Roundtable Auto-Save folder for manual recovery.");
-            return;
-        }
-
-        const auto projectPath = std::filesystem::path(originalPath.toStdWString());
-        project->setFilePath(projectPath);
-        project->setModified(true);
-        setCurrentProject(std::move(project));
-
-        if (m_mw->audioSync() && m_mw->currentProject()) {
-            const auto& blob = m_mw->currentProject()->audioSyncBlob();
-            if (!blob.empty())
-                m_mw->audioSync()->deserializeFromBlob(blob);
-            else
-                m_mw->audioSync()->restoreProjectState(
-                    QString::fromStdString(m_mw->currentProject()->name()));
-            m_lastSavedAudioSyncBlob = m_mw->audioSync()->serializeToBlob();
-        }
-
-        // Clear the marker only after the full project/UI restore succeeds.
-        // If setCurrentProject ever terminates unexpectedly, the next launch
-        // still has a chance to retry the intact recovery file.
-        settings.remove(kGpuRecoveryFileKey);
-        settings.remove(kGpuRecoveryProjectKey);
-        settings.sync();
-
-        m_mw->statusBar()->showMessage(
-            "Recovered project state after GPU failure", 7000);
-        spdlog::info("Recovered project after GPU failure from: {}",
-                     pathToUtf8(recoveryPath));
-        return;
-    }
-
-    // ── Auto-save recovery (existing) ──────────────────────────────────
-    if (lastPath.isEmpty()) return;
-
-    auto projPath = std::filesystem::path(lastPath.toStdWString());
-
-    bool recovered = false;
-    if (AutoSave::hasRecoverableAutoSave(projPath)) {
-        auto newestAutoSave = AutoSave::findNewestAutoSave(projPath);
-        if (!newestAutoSave.empty()) {
-            // ── Don't re-prompt for an auto-save the user already declined ──
-            // The auto-save folder isn't touched when the user picks "No", so
-            // the same file stays newer than the project and the prompt would
-            // reappear on every launch.  Remember the declined auto-save
-            // (project + file + mtime) and skip the prompt while it's still
-            // the newest one — declining once means "use the older version".
-            // A genuinely newer auto-save (different file/mtime) still prompts.
-            std::error_code mec;
-            auto asMtime = std::filesystem::last_write_time(newestAutoSave, mec);
-            const qint64 asMtimeCount = mec ? 0
-                : static_cast<qint64>(asMtime.time_since_epoch().count());
-            const QString asPathQ = QString::fromStdString(pathToUtf8(newestAutoSave));
-
-            if (settings.value("AutoSaveRecovery/declinedProject").toString() == lastPath &&
-                settings.value("AutoSaveRecovery/declinedFile").toString() == asPathQ &&
-                settings.value("AutoSaveRecovery/declinedMtime").toLongLong() == asMtimeCount) {
-                spdlog::info("Auto-save recovery: '{}' was previously declined — "
-                             "not prompting again", pathToUtf8(newestAutoSave));
-                return;
-            }
-
-            auto reply = QMessageBox::question(
-                m_mw, "Recover Auto-Save",
-                QString("An auto-save was found for:\n\n%1\n\n"
-                        "Auto-save: %2\n\n"
-                        "This auto-save is newer than your last saved version.\n"
-                        "\n"
-                        "Click Yes to restore your unsaved work.\n"
-                        "Click No to load the last manually saved version "
-                        "(changes since then will be lost).")
-                    .arg(lastPath)
-                    .arg(QString::fromStdString(pathToUtf8(newestAutoSave.filename()))),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
-
-            if (reply != QMessageBox::Yes) {
-                // Declined — remember this auto-save so the next launch loads
-                // the older saved version silently instead of asking again.
-                settings.setValue("AutoSaveRecovery/declinedProject", lastPath);
-                settings.setValue("AutoSaveRecovery/declinedFile", asPathQ);
-                settings.setValue("AutoSaveRecovery/declinedMtime", asMtimeCount);
-                spdlog::info("Auto-save recovery: user declined '{}' — remembered",
-                             pathToUtf8(newestAutoSave));
-                return;
-            }
-
-            {
-                ProjectSerializer serializer;
-                auto project = serializer.load(newestAutoSave);
-                if (project) {
-                    project->setFilePath(projPath);
-                    setCurrentProject(std::move(project));
-
-                    // Restore audio-sync state (scripts / imported audio /
-                    // matches).  setCurrentProject() RESETS the AudioSync panel
-                    // for the new project and does NOT repopulate it — the
-                    // caller must deserialize the blob, exactly like the normal
-                    // open path (onOpenProject*).  Without this, a recovered
-                    // auto-save loads with an empty Audio tab even though the
-                    // .rtp carries the data.
-                    if (m_mw->audioSync() && m_mw->currentProject()) {
-                        const auto& blob = m_mw->currentProject()->audioSyncBlob();
-                        if (!blob.empty())
-                            m_mw->audioSync()->deserializeFromBlob(blob);
-                        else
-                            m_mw->audioSync()->restoreProjectState(
-                                QString::fromStdString(m_mw->currentProject()->name()));
-                        m_lastSavedAudioSyncBlob = m_mw->audioSync()->serializeToBlob();
-                    }
-
-                    // Recovered — drop any stale "declined" marker so a later
-                    // decline of a future auto-save is honoured cleanly.
-                    settings.remove("AutoSaveRecovery/declinedProject");
-                    settings.remove("AutoSaveRecovery/declinedFile");
-                    settings.remove("AutoSaveRecovery/declinedMtime");
-
-                    m_mw->statusBar()->showMessage("Recovered from auto-save", 5000);
-                    spdlog::info("Recovered project from auto-save: {}",
-                                 pathToUtf8(newestAutoSave));
-                    recovered = true;
-                } else {
-                    QMessageBox::warning(m_mw, "Recovery Failed",
-                        "Could not load the auto-save file. Opening the last saved version.");
-                }
-            }
-        }
-    }
-
+    recoverPendingSnapshot();
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -621,7 +681,8 @@ void ProjectController::addToRecentFiles(const QString& filePath)
     auto settings = rt::appSettings();
     QStringList recent = settings.value("RecentFiles").toStringList();
 
-    recent.removeAll(filePath);
+    const auto key = library::identity(filePath);
+    recent.removeIf([&](const QString& p) { return library::identity(p) == key; });
     recent.prepend(filePath);
 
     // Keep at most 10 entries
@@ -643,28 +704,26 @@ void ProjectController::pinExternalProject(const QString& filePath)
 {
     auto settings = rt::appSettings();
     QStringList pinned = settings.value("ExternalProjects").toStringList();
-    const QString norm = QFileInfo(filePath).absoluteFilePath();
+    const QString norm = library::identity(filePath);
     for (const auto& p : pinned)
-        if (QFileInfo(p).absoluteFilePath().compare(norm, Qt::CaseInsensitive) == 0)
+        if (library::identity(p) == norm)
             return;
-    pinned.append(norm);
+    pinned.append(QFileInfo(filePath).absoluteFilePath());
     settings.setValue("ExternalProjects", pinned);
 }
 
 bool ProjectController::isExternalProjectPath(const QString& filePath) const
 {
-    const QString projDir = QDir(projectsDirectory()).absolutePath();
-    const QString abs = QFileInfo(filePath).absoluteFilePath();
-    return !abs.startsWith(projDir + "/", Qt::CaseInsensitive);
+    return !library::isManagedProject(projectsDirectory(), filePath);
 }
 
 void ProjectController::unpinExternalProject(const QString& filePath)
 {
     auto settings = rt::appSettings();
-    const QString norm = QFileInfo(filePath).absoluteFilePath();
+    const QString norm = library::identity(filePath);
     auto dropMatches = [&norm](QStringList list) {
         list.erase(std::remove_if(list.begin(), list.end(), [&norm](const QString& p) {
-            return QFileInfo(p).absoluteFilePath().compare(norm, Qt::CaseInsensitive) == 0;
+            return library::identity(p) == norm;
         }), list.end());
         return list;
     };
@@ -699,15 +758,7 @@ void ProjectController::updateRecentFilesMenu()
         auto* act = m_mw->recentProjectsMenu()->addAction(fi.fileName());
         act->setData(path);
         connect(act, &QAction::triggered, this, [this, path]() {
-            ProjectSerializer serializer;
-            auto proj = serializer.load(path.toStdString());
-            if (proj) {
-                setCurrentProject(std::move(proj));
-                addToRecentFiles(path);
-                m_mw->statusBar()->showMessage("Opened: " + QFileInfo(path).fileName(), 3000);
-            } else {
-                QMessageBox::warning(m_mw, "Error", "Failed to open " + path);
-            }
+            onOpenRecentProjectFromPanel(path);
         });
     }
 
@@ -724,60 +775,6 @@ void ProjectController::updateRecentFilesMenu()
 //  error reported by GpuContext::tryRecover().  See GpuContext.cpp for why
 //  we never try to re-init in-place.
 // ─────────────────────────────────────────────────────────────────────────────
-
-std::filesystem::path ProjectController::saveGpuRecoverySnapshot()
-{
-    if (!m_mw || !m_mw->currentProject())
-        return {};
-
-    auto* project = m_mw->currentProject();
-    const auto projectPath = project->filePath();
-    if (projectPath.empty()) {
-        spdlog::info("GPU recovery: untitled project excluded from recovery save");
-        return {};
-    }
-
-    try {
-        const auto folder = AutoSave::autoSaveFolder(projectPath);
-        std::error_code ec;
-        std::filesystem::create_directories(folder, ec);
-        if (ec) {
-            spdlog::error("GPU recovery: failed to create '{}': {}",
-                          pathToUtf8(folder), ec.message());
-            return {};
-        }
-
-        if (m_mw->audioSync())
-            project->setAudioSyncBlob(m_mw->audioSync()->serializeToBlob());
-
-        const auto savePath = AutoSave::makeTimestampedPath(folder, project->name());
-        ProjectSerializer serializer;
-        if (!serializer.save(*project, savePath)) {
-            spdlog::error("GPU recovery: failed to save '{}'", pathToUtf8(savePath));
-            return {};
-        }
-
-        auto settings = rt::appSettings();
-        const size_t maxKeep = static_cast<size_t>(
-            std::max(1, settings.value("MaxAutoSaves", 20).toInt()));
-        AutoSave::pruneAutoSaves(folder, maxKeep);
-        settings.setValue("LastProjectPath",
-                          QString::fromStdString(pathToUtf8(projectPath)));
-        settings.setValue(kGpuRecoveryFileKey,
-                          QString::fromStdString(pathToUtf8(savePath)));
-        settings.setValue(kGpuRecoveryProjectKey,
-                          QString::fromStdString(pathToUtf8(projectPath)));
-        settings.sync();
-
-        spdlog::info("GPU recovery snapshot saved to: {}", pathToUtf8(savePath));
-        return savePath;
-    } catch (const std::exception& e) {
-        spdlog::error("GPU recovery snapshot failed: {}", e.what());
-    } catch (...) {
-        spdlog::error("GPU recovery snapshot failed with an unknown error");
-    }
-    return {};
-}
 
 void ProjectController::showGpuFatalError()
 {
@@ -797,8 +794,6 @@ void ProjectController::showGpuFatalError()
             compositor->requestShutdown();
     }
 
-    const bool hadSavedProject = m_mw->currentProject()
-        && !m_mw->currentProject()->filePath().empty();
     const auto recoveryPath = saveGpuRecoverySnapshot();
 
     auto settings = rt::appSettings();
@@ -820,12 +815,8 @@ void ProjectController::showGpuFatalError()
         "Rendering cannot continue in this session. Restart Roundtable "
         "to restore GPU rendering.\n\n";
     if (!recoveryPath.empty()) {
-        details += "A recovery copy of the current saved project was created "
-                   "and will open automatically after restart.\n\n";
-    } else if (m_mw->currentProject() && !hadSavedProject) {
-        details += "The current project has never been saved, so it was not "
-                   "eligible for a recovery copy.\n\n";
-    } else if (hadSavedProject) {
+        details += "A recovery copy was saved and will open automatically after restart.\n\n";
+    } else if (m_mw->currentProject()) {
         details += "Roundtable could not write a recovery copy. Recent unsaved "
                    "changes may be lost.\n\n";
     }

@@ -272,6 +272,8 @@ void TimelinePanel::onScrollChanged()
 
     m_ruler->update();
     m_scrollBar->update();
+    // A stationary blade still points at a new tick after a pan or zoom.
+    updateRazorHover();
     // Use a COPY of the widget vector (see onRulerScrub for rationale).
     {
         auto widgets = m_trackWidgets;

@@ -4,6 +4,7 @@
  */
 
 #include "audiofx/FxChain.h"
+#include "audio/TimelineAudioMix.h"
 #include "audio/AudioPlaybackService.h"
 
 #include "audio/AudioEngine.h"
@@ -15,6 +16,7 @@
 
 #include "timeline/AudioClip.h"
 #include "timeline/SequenceClip.h"
+#include <array>
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Transition.h"
@@ -40,18 +42,9 @@ constexpr int64_t kTimelineAudioWindowBehindFrames       = 4 * 48000;
 constexpr int64_t kTimelineAudioWindowAheadFrames        = 16 * 48000;
 constexpr int64_t kAudioDecodePageFrames                 = 4 * 48000;
 
-struct TimelineAudioWindow {
-    int64_t startFrame{0};
-    int64_t endFrame{0};
-};
-
-struct TimelineAudioRegion {
-    int64_t timelineStartFrame{0};
-    int64_t sourceStartFrame{0};
-    int64_t sourceFrameCount{0};
-    int64_t clipSourceOffsetFrames{0};
-    int64_t fullClipSourceFrames{0};
-};
+using timeline_audio::TimelineAudioWindow;
+using timeline_audio::computeClipTransitionExtension;
+using timeline_audio::computeTimelineAudioRegion;
 
 struct TimelineAudioProviderState {
     std::shared_ptr<const std::vector<float>> buffer;
@@ -59,8 +52,6 @@ struct TimelineAudioProviderState {
     int64_t startFrame{0};
     uint32_t channels{0};
     uint32_t sampleRate{48000};
-    int64_t clipSourceOffsetFrames{0};
-    int64_t fullClipSourceFrames{0};
 };
 
 struct CachedAudioPageRequest {
@@ -80,11 +71,6 @@ struct CachedAudioRegionView {
 /// Lock-free windowed sample provider — one per active audio clip.
 class TimelineAudioWindowProvider final : public AudioSampleProvider {
 public:
-    struct FadeMapping {
-        int64_t clipSourceOffsetFrames{0};
-        int64_t windowFrames{0};
-    };
-
     [[nodiscard]] AudioSourceView currentView() const override
     {
         AudioSourceView view;
@@ -104,8 +90,7 @@ public:
 
     void updateWindow(std::shared_ptr<const std::vector<float>> buffer,
                       int64_t startFrame, int64_t totalFrames,
-                      uint32_t channels, uint32_t sampleRate,
-                      int64_t clipSourceOffsetFrames, int64_t fullClipSourceFrames)
+                      uint32_t channels, uint32_t sampleRate)
     {
         auto state = std::make_shared<TimelineAudioProviderState>();
         state->buffer               = std::move(buffer);
@@ -113,22 +98,12 @@ public:
         state->startFrame           = startFrame;
         state->channels             = channels;
         state->sampleRate           = sampleRate;
-        state->clipSourceOffsetFrames = clipSourceOffsetFrames;
-        state->fullClipSourceFrames   = fullClipSourceFrames;
         m_state.store(std::move(state), std::memory_order_release);
     }
 
     void clearWindow()
     {
         m_state.store(std::shared_ptr<const TimelineAudioProviderState>{}, std::memory_order_release);
-    }
-
-    [[nodiscard]] FadeMapping fadeMapping() const
-    {
-        auto state = m_state.load(std::memory_order_acquire);
-        return state
-            ? FadeMapping{state->clipSourceOffsetFrames, state->totalFrames}
-            : FadeMapping{};
     }
 
 private:
@@ -240,12 +215,6 @@ bool tryAssembleCachedAudioRegionLocked(auto& cache, uint64_t& useSerial,
     return true;
 }
 
-int64_t requestedClipSourceFrames(const AudioClip& clip)
-{
-    return static_cast<int64_t>(std::ceil(
-        static_cast<double>(clip.duration()) * std::abs(clip.speed())));
-}
-
 TimelineAudioWindow timelineAudioWindowForTick(int64_t tick)
 {
     TimelineAudioWindow window;
@@ -263,218 +232,6 @@ TimelineAudioWindow currentTimelineAudioWindow(const PlaybackController* control
 bool shouldLogAudioPerfSnapshot(uint64_t value)
 {
     return value > 0 && (value % 16) == 0;
-}
-
-// Compute how many ticks BEFORE this clip's natural start and AFTER its
-// natural end we should pre-roll source samples so cross-dissolve
-// transitions can actually crossfade (instead of fading down to silence
-// then back up). Only true cross-dissolves — those with BOTH a left and
-// a right clip — request extension; pure fade-in/fade-out transitions
-// fit inside the clip's range already.
-struct ClipTransitionExtension {
-    int64_t beforeTicks{0};
-    int64_t afterTicks{0};
-};
-ClipTransitionExtension computeClipTransitionExtension(const Track* track, uint64_t clipId)
-{
-    ClipTransitionExtension ext;
-    if (!track) return ext;
-    for (size_t i = 0; i < track->transitionCount(); ++i) {
-        const Transition* t = track->transition(i);
-        if (!t) continue;
-        // Need both sides for a true crossfade — pure fades don't need handles.
-        if (t->leftClipId == 0 || t->rightClipId == 0) continue;
-        int64_t tStart, tEnd;
-        t->getRange(tStart, tEnd);
-        if (t->leftClipId == clipId) {
-            const int64_t after = tEnd - t->editPointTick;
-            if (after > ext.afterTicks) ext.afterTicks = after;
-        }
-        if (t->rightClipId == clipId) {
-            const int64_t before = t->editPointTick - tStart;
-            if (before > ext.beforeTicks) ext.beforeTicks = before;
-        }
-    }
-    return ext;
-}
-
-std::optional<TimelineAudioRegion> computeTimelineAudioRegion(const AudioClip& clip,
-                                                              const TimelineAudioWindow* window,
-                                                              int64_t extendBeforeTicks = 0,
-                                                              int64_t extendAfterTicks  = 0)
-{
-    const int64_t clipTimelineStart = clip.timelineIn();
-    const int64_t clipTimelineEnd   = clipTimelineStart + clip.duration();
-
-    // Expand the clip's playable timeline range to cover cross-dissolve
-    // handles, then let the window/source-file edges clip back.
-    int64_t regionTimelineStart = clipTimelineStart - extendBeforeTicks;
-    int64_t regionTimelineEnd   = clipTimelineEnd   + extendAfterTicks;
-
-    if (window) {
-        regionTimelineStart = std::max(regionTimelineStart, window->startFrame);
-        regionTimelineEnd   = std::min(regionTimelineEnd, window->endFrame);
-        if (regionTimelineEnd <= regionTimelineStart) return std::nullopt;
-    }
-
-    const double absSpeed = std::max(0.000001, std::abs(clip.speed()));
-    // clipTimelineOffset is NEGATIVE when the region pre-rolls before
-    // the clip's natural start. The source frame can correspondingly
-    // sit before sourceIn — clamp to file start if there's not enough
-    // source handle, and shift regionTimelineStart to stay aligned.
-    int64_t clipTimelineOffset  = regionTimelineStart - clipTimelineStart;
-    int64_t sourceStartFrame = clip.sourceIn() + static_cast<int64_t>(std::floor(
-        static_cast<double>(clipTimelineOffset) * absSpeed));
-    if (sourceStartFrame < 0) {
-        const int64_t deficitSrc = -sourceStartFrame;
-        const int64_t shiftTicks = static_cast<int64_t>(std::ceil(
-            static_cast<double>(deficitSrc) / absSpeed));
-        regionTimelineStart += shiftTicks;
-        clipTimelineOffset   = regionTimelineStart - clipTimelineStart;
-        sourceStartFrame = clip.sourceIn() + static_cast<int64_t>(std::floor(
-            static_cast<double>(clipTimelineOffset) * absSpeed));
-        if (sourceStartFrame < 0) sourceStartFrame = 0;
-        if (regionTimelineEnd <= regionTimelineStart) return std::nullopt;
-    }
-    const int64_t regionTimelineFrames = std::max<int64_t>(1, regionTimelineEnd - regionTimelineStart);
-    const int64_t sourceFrameCount = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(
-        static_cast<double>(regionTimelineFrames) * absSpeed)));
-
-    TimelineAudioRegion region;
-    region.timelineStartFrame    = regionTimelineStart;
-    region.sourceStartFrame      = sourceStartFrame;
-    region.sourceFrameCount      = sourceFrameCount;
-    // Can be NEGATIVE when the buffer starts before sourceIn — the
-    // fade-envelope math relies on this so a cross-dissolve fade-in
-    // ramps up over the pre-roll handle.
-    region.clipSourceOffsetFrames = sourceStartFrame - clip.sourceIn();
-    region.fullClipSourceFrames  = std::max<int64_t>(1, requestedClipSourceFrames(clip));
-    return region;
-}
-
-// ── Nested-sequence audio expansion ─────────────────────────────────────────
-//
-// A SequenceClip on an audio track represents the inner sequence's mixed
-// audio. The AudioEngine only understands AudioClips, so we recursively
-// expand each SequenceClip into synthetic AudioClips mapped from the inner
-// sequence's time space into the host (parent) time space, using the same
-// in/out + offset math the video compositor uses for nested video.
-//
-// Synthetic clips get a deterministic id derived from the outer SequenceClip
-// id and the inner clip id so their playback provider stays stable across
-// reloads (no provider churn → no audio glitches).
-
-constexpr int kMaxNestDepth = 4;
-
-inline uint64_t mixNestId(uint64_t outer, uint64_t inner)
-{
-    // 64-bit splitmix-style hash so synthetic ids don't collide with real
-    // clip ids or with each other across nesting levels.
-    uint64_t x = outer * 0x9E3779B97F4A7C15ull;
-    x ^= (inner + 0x165667B19E3779F9ull);
-    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
-    x ^= x >> 27; x *= 0x94D049BB133111EBull;
-    x ^= x >> 31;
-    return x | 0x8000000000000000ull; // set high bit: clearly synthetic
-}
-
-void expandSequenceAudio(const SequenceClip& outerSeq,
-                         const Timeline* hostTimeline,
-                         Project* project,
-                         int depth,
-                         std::vector<std::unique_ptr<AudioClip>>& out)
-{
-    if (!project || depth >= kMaxNestDepth) return;
-    Timeline* inner = project->sequence(outerSeq.sequenceIndex());
-    if (!inner || inner == hostTimeline) return;
-
-    const int64_t T_o = outerSeq.timelineIn();
-    const int64_t D_o = outerSeq.duration();
-    const int64_t S_o = outerSeq.sourceIn();
-    const int64_t innerSrcIn  = S_o;
-    const int64_t innerSrcOut = S_o + D_o;
-
-    // Map a clip living at [T_i, T_i+D_i) (inner-sequence time, source S_i)
-    // into the outer host time space. Returns false if it falls entirely
-    // outside the outer clip's visible window.
-    auto mapToOuter = [&](int64_t T_i, int64_t D_i, int64_t S_i,
-                          int64_t& outIn, int64_t& outDur, int64_t& outSrcIn) {
-        const int64_t visStart = std::max(T_i, innerSrcIn);
-        const int64_t visEnd   = std::min(T_i + D_i, innerSrcOut);
-        if (visEnd <= visStart) return false;
-        outIn    = T_o + (visStart - innerSrcIn);
-        outDur   = visEnd - visStart;
-        outSrcIn = S_i + (visStart - T_i);
-        return true;
-    };
-
-    for (size_t ti = 0; ti < inner->trackCount(); ++ti) {
-        auto* trk = inner->track(ti);
-        if (!trk || trk->type() != TrackType::Audio || trk->isMuted())
-            continue;
-
-        for (size_t ci = 0; ci < trk->clipCount(); ++ci) {
-            auto* c = trk->clip(ci);
-            if (!c || !c->isEnabled()) continue;
-
-            if (auto* ac = dynamic_cast<AudioClip*>(c)) {
-                int64_t nIn, nDur, nSrcIn;
-                if (!mapToOuter(ac->timelineIn(), ac->duration(),
-                                ac->sourceIn(), nIn, nDur, nSrcIn))
-                    continue;
-                auto cloneBase = ac->clone();
-                auto* synth = dynamic_cast<AudioClip*>(cloneBase.get());
-                if (!synth) continue;
-                synth->setTimelineIn(nIn);
-                synth->setDuration(nDur);
-                synth->setSourceIn(nSrcIn);
-                synth->setId(mixNestId(outerSeq.id(), ac->id()));
-
-                // Bake inner-sequence audio crossfades. The parent track
-                // has no transitions for this synthetic clip (its id is
-                // synthetic), so the main loop's transition-envelope path
-                // can't see the inner crossfade. Decompose each inner
-                // transition the standard way: the clip on the left of the
-                // transition fades OUT over the overlap, the clip on the
-                // right fades IN over it. The main loop then turns these
-                // fade durations into a playback gain envelope.
-                for (size_t tri = 0; tri < trk->transitionCount(); ++tri) {
-                    const Transition* tr = trk->transition(tri);
-                    if (!tr) continue;
-                    int64_t tS, tE;
-                    tr->getRange(tS, tE);
-                    const int64_t tDur = tE - tS;
-                    if (tDur <= 0) continue;
-                    if (tr->leftClipId == ac->id())
-                        synth->setFadeOutDuration(
-                            std::max<int64_t>(synth->fadeOutDuration(), tDur));
-                    if (tr->rightClipId == ac->id())
-                        synth->setFadeInDuration(
-                            std::max<int64_t>(synth->fadeInDuration(), tDur));
-                }
-
-                out.push_back(std::unique_ptr<AudioClip>(
-                    static_cast<AudioClip*>(cloneBase.release())));
-            }
-            else if (auto* sc = dynamic_cast<SequenceClip*>(c)) {
-                // Recurse: get the deeper sequence's synthetics in *inner*
-                // time, then fold them through this outer clip's window.
-                std::vector<std::unique_ptr<AudioClip>> deeper;
-                expandSequenceAudio(*sc, inner, project, depth + 1, deeper);
-                for (auto& d : deeper) {
-                    int64_t nIn, nDur, nSrcIn;
-                    if (!mapToOuter(d->timelineIn(), d->duration(),
-                                    d->sourceIn(), nIn, nDur, nSrcIn))
-                        continue;
-                    d->setTimelineIn(nIn);
-                    d->setDuration(nDur);
-                    d->setSourceIn(nSrcIn);
-                    d->setId(mixNestId(outerSeq.id(), d->id()));
-                    out.push_back(std::move(d));
-                }
-            }
-        }
-    }
 }
 
 } // anonymous namespace
@@ -523,7 +280,10 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                 effectiveClips.push_back(ac);
             } else if (auto* sc = dynamic_cast<SequenceClip*>(tc)) {
                 std::vector<std::unique_ptr<AudioClip>> expanded;
-                expandSequenceAudio(*sc, m_timeline, m_project, 0, expanded);
+                const auto resolve = [this](const SequenceClip& clip) -> const Timeline* {
+                    return m_project ? m_project->sequence(m_project->resolveSequenceIndex(clip)) : nullptr;
+                };
+                timeline_audio::expandSequenceAudio(*sc, m_timeline, resolve, 0, expanded);
                 for (auto& e : expanded) {
                     effectiveClips.push_back(e.get());
                     synthStorage.push_back(std::move(e));
@@ -730,20 +490,22 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                 audioClip->setChannels(static_cast<uint16_t>(ch));
                 provider->updateWindow(buffer,
                                        region->timelineStartFrame,
-                                       totalRegionFrames, ch, 48000,
-                                       region->clipSourceOffsetFrames,
-                                       region->fullClipSourceFrames);
+                                       totalRegionFrames, ch, 48000);
             } else if (allowBlockingMisses || !m_sourcesLoaded) {
                 provider->clearWindow();
             }
 
             {
                 const AudioSourceView publishedView = provider->currentView();
-                const auto fadeMapping = provider->fadeMapping();
+                // The callback normalizes the source sample position by the
+                // decoded window length. Convert that window to timeline ticks
+                // once, so speed changes cannot move a fade away from its cut.
+                const int64_t tlIn = audioClip->timelineIn();
+                const double absSpeed = std::max(0.000001, std::abs(audioClip->speed()));
                 const float windowClipOffset =
-                    static_cast<float>(fadeMapping.clipSourceOffsetFrames);
+                    static_cast<float>(publishedView.startFrame - tlIn);
                 const float windowFrames =
-                    static_cast<float>(fadeMapping.windowFrames);
+                    static_cast<float>(publishedView.totalFrames / absSpeed);
 
                 AudioTrackSource src;
                 src.trackId         = clipId;
@@ -755,7 +517,7 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                     ? publishedView.channels : (ch > 0 ? ch : 2);
                 src.sampleRate      = publishedView.sampleRate;
                 src.volume          = track->volume() * audioClip->volume().evaluate(0);
-                src.pan             = std::clamp(track->pan() + audioClip->pan().evaluate(0), -1.0f, 1.0f);
+                src.pan             = timeline_audio::clipPan(*track, *audioClip);
                 src.muted           = track->isMuted();
                 src.solo            = track->isSoloed();
                 // Track audio effects: route through the track bus.
@@ -763,8 +525,7 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                 src.maintainPitch   = audioClip->maintainPitch();
                 src.clipSpeed       = audioClip->speed();
 
-                const int64_t tlIn = audioClip->timelineIn();
-                const int64_t fullClipSourceFrames = std::max<int64_t>(1, requestedClipSourceFrames(*audioClip));
+                const int64_t clipDurationTicks = audioClip->duration();
                 for (size_t trI = 0; trI < track->transitionCount(); ++trI) {
                     const Transition* trans = track->transition(trI);
                     if (!trans) continue;
@@ -774,7 +535,7 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                     if (tDur <= 0) continue;
 
                     // NOTE: fadeStartFrame / fadeEndFrame are intentionally
-                    // NOT clamped to [0, fullClipSourceFrames]. A cross-dissolve
+                    // NOT clamped to [0, clipDurationTicks]. A cross-dissolve
                     // transition straddles the cut, so for the LEFT clip
                     // fadeEnd lies PAST the clip's natural end (we pre-rolled
                     // a source handle for it above), and for the RIGHT clip
@@ -785,7 +546,7 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                         // DIAG-XFADE: print the fade range vs the clip's own
                         // length so a "completely mute" cross-dissolved clip
                         // can be traced — if [fadeStart,fadeEnd] spans most of
-                        // [0, fullClipSourceFrames], the whole clip is faded.
+                        // [0, clipDurationTicks], the whole clip is faded.
                         // debug-level: the mute-crossfade investigation is
                         // resolved (see the un-clamped fade NOTE above); this
                         // was dumping every transition on every window rebuild
@@ -796,7 +557,7 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                                      trans->leftClipId == clipId ? "LEFT" : "RIGHT",
                                      trans->editPointTick, tStart, tEnd, tlIn,
                                      tStart - tlIn, tEnd - tlIn,
-                                     fullClipSourceFrames, fullClipSourceFrames / 48000.0);
+                                     clipDurationTicks, clipDurationTicks / 48000.0);
                     }
                     if (trans->leftClipId == clipId) {
                         const float fadeStartFrame = static_cast<float>(tStart - tlIn);
@@ -844,7 +605,7 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                     const float fadeOutF =
                         static_cast<float>(audioClip->fadeOutDuration());
                     const float clipLenF =
-                        static_cast<float>(fullClipSourceFrames);
+                        static_cast<float>(clipDurationTicks);
                     if (fadeInF > 0.0f || fadeOutF > 0.0f) {
                         auto prevEnv = src.fadeEnvelope;
                         src.fadeEnvelope =
@@ -853,15 +614,13 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
                             float v = 1.0f;
                             const float cf = windowClipOffset
                                 + std::clamp(pos, 0.0f, 1.0f) * windowFrames;
-                            if (cf >= 0.0f) {
-                                if (fadeInF > 0.0f && cf < fadeInF)
-                                    v *= std::clamp(cf / fadeInF, 0.0f, 1.0f);
-                                if (fadeOutF > 0.0f &&
-                                    cf > clipLenF - fadeOutF) {
-                                    const float t =
-                                        (clipLenF - cf) / fadeOutF;
-                                    v *= std::clamp(t, 0.0f, 1.0f);
-                                }
+                            if (fadeInF > 0.0f && cf < fadeInF)
+                                v *= std::clamp(cf / fadeInF, 0.0f, 1.0f);
+                            if (cf >= 0.0f && fadeOutF > 0.0f &&
+                                cf > clipLenF - fadeOutF) {
+                                const float t =
+                                    (clipLenF - cf) / fadeOutF;
+                                v *= std::clamp(t, 0.0f, 1.0f);
                             }
                             return prevEnv ? prevEnv(pos) * v : v;
                         };
@@ -870,23 +629,16 @@ void AudioPlaybackService::loadSources(bool allowBlockingMisses)
 
                 // Keyframed clip volume (rubber band / Essential Sound
                 // ducking): follow the curve per sample instead of one
-                // value. Keyframe times are clip-local ticks; the envelope
-                // position is in clip SOURCE frames, so divide by speed.
+                // value. Keyframes use the same clip-local clock as fades.
                 if (audioClip->volume().keyframeCount() > 0) {
                     src.volume = track->volume();
                     auto prevEnv = src.fadeEnvelope;
                     const KeyframeTrack<float> curve = audioClip->volume();
-                    const float absSpeed = std::max(0.000001f,
-                        static_cast<float>(std::abs(audioClip->speed())));
-                    const float kfOffset =
-                        static_cast<float>(provider->fadeMapping().clipSourceOffsetFrames);
-                    const float kfFrames =
-                        static_cast<float>(provider->fadeMapping().windowFrames);
-                    src.fadeEnvelope = [prevEnv, curve, absSpeed,
-                                        kfOffset, kfFrames](float pos) {
-                        const float cf = kfOffset
-                            + std::clamp(pos, 0.0f, 1.0f) * kfFrames;
-                        const auto localTick = static_cast<int64_t>(std::max(0.0f, cf) / absSpeed);
+                    src.fadeEnvelope = [prevEnv, curve, windowClipOffset,
+                                        windowFrames](float pos) {
+                        const float cf = windowClipOffset
+                            + std::clamp(pos, 0.0f, 1.0f) * windowFrames;
+                        const auto localTick = static_cast<int64_t>(std::max(0.0f, cf));
                         const float v = std::max(0.0f, curve.evaluate(localTick));
                         return prevEnv ? prevEnv(pos) * v : v;
                     };

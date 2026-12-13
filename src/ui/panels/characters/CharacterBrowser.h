@@ -38,12 +38,14 @@
 #include <QMap>
 
 #include <functional>
+#include <deque>
 #include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
 class QNetworkAccessManager;
+class QNetworkReply;
 
 namespace rt {
 
@@ -171,6 +173,10 @@ private:
     ModelManager* m_modelManager{nullptr};
     AnimationVideoCache* m_animVideoCache{nullptr};
     QNetworkAccessManager* m_networkManager{nullptr};
+    void enqueueModelRequest(const QString& url, std::function<void(QNetworkReply*)> complete);
+    void pumpModelRequests();
+    std::deque<std::pair<QString, std::function<void(QNetworkReply*)>>> m_modelRequests;
+    int m_activeModelRequests{0};
     QString       m_currentFilter;
     int           m_currentCategory{0};  // 0=All
     std::set<QString> m_remoteCharIds;      // Available from Nikke DB

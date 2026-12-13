@@ -252,14 +252,11 @@ App::~App()
         }
     }
     if (m_audioEngine) m_audioEngine->shutdown();
-    m_audioEngine.reset();
     m_scanThread.stop();
 
     spdlog::info("App::~App() — Phase 2: disconnecting signals");
     // Phase 2: Disconnect cross-component signals
     sm.advanceTo(ShutdownPhase::Phase2_Disconnect);
-    m_playbackController.reset();
-    m_syncClock.reset();
     // The widget tree (destroyed in Phase 3) holds non-owning MediaPool
     // pointers, and ~TimelineWorkspace clears its media-opened callback
     // through its pointer — a use-after-free once the pool is gone (the
@@ -270,18 +267,19 @@ App::~App()
             tw->setMediaPool(nullptr);
         m_mainWindow->setMediaPool(nullptr);
     }
-    m_mediaPool.reset();
-
-    // Drop the shared NVDEC/CUDA hw_device_ctx
-    // refs now that MediaPool (and all its VideoDecoders) are gone.
-    // Must happen before GpuContext::shutdown() so FFmpeg can still
-    // free its CUDA context cleanly.
-    shutdownHardwareDecoders();
-
+    // Keep the detached services alive through deleteChildren: panel
+    // destructors may still release an audition, handle or frame lease.
     spdlog::info("App::~App() — Phase 3: destroying widget tree");
     // Phase 3: Destroy Qt widget tree
     sm.advanceTo(ShutdownPhase::Phase3_DestroyQt);
     m_mainWindow.reset();
+    m_playbackController.reset();
+    m_syncClock.reset();
+    m_audioEngine.reset();
+    m_mediaSourceService.reset();
+    m_mediaPool.reset();
+    // Release the shared hardware decoder contexts before GPU teardown.
+    shutdownHardwareDecoders();
 
     spdlog::info("App::~App() — Phase 4: destroying GPU resources");
     // Phase 4: Destroy GPU resources

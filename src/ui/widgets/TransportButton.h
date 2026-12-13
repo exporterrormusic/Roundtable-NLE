@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include <QPainter>
 #include <QPainterPath>
@@ -48,12 +48,13 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
 
-        const auto& tc = Theme::colors();
+        const bool dual = WorkspaceTheme::enabled(this);
+        const auto& tc = WorkspaceTheme::colors(dual);
 
         // Hover / pressed background
         if (isDown()) {
             p.setPen(Qt::NoPen);
-            p.setBrush(tc.controlBgActive);
+            p.setBrush(dual ? tc.accentSubtle : tc.controlBgActive);
             p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 4, 4);
         } else if (underMouse()) {
             p.setPen(Qt::NoPen);
@@ -62,9 +63,11 @@ protected:
         }
 
         // Icon color
-        QColor color = (isCheckable() && isChecked()) ? tc.accent
+        QColor color = (dual && !isEnabled())         ? tc.textDisabled
+                     : (isCheckable() && isChecked()) ? tc.accent
                      : underMouse()                   ? tc.textBright
                      : !isEnabled()                   ? tc.textDisabled
+                     : dual && m_icon == Play         ? tc.textPrimary
                                                       : tc.textSecondary;
         m_color = color;
         p.setPen(Qt::NoPen);
@@ -72,7 +75,8 @@ protected:
 
         qreal cx = width() * 0.5;
         qreal cy = height() * 0.5;
-        qreal s  = qMin(width(), height()) * 0.28;
+        qreal s  = qMin(width(), height()) * (dual ? 0.244 : 0.28);
+        if (dual && drawLineIcon(p, cx, cy)) return;
 
         switch (m_icon) {
         case GoStart:   drawGoStart(p, cx, cy, s);   break;
@@ -96,6 +100,82 @@ protected:
     }
 
 private:
+    // Dual Monitors uses a common 24-unit outline grid. Preserve the filled
+    // play/stop silhouette and the familiar mark-in and mark-out braces.
+    bool drawLineIcon(QPainter& p, qreal cx, qreal cy) const
+    {
+        p.save();
+        p.translate(cx, cy);
+        const qreal scale = qMin(width(), height()) / 32.0;
+        const bool mirror = m_icon == StepForward || m_icon == GoToOut;
+        p.scale(mirror ? -scale : scale, scale);
+        p.translate(-12, -12);
+        p.setPen(strokePen(1.65));
+        p.setBrush(Qt::NoBrush);
+        switch (m_icon) {
+        case StepBack:
+        case StepForward:
+            p.drawLine(6, 4, 6, 20);
+            p.drawPolygon(QPolygonF{{19, 5}, {9, 12}, {19, 19}});
+            break;
+        case GoToIn:
+        case GoToOut:
+            p.drawLine(4, 4, 4, 20);
+            p.drawLine(20, 12, 7, 12);
+            p.drawPolyline(QPolygonF{{13, 6}, {7, 12}, {13, 18}});
+            break;
+        case Screenshot:
+            p.drawPolygon(QPolygonF{{2, 7}, {7, 7}, {9, 4}, {15, 4}, {17, 7},
+                                    {22, 7}, {22, 20}, {2, 20}});
+            p.drawEllipse(QPointF(12, 13), 4, 4);
+            break;
+        case AddMarker:
+            p.drawPolygon(QPolygonF{{7, 3}, {17, 3}, {17, 14}, {12, 21}, {7, 14}});
+            break;
+        case Lift:
+        case Extract:
+            p.drawLine(12, 3, 12, 14);
+            p.drawPolyline(QPolygonF{{7, 8}, {12, 3}, {17, 8}});
+            if (m_icon == Lift) {
+                p.drawRect(QRectF(2, 16, 6, 4));
+                p.drawRect(QRectF(16, 16, 6, 4));
+            } else {
+                p.drawRect(QRectF(2, 16, 20, 4));
+                p.drawLine(12, 16, 12, 20);
+            }
+            break;
+        case Speaker:
+            p.drawPolygon(QPolygonF{{2, 9}, {6, 9}, {11, 4}, {11, 20}, {6, 15}, {2, 15}});
+            if (isChecked()) {
+                p.drawLine(15, 9, 21, 15);
+                p.drawLine(15, 15, 21, 9);
+            } else {
+                p.drawArc(QRectF(7, 7, 10, 10), -50 * 16, 100 * 16);
+                p.drawArc(QRectF(3, 3, 18, 18), -50 * 16, 100 * 16);
+            }
+            break;
+        case Settings: {
+            QPainterPath jaw;
+            jaw.moveTo(19, 3);
+            jaw.lineTo(15, 7);
+            jaw.lineTo(18, 10);
+            jaw.lineTo(22, 6);
+            jaw.quadTo(23, 14, 15, 12);
+            jaw.lineTo(6, 21);
+            jaw.lineTo(3, 18);
+            jaw.lineTo(12, 9);
+            jaw.quadTo(10, 2, 19, 3);
+            p.drawPath(jaw);
+            break;
+        }
+        default:
+            p.restore();
+            return false;
+        }
+        p.restore();
+        return true;
+    }
+
     // |◀  — vertical bar + left-pointing triangle
     void drawGoStart(QPainter& p, qreal cx, qreal cy, qreal s)
     {

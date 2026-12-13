@@ -47,6 +47,8 @@
 #include <QWidget>
 
 #include <atomic>
+#include <shared_mutex>
+#include <unordered_map>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -182,6 +184,10 @@ public:
     /// "Duplicate", Premiere-style. Returns true if something was done.
     bool duplicateSelection();
 
+    /// The bin and the timeline tabs share the same undoable edits.
+    bool duplicateSequence(size_t index);
+    bool renameSequence(size_t index, const QString& name);
+
     /// Whether the bin clipboard currently holds something pasteable.
     [[nodiscard]] bool hasClipboard() const noexcept;
     [[nodiscard]] bool hasSelection() const noexcept;
@@ -200,6 +206,13 @@ public:
     /// Get the current bin folder structure (for serialization).
     [[nodiscard]] std::vector<BinFolderState> binFolderState() const;
 
+    /// A focused sub-bin flattens the visible tree. Save its full hierarchy
+    /// without rebuilding the tree or disturbing selection during a save.
+    [[nodiscard]] std::vector<BinFolderState> projectFolderState() const
+    {
+        return m_listViewFocused ? m_rootFolderState : binFolderState();
+    }
+
     /// Restore bin folder structure from saved state (after adding files).
     void restoreBinFolders(const std::vector<BinFolderState>& folders);
 
@@ -217,6 +230,8 @@ public:
 
     /// Get the internal thumbnail grid widget.
     [[nodiscard]] ThumbnailGrid* grid() const noexcept { return m_grid; }
+
+    void setDualMonitorAppearance(bool active);
 
     /// Get the search/filter line edit.
     [[nodiscard]] QLineEdit* searchField() const noexcept { return m_searchField; }
@@ -290,6 +305,7 @@ protected:
     bool eventFilter(QObject* obj, QEvent* event) override;
 
 signals:
+    void workspaceAppearanceChanged(bool active);
     /// Emitted when the user double-clicks an item to load it in the source monitor.
     void loadInSourceMonitor(const std::filesystem::path& filePath, uint64_t mediaHandle);
 
@@ -372,6 +388,14 @@ private:
     BinSnapshot captureBinSnapshot();
     void applyBinSnapshot(const BinSnapshot& s);
 
+    bool copySequence(size_t index);
+    bool deleteSequence(size_t index);
+    void queueSequenceOpen(uint64_t id);
+    /// Insert a prepared sequence, or remove the sequence at index if incoming
+    /// is null. Ownership moves between the project and one history entry.
+    bool changeSequence(size_t index, std::unique_ptr<Timeline> incoming,
+                        const std::string& description, bool open = false);
+
     // ── Bin clipboard helpers (ProjectBinEvents.cpp) ────────────────────
 
     /// Snapshot a tree item (media / bin folder) into a ClipboardEntry,
@@ -398,6 +422,7 @@ private:
     // ── UI setup (extracted to ProjectBinUI.cpp) ────────────────────────
 
     void setupUI();
+    void applyListSearch();
     void syncListView(const std::vector<BinFolderState>* savedFoldersOverride = nullptr);
     void syncIconView();
     /// Duration / rate / size / sample-rate columns of one list row.
@@ -405,6 +430,8 @@ private:
                              const VideoStreamInfo* info);
     /// Imports probe media off the UI thread (an FFmpeg probe is 25-300 ms
     /// a file, 11 s for one broadcast .mxf); rows fill in when it lands.
+    void cancelMediaRequests() noexcept;
+    void flushBackgroundProbes();
     void probeInBackground(const std::filesystem::path& path);
     void onBackgroundProbeDone(const std::filesystem::path& path, uint64_t handle);
 
@@ -444,6 +471,12 @@ private:
     MediaType   m_activeType{MediaType::Unknown}; // Unknown = All
     QStringList m_iconBinPath;     // Current folder path in icon view
     MediaPool*  m_pool{nullptr};
+    struct ProbePool {
+        std::shared_mutex lifetime;
+        MediaPool* pool{};
+    };
+    std::shared_ptr<ProbePool> m_probePool;
+    std::unordered_map<std::filesystem::path, uint64_t> m_completedProbes;
     uint64_t    m_probeOwner{0};   ///< MediaTaskQueue owner for import probes
     MediaSourceService* m_mediaSources{nullptr};
     ThumbnailGenerator* m_generator{nullptr};

@@ -416,8 +416,8 @@ void AudioSync::autoTrimClip(size_t clipIdx)
             "Auto-trim audio clip",
             [this, clipIdx, newStart, newEnd]() {
                 if (clipIdx >= session().clips.size()) return;
-                session().clips[clipIdx].start = newStart;
-                session().clips[clipIdx].end   = newEnd;
+                editSession().clips[clipIdx].start = newStart;
+                editSession().clips[clipIdx].end   = newEnd;
             },
             [this]() { populateClipList(); });
         spdlog::info("AudioSync: Auto-trimmed clip {} to {:.3f}-{:.3f}", clipIdx, newStart, newEnd);

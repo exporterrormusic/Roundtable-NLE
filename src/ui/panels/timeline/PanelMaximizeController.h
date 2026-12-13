@@ -19,8 +19,11 @@
 #pragma once
 
 #include <QByteArray>
+#include <QList>
 #include <QMap>
+#include <QPointer>
 #include <QString>
+#include <QStringList>
 
 #include <functional>
 #include <unordered_map>
@@ -66,6 +69,16 @@ public:
         return m_dockStateBeforeMaximize;
     }
 
+    /// Persist the user's closed panels alongside the pre-maximize layout.
+    [[nodiscard]] QStringList preMaximizeClosedDocks() const;
+
+    /// Hidden edge columns have zero width and their dock visibility has
+    /// changed. Use the same snapshots as a direct unmaximize.
+    [[nodiscard]] QByteArray preMaximizeWindowState(const QMainWindow* window) const;
+    [[nodiscard]] const QList<int>& preMaximizeSplitterSizes() const noexcept {
+        return m_splitterSizesBeforeMax;
+    }
+
     /// Forget all maximize state WITHOUT restoring — used when the dock
     /// layout is being reset wholesale (resetToDefaultDockLayout).
     void clear();
@@ -85,13 +98,16 @@ private:
     /// revert to PRECISELY the prior layout (panels the user had closed
     /// stay closed).
     std::unordered_map<QDockWidget*, bool> m_dockVisBeforeMax;
-    std::vector<std::pair<QMainWindow*, bool>> m_edgeVisBeforeMax;
+    // A drag can leave an empty edge window queued for deletion. The
+    // maximize snapshot may outlive that particular splitter pane.
+    std::vector<std::pair<QPointer<QMainWindow>, bool>> m_edgeVisBeforeMax;
     /// saveState() for EVERY dock-hosting window (inner + each edge
     /// column).  Each edge column is its own QMainWindow with its own
     /// internal dock heights; restoring only the inner one left the edge
     /// columns' stacked panels relaying to default proportions.
-    std::vector<std::pair<QMainWindow*, QByteArray>> m_dockStatesBeforeMax;
+    std::vector<std::pair<QPointer<QMainWindow>, QByteArray>> m_dockStatesBeforeMax;
     QByteArray m_edgeSplitterStateBeforeMax;
+    QList<int> m_splitterSizesBeforeMax;
     QWidget*   m_centralBeforeMax{nullptr};
     bool       m_centralVisBeforeMax{true};
 };

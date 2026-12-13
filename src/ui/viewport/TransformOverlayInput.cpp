@@ -6,6 +6,7 @@
 #include "viewport/TransformOverlayDrag.h"
 #include "viewport/TransformOverlayEdit.h"
 #include "viewport/VulkanViewport.h"
+#include "ToolCursors.h"
 #include "timeline/OpacityMask.h"
 #include "timeline/KeyframeTrack.h"
 #include "timeline/Keyframe.h"
@@ -74,6 +75,7 @@ TransformOverlayWidget::DragMode TransformOverlayWidget::dragMode() const noexce
 void TransformOverlayWidget::beginMaskDrag(int maskIndex, int handle, QPointF widgetPos)
 {
     m_drag = std::make_shared<OverlayMaskDrag>(*this, maskIndex, handle, widgetPos);
+    applyCursor(Qt::SizeAllCursor);
 }
 
 bool TransformOverlayWidget::cancelActiveDrag()
@@ -112,10 +114,20 @@ void TransformOverlayWidget::mousePressEvent(QMouseEvent* event)
 void TransformOverlayWidget::mouseReleaseEvent(QMouseEvent* event)
 {
     handleMouseRelease(event);
+    if (!m_drag && !rect().contains(event->position().toPoint()))
+        applyCursor(Qt::ArrowCursor);
     if (m_editDragOpen && !m_drag) {
         m_editDragOpen = false;
         emit editDragEnded();
     }
+}
+
+bool TransformOverlayWidget::canClosePenAt(const QPointF& widgetPos) const
+{
+    if (!m_penDrawing || m_penDraft.base.vertices.size() < 3) return false;
+    const auto& first = m_penDraft.base.vertices.front();
+    const QPointF delta = widgetPos - maskLocalToWidget(first.x, first.y);
+    return std::hypot(delta.x(), delta.y()) <= 18.0;
 }
 
 void TransformOverlayWidget::handleMousePress(QMouseEvent* event)
@@ -197,15 +209,10 @@ void TransformOverlayWidget::handleMousePress(QMouseEvent* event)
     // mask the same tool becomes Premiere's add/delete/convert-point tool.
     if (event->button() == Qt::LeftButton && m_editTool == 9 && m_masks) {
         const QPointF wPos = event->position();
-        if (m_penDrawing && m_penDraft.base.vertices.size() >= 3) {
-            const auto& first = m_penDraft.base.vertices.front();
-            const QPointF firstWidget = maskLocalToWidget(first.x, first.y);
-            if (std::hypot(wPos.x() - firstWidget.x(),
-                           wPos.y() - firstWidget.y()) <= 18.0) {
-                commitPenMask();
-                event->accept();
-                return;
-            }
+        if (canClosePenAt(wPos)) {
+            commitPenMask();
+            event->accept();
+            return;
         }
         if (!m_penDrawing && editExistingMaskWithPen(wPos, event->modifiers())) {
             event->accept();
@@ -265,7 +272,6 @@ void TransformOverlayWidget::handleMousePress(QMouseEvent* event)
         int handleIdx = hitTestMaskHandle(wPos, maskIdx);
         if (handleIdx >= 0 && maskIdx >= 0) {
             beginMaskDrag(maskIdx, handleIdx, wPos);
-            applyCursor(Qt::ArrowCursor);
             event->accept();
             return;
         }
@@ -274,7 +280,6 @@ void TransformOverlayWidget::handleMousePress(QMouseEvent* event)
             ? hitTestMaskBody(wPos) : -1;
         if (maskIdx >= 0) {
             beginMaskDrag(maskIdx, INT_MAX, wPos);   // INT_MAX: the whole mask
-            applyCursor(Qt::ArrowCursor);
             event->accept();
             return;
         }
@@ -385,7 +390,7 @@ void TransformOverlayWidget::handleMousePress(QMouseEvent* event)
         if (bodyHit) {
             m_lastLeftPressHitSelectedBody = selectedBodyHit;
             m_drag = std::make_shared<OverlayTransformDrag>(*this, DragMode::MoveBody, wPos);
-            applyCursor(Qt::ArrowCursor);   // no special move cursor
+            applyCursor(Qt::SizeAllCursor);
             event->accept();
             return;
         }
@@ -393,7 +398,7 @@ void TransformOverlayWidget::handleMousePress(QMouseEvent* event)
         int handle = hitTestHandle(wPos);
         if (handle >= 0) {
             m_drag = std::make_shared<OverlayTransformDrag>(*this, DragMode::ScaleCorner, wPos);
-            applyCursor(Qt::SizeFDiagCursor);
+            applyCursor(scaleCursor(handle));
             event->accept();
             return;
         }
@@ -401,7 +406,7 @@ void TransformOverlayWidget::handleMousePress(QMouseEvent* event)
         int rotHandle = hitTestRotate(wPos);
         if (rotHandle >= 0) {
             m_drag = std::make_shared<OverlayTransformDrag>(*this, DragMode::RotateCorner, wPos);
-            applyCursor(rotateCursor());
+            applyCursor(ToolCursors::get(ToolCursors::Kind::Rotate, devicePixelRatioF()));
             event->accept();
             return;
         }
@@ -508,14 +513,8 @@ void TransformOverlayWidget::mouseMoveEvent(QMouseEvent* event)
         return;
 
     // ── Cursor hint when hovering ───────────────────────────────────────
-    if (m_editTool == 7 && !m_drag) {
-        applyCursor(zoomCursor());
-        event->accept();
-        return;
-    }
-
-    if (m_editTool == 8 && !m_drag) {
-        applyCursor(Qt::CrossCursor);
+    if (!m_drag && (m_editTool == 6 || m_editTool == 7 || m_editTool == 8)) {
+        applyToolCursor();
         event->accept();
         return;
     }
@@ -529,14 +528,12 @@ void TransformOverlayWidget::mouseMoveEvent(QMouseEvent* event)
             m_hoverMaskHandle = handle;
             update();
         }
-        applyCursor(handle >= 0 ? Qt::SizeAllCursor : Qt::CrossCursor);
+        if (handle >= 0) applyCursor(Qt::SizeAllCursor);
+        else applyToolCursor();
         event->accept();
         return;
     }
 
-    // Text/Type tool: always show the I-beam over the monitor (Premiere
-    // Pro behavior) — even when a clip is selected and its transform
-    // handles are visible.
     if (m_editTool == 9 && !m_drag) {
         m_penHoverWidget = wPos;
         int maskIndex = -1;
@@ -548,31 +545,41 @@ void TransformOverlayWidget::mouseMoveEvent(QMouseEvent* event)
             m_hoverMaskIndex = -1;
             m_hoverMaskHandle = -1;
         }
-        applyCursor(penCursor());
+        using ToolCursors::Kind;
+        Kind kind = Kind::Pen;
+        if (canClosePenAt(wPos))
+            kind = Kind::PenClose;
+        else if (!m_penDrawing && handle < 0 && hitTestMaskEdge(wPos))
+            kind = Kind::PenAdd;
+        applyCursor(ToolCursors::get(kind, devicePixelRatioF()));
         update();
         event->accept();
         return;
     }
 
-    if (m_editTool == 6 && !m_drag) {
-        applyCursor(Qt::IBeamCursor);
+    if (!m_drag && m_masks && !m_masks->empty()
+        && (event->modifiers() & Qt::ControlModifier) && hitTestMaskEdge(wPos)) {
+        if (m_hoverMaskIndex != -1 || m_hoverMaskHandle != -1) {
+            m_hoverMaskIndex = -1;
+            m_hoverMaskHandle = -1;
+            update();
+        }
+        applyCursor(ToolCursors::get(ToolCursors::Kind::PenAdd, devicePixelRatioF()));
         event->accept();
         return;
     }
 
-    if (!m_drag && m_masks && !m_masks->empty()
-        && (m_activeMaskIndex >= 0 || m_editTool == 9)) {
-        // Ctrl+hover near mask edge → show pen cursor
-        if ((event->modifiers() & Qt::ControlModifier) && hitTestMaskEdge(wPos)) {
-            if (m_hoverMaskIndex != -1 || m_hoverMaskHandle != -1) {
-                m_hoverMaskIndex = -1;
-                m_hoverMaskHandle = -1;
-                update();
-            }
-            applyCursor(penCursor());
+    if (!m_drag && m_motionX && m_motionY) {
+        int index = -1;
+        bool isIn = false;
+        if (hitTestMotionHandle(wPos, index, isIn)) {
+            applyCursor(Qt::OpenHandCursor);
             event->accept();
             return;
         }
+    }
+
+    if (!m_drag && m_masks && !m_masks->empty() && m_activeMaskIndex >= 0) {
         int maskIdx = -1;
         int hHandle = hitTestMaskHandle(wPos, maskIdx);
         if (hHandle >= 0) {
@@ -581,7 +588,7 @@ void TransformOverlayWidget::mouseMoveEvent(QMouseEvent* event)
                 m_hoverMaskHandle = hHandle;
                 update(); // repaint to show glow
             }
-            applyCursor(Qt::ArrowCursor);
+            applyCursor(Qt::SizeAllCursor);
             event->accept();
             return;
         }
@@ -591,7 +598,7 @@ void TransformOverlayWidget::mouseMoveEvent(QMouseEvent* event)
                 m_hoverMaskHandle = -1;
                 update();
             }
-            applyCursor(Qt::ArrowCursor);
+            applyCursor(Qt::SizeAllCursor);
             event->accept();
             return;
         }
@@ -623,12 +630,13 @@ void TransformOverlayWidget::mouseMoveEvent(QMouseEvent* event)
             ? hitTestCropHandle(wPos) : -1;
         if (cropHoverH >= 0)
             applyCursor(cropHoverH < 2 ? Qt::SizeHorCursor : Qt::SizeVerCursor);
-        else if (hitTestHandle(wPos) >= 0)
-            applyCursor(Qt::SizeFDiagCursor);
+        else if (hitTestBody(wPos) || overSiblingBody)
+            applyCursor(Qt::SizeAllCursor);
+        else if (const int handle = hitTestHandle(wPos); handle >= 0)
+            applyCursor(scaleCursor(handle));
         else if (hitTestRotate(wPos) >= 0)
-            applyCursor(rotateCursor());
-        else if (hitTestBody(wPos) || overSiblingBody ||
-                 hitTestBodyMargin(wPos, kBodyGrabMarginPx))
+            applyCursor(ToolCursors::get(ToolCursors::Kind::Rotate, devicePixelRatioF()));
+        else if (hitTestBodyMargin(wPos, kBodyGrabMarginPx))
             applyCursor(Qt::SizeAllCursor);  // Premiere-style move cursor
         else
             applyCursor(Qt::ArrowCursor);
@@ -636,6 +644,7 @@ void TransformOverlayWidget::mouseMoveEvent(QMouseEvent* event)
         return;
     }
 
+    if (!m_drag) applyCursor(Qt::ArrowCursor);
     event->ignore();
 }
 
@@ -740,7 +749,7 @@ bool TransformOverlayWidget::eventFilter(QObject* watched, QEvent* event)
 
     // A release can be lost when Windows deactivates or tears down the native
     // viewport's mouse grab. Finish through the normal release path so undo
-    // bookkeeping is retained, then drop application-wide cursor state.
+    // bookkeeping is retained, then reset the local cursor.
     if (event->type() == QEvent::ApplicationDeactivate
         || event->type() == QEvent::WindowDeactivate
         || event->type() == QEvent::UngrabMouse) {
@@ -753,7 +762,7 @@ bool TransformOverlayWidget::eventFilter(QObject* watched, QEvent* event)
         }
         m_drag.reset();
         m_inlinePointerRerouted = false;
-        clearCursorOverride();
+        applyCursor(Qt::ArrowCursor);
     }
 
     // The editor is a translucent top-level window above a native Vulkan
@@ -1031,11 +1040,12 @@ bool TransformOverlayWidget::eventFilter(QObject* watched, QEvent* event)
     case QEvent::MouseButtonRelease:
         return forwardMouse(&TransformOverlayWidget::mouseReleaseEvent);
 
+    case QEvent::Enter:
+        if (!m_drag && isVisible()) applyToolCursor();
+        break;
+
     case QEvent::Leave:
-        // Pointer left the Vulkan surface — drop any override cursor so it
-        // doesn't persist application-wide outside the viewport.
-        if (!m_drag)
-            clearCursorOverride();
+        if (!m_drag) applyCursor(Qt::ArrowCursor);
         break;
 
     default:

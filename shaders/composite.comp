@@ -24,6 +24,8 @@ layout(std430, binding = 2) buffer LayerParams {
     int   isPMA[32];        // 1=premultiplied-alpha (e.g. Spine FBO output)
     int   needsSwapRB[32];  // 1=swap R↔B after sampling (nested sequence composite)
     int   hasMask[32];      // 1=opacity mask texture provided
+    int   sharesBackdrop[32]; // 1=blend onto what was below the previous layer
+    int   groupRole[32];    // 1=first layer of a group, 2=end marker of a group
     int   layerCount;       // Number of active layers
 } params;
 
@@ -259,6 +261,62 @@ vec4 blendLuminosity(vec4 base, vec4 over)
     return blendNormal(base, vec4(c, over.a));
 }
 
+vec4 blendLayer(vec4 base, vec4 over, int mode)
+{
+    switch (mode)
+    {
+        case 0:  return blendNormal(base, over);
+        case 1:  return blendMultiply(base, over);
+        case 2:  return blendScreen(base, over);
+        case 3:  return blendAdd(base, over);
+        case 4:  return blendOverlay(base, over);
+        case 5:  return blendSoftLight(base, over);
+        case 6:  return blendHardLight(base, over);
+        case 7:  return blendDifference(base, over);
+        case 8:  return blendColorDodge(base, over);
+        case 9:  return blendColorBurn(base, over);
+        case 10: return blendExclusion(base, over);
+        case 11: return blendDarken(base, over);
+        case 12: return blendLighten(base, over);
+        case 13: return blendLinearDodge(base, over);
+        case 14: return blendLinearBurn(base, over);
+        case 15: return blendVividLight(base, over);
+        case 16: return blendPinLight(base, over);
+        case 17: return blendHardMix(base, over);
+        case 18: return blendHue(base, over);
+        case 19: return blendSaturation(base, over);
+        case 20: return blendColor(base, over);
+        case 21: return blendLuminosity(base, over);
+    }
+    return base;
+}
+
+// Add to 'result' what blending one more layer onto 'backdrop' changed.
+// 'result' already holds another layer blended onto the same backdrop.
+vec4 addFromBackdrop(vec4 result, vec4 blended, vec4 backdrop)
+{
+    vec4 sum = vec4(result.rgb * result.a, result.a)
+             + vec4(blended.rgb * blended.a, blended.a)
+             - vec4(backdrop.rgb * backdrop.a, backdrop.a);
+    sum = clamp(sum, 0.0, 1.0);
+    if (sum.a < 0.001) return vec4(0.0);
+    return vec4(min(sum.rgb / sum.a, vec3(1.0)), sum.a);
+}
+
+// Inside a group the base can be transparent, and a blend mode only applies
+// where there is something to blend with. 'blended' is the mode's result for
+// opaque colours. Add sums light and coverage.
+vec4 blendInGroup(vec4 base, vec4 over, vec3 blended, int mode)
+{
+    if (mode == 3) {
+        vec4 sum = vec4(base.rgb * base.a + over.rgb * over.a, base.a + over.a);
+        if (sum.a < 0.001) return vec4(0.0);
+        sum.a = min(sum.a, 1.0);
+        return vec4(min(sum.rgb / sum.a, vec3(1.0)), sum.a);
+    }
+    return blendNormal(base, vec4(mix(over.rgb, blended, base.a), over.a));
+}
+
 // ── High-quality (Catmull-Rom bicubic) sampling ────────────────────────────
 // Sharper than hardware bilinear for both up-scaling and the moderate
 // down-scaling that happens when a source larger than the output frame
@@ -355,15 +413,31 @@ void main()
 
     // Start with transparent black for correct intermediate alpha blending.
     vec4 result = vec4(0.0, 0.0, 0.0, 0.0);
+    vec4 backdrop = result;   // what was below the previous layer
+    vec4 outer = result;      // what is below the open group
+    bool inGroup = false;
 
     // Composite layers bottom-to-top
     for (int i = 0; i < params.layerCount; i++)
     {
+        if (params.groupRole[i] == 1) {
+            outer = result;
+            result = vec4(0.0);
+            inGroup = true;
+        }
+        bool closesGroup = params.groupRole[i] == 2;
+        if (closesGroup && !inGroup) continue;
+        if (params.sharesBackdrop[i] == 0)
+            backdrop = closesGroup ? outer : result;
         if (params.enabled[i] == 0) continue;
 
         vec4 layerColor = vec4(0.0);
         int motionSamples = clamp(params.motionSampleCount[i], 1, 8);
-        if (motionSamples == 1) {
+        if (closesGroup) {
+            layerColor = result;
+            result = outer;
+            inGroup = false;
+        } else if (motionSamples == 1) {
             vec4 transformed = params.transform[i] * vec4(uv, 0.0, 1.0);
             bool valid;
             layerColor = sampleLayerAt(
@@ -483,34 +557,22 @@ void main()
         } else {
             layerColor.a *= params.opacity[i];
 
-            // Blend based on mode
-            switch (params.blendMode[i])
-            {
-                case 0:  result = blendNormal(result, layerColor); break;
-                case 1:  result = blendMultiply(result, layerColor); break;
-                case 2:  result = blendScreen(result, layerColor); break;
-                case 3:  result = blendAdd(result, layerColor); break;
-                case 4:  result = blendOverlay(result, layerColor); break;
-                case 5:  result = blendSoftLight(result, layerColor); break;
-                case 6:  result = blendHardLight(result, layerColor); break;
-                case 7:  result = blendDifference(result, layerColor); break;
-                case 8:  result = blendColorDodge(result, layerColor); break;
-                case 9:  result = blendColorBurn(result, layerColor); break;
-                case 10: result = blendExclusion(result, layerColor); break;
-                case 11: result = blendDarken(result, layerColor); break;
-                case 12: result = blendLighten(result, layerColor); break;
-                case 13: result = blendLinearDodge(result, layerColor); break;
-                case 14: result = blendLinearBurn(result, layerColor); break;
-                case 15: result = blendVividLight(result, layerColor); break;
-                case 16: result = blendPinLight(result, layerColor); break;
-                case 17: result = blendHardMix(result, layerColor); break;
-                case 18: result = blendHue(result, layerColor); break;
-                case 19: result = blendSaturation(result, layerColor); break;
-                case 20: result = blendColor(result, layerColor); break;
-                case 21: result = blendLuminosity(result, layerColor); break;
-            }
+            bool shares = params.sharesBackdrop[i] == 1;
+            vec4 base = shares ? backdrop : result;
+            vec4 blended = blendLayer(
+                inGroup ? vec4(base.rgb, 1.0) : base,
+                inGroup ? vec4(layerColor.rgb, 1.0) : layerColor,
+                params.blendMode[i]);
+            if (inGroup)
+                result = blendInGroup(base, layerColor, blended.rgb,
+                                      params.blendMode[i]);
+            else
+                result = shares ? addFromBackdrop(result, blended, backdrop)
+                                : blended;
         }
     }
+
+    if (inGroup) result = blendNormal(outer, result);
 
     // Alpha export keeps the STRAIGHT-alpha result (transparent background) so
     // the encoder (ProRes 4444 → YUVA, PNG → RGBA) writes a real alpha channel.

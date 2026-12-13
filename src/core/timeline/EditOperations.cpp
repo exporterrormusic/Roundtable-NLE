@@ -9,6 +9,7 @@
 #include "timeline/EditOperations.h"
 
 #include "timeline/Timeline.h"
+#include "timeline/SequenceReferences.h"
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
 #include "timeline/VideoClip.h"
@@ -37,45 +38,19 @@ namespace rt {
 
 namespace {
 
-// Split halves and overwrite remnants are independent clips. Since keyframe
-// times are local, a verbatim clone duplicates the animation and a head trim moves it.
-// Keep only keys in the surviving interval and rebase them to its local zero.
-KeyframeTrack<float> sliceKeyframeTrack(const KeyframeTrack<float>& source,
-                                        int64_t localIn, int64_t localOut)
+void shiftKeyframeTrack(KeyframeTrack<float>& track, int64_t delta)
 {
-    KeyframeTrack<float> result(source.evaluate(localIn));
-    for (const auto& key : source.keyframes()) {
-        if (key.time < localIn || key.time >= localOut)
-            continue;
-        auto rebased = key;
-        rebased.time -= localIn;
-        result.restoreKeyframe(rebased);
-    }
-    return result;
+    for (size_t i = 0; i < track.keyframeCount(); ++i)
+        track.keyframe(i).time += delta;
 }
 
-OpacityMask sliceOpacityMask(const OpacityMask& source,
-                             int64_t localIn, int64_t localOut)
+void shiftOpacityMask(OpacityMask& mask, int64_t delta)
 {
-    OpacityMask result = source;
-    const MaskGeometry boundaryGeometry = source.geometryAt(localIn);
-
-    result.feather = sliceKeyframeTrack(source.feather, localIn, localOut);
-    result.maskOpacity = sliceKeyframeTrack(source.maskOpacity, localIn, localOut);
-    result.expansion = sliceKeyframeTrack(source.expansion, localIn, localOut);
-
-    result.pathKeys.clear();
-    for (const auto& key : source.pathKeys) {
-        if (key.time < localIn || key.time >= localOut)
-            continue;
-        auto rebased = key;
-        rebased.time -= localIn;
-        result.pathKeys.push_back(std::move(rebased));
-    }
-    if (result.pathKeys.empty())
-        result.base = boundaryGeometry;
-
-    return result;
+    shiftKeyframeTrack(mask.feather, delta);
+    shiftKeyframeTrack(mask.maskOpacity, delta);
+    shiftKeyframeTrack(mask.expansion, delta);
+    for (auto& key : mask.pathKeys)
+        key.time += delta;
 }
 
 struct ClipKeyframeTargets
@@ -151,54 +126,19 @@ ClipKeyframeTargets collectClipKeyframeTargets(Clip& clip)
 
 } // namespace
 
-void EditOperations::sliceClipKeyframes(Clip& clip, int64_t localIn, int64_t localOut)
+// Split halves and overwrite remnants keep EVERY key, like Premiere: keys
+// that now fall outside a piece sit off its edge, so the animation on each
+// side of a cut is unchanged and dragging the edge back out reveals it.
+// Keyframe times are clip-local, so a piece that starts localIn later moves
+// its keys back by localIn to keep each one on its original timeline tick.
+void EditOperations::rebaseClipKeyframes(Clip& clip, int64_t localIn)
 {
+    if (localIn == 0) return;
     auto targets = collectClipKeyframeTargets(clip);
     for (auto* track : targets.tracks)
-        *track = sliceKeyframeTrack(*track, localIn, localOut);
+        shiftKeyframeTrack(*track, -localIn);
     for (auto* mask : targets.masks)
-        *mask = sliceOpacityMask(*mask, localIn, localOut);
-}
-
-namespace {
-struct ClipKeyframeSliceState
-{
-    ClipKeyframeTargets targets;
-    std::vector<KeyframeTrack<float>> beforeTracks;
-    std::vector<KeyframeTrack<float>> afterTracks;
-    std::vector<OpacityMask> beforeMasks;
-    std::vector<OpacityMask> afterMasks;
-};
-} // namespace
-
-std::unique_ptr<Command> EditOperations::sliceClipKeyframesCommand(
-    Clip& clip, int64_t localIn, int64_t localOut)
-{
-    auto state = std::make_shared<ClipKeyframeSliceState>();
-    state->targets = collectClipKeyframeTargets(clip);
-
-    for (auto* track : state->targets.tracks) {
-        state->beforeTracks.push_back(*track);
-        state->afterTracks.push_back(sliceKeyframeTrack(*track, localIn, localOut));
-    }
-    for (auto* mask : state->targets.masks) {
-        state->beforeMasks.push_back(*mask);
-        state->afterMasks.push_back(sliceOpacityMask(*mask, localIn, localOut));
-    }
-
-    auto apply = [state](bool after) {
-        const auto& tracks = after ? state->afterTracks : state->beforeTracks;
-        const auto& masks = after ? state->afterMasks : state->beforeMasks;
-        for (size_t i = 0; i < state->targets.tracks.size(); ++i)
-            *state->targets.tracks[i] = tracks[i];
-        for (size_t i = 0; i < state->targets.masks.size(); ++i)
-            *state->targets.masks[i] = masks[i];
-    };
-
-    return std::make_unique<LambdaCommand>(
-        "Preserve clip keyframes",
-        [apply]() { apply(true); },
-        [apply]() { apply(false); });
+        shiftOpacityMask(*mask, -localIn);
 }
 
 namespace {
@@ -445,8 +385,7 @@ std::unique_ptr<Command> EditOperations::resolveOverlaps(
             rightClip->setTimelineIn(rightIn);
             rightClip->setDuration(rightDuration);
             rightClip->setSourceIn(rightSourceIn);
-            const int64_t rightLocalIn = movedOut - otherIn;
-            sliceClipKeyframes(*rightClip, rightLocalIn, other->duration());
+            rebaseClipKeyframes(*rightClip, movedOut - otherIn);
             const uint64_t rightId = rightClip->id();
             compound->addCommand(std::make_unique<AddClipCommand>(
                 track, std::move(rightClip)));
@@ -486,8 +425,6 @@ std::unique_ptr<Command> EditOperations::resolveOverlaps(
                 newDuration,       // trimmed duration
                 other->sourceIn() // sourceIn stays
             ));
-            compound->addCommand(sliceClipKeyframesCommand(
-                *other, 0, newDuration));
         }
         else if (otherIn < movedIn) {
             // Other clip's tail extends into the moved clip → trim tail
@@ -502,8 +439,6 @@ std::unique_ptr<Command> EditOperations::resolveOverlaps(
                 newDuration,         // new shorter duration
                 other->sourceIn()    // sourceIn stays
             ));
-            compound->addCommand(sliceClipKeyframesCommand(
-                *other, 0, newDuration));
         }
         else {
             // Other clip's head is inside the moved clip → trim head
@@ -523,11 +458,8 @@ std::unique_ptr<Command> EditOperations::resolveOverlaps(
                     track, other->id(),
                     newIn,          // move timelineIn forward
                     newDuration,    // shorter duration
-                    newSourceIn,    // advance sourceIn
-                    false           // slice command below owns keyframe rebasing
+                    newSourceIn     // advance sourceIn; keys keep their ticks
                 ));
-                compound->addCommand(sliceClipKeyframesCommand(
-                    *other, trimAmount, other->duration()));
             }
         }
     }
@@ -650,6 +582,13 @@ void EditOperations::copySelection(const Timeline& timeline,
         entry.originalClipId = clip->id();
         entry.trackOffset    = trackOffsetFromBase(timeline, ref.trackIndex);
         entry.clip           = clip->clone();
+        if (auto* nested = dynamic_cast<SequenceClip*>(entry.clip.get())) {
+            auto* project = timeline.owningProject();
+            if (!project || !bindSequenceReference(*project, *nested)) {
+                clipboard.clear();
+                return;
+            }
+        }
         clipboard.entries.push_back(std::move(entry));
 
         selectedClipIds.insert(clip->id());
@@ -860,11 +799,22 @@ static void appendPlayheadToPasteEnd(CompoundCommand& compound, Timeline& timeli
         [&timeline, before]() { timeline.setPlayheadPosition(before); }));
 }
 
+// Validate the whole group before creating overflow tracks or opening a gap.
+static bool canPasteClips(const Timeline& timeline, const ClipboardContents& clipboard)
+{
+    if (!clipboard.hasClips()) return false;
+    for (const auto& entry : clipboard.entries) {
+        const auto* nested = dynamic_cast<const SequenceClip*>(entry.clip.get());
+        if (nested && !canPlaceSequence(timeline, *nested)) return false;
+    }
+    return true;
+}
+
 std::unique_ptr<Command> EditOperations::paste(
     Timeline& timeline, const ClipboardContents& clipboard,
     int64_t playhead)
 {
-    if (!clipboard.hasClips()) return nullptr;
+    if (!canPasteClips(timeline, clipboard)) return nullptr;
 
     auto compound = std::make_unique<CompoundCommand>("Paste");
 
@@ -947,6 +897,8 @@ std::unique_ptr<Command> EditOperations::paste(
         const size_t destIdx = destinationPlan.destinations[entryIndex];
 
         auto cloned = entry.clip->clone();
+        if (auto* nested = dynamic_cast<SequenceClip*>(cloned.get()))
+            bindSequenceReference(*timeline.owningProject(), *nested);
         cloned->setTimelineIn(playhead + entry.relativeTime);
         remapClonedGroupId(*cloned, gidRemap, nextGid);
         remapClonedLinkId(*cloned, linkRemap);
@@ -1227,7 +1179,7 @@ std::unique_ptr<Command> EditOperations::pasteInsert(
     Timeline& timeline, const ClipboardContents& clipboard,
     int64_t playhead)
 {
-    if (!clipboard.hasClips()) return nullptr;
+    if (!canPasteClips(timeline, clipboard)) return nullptr;
 
     auto compound = std::make_unique<CompoundCommand>("Insert paste");
 
@@ -1354,6 +1306,8 @@ std::unique_ptr<Command> EditOperations::pasteInsert(
         if (!track || track->isLocked() || !track->isTargeted()) continue;
 
         auto cloned = entry.clip->clone();
+        if (auto* nested = dynamic_cast<SequenceClip*>(cloned.get()))
+            bindSequenceReference(*timeline.owningProject(), *nested);
         cloned->setTimelineIn(playhead + entry.relativeTime);
         remapClonedGroupId(*cloned, gidRemap, nextGid);
         remapClonedLinkId(*cloned, linkRemap);

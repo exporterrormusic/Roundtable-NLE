@@ -123,16 +123,9 @@ void AudioSync::updateWorkflowState()
         m_statusLabel->setText(statusText);
     }
 
-    // Enable export when all script lines have a confirmed clip, even if
-    // the user matched manually (without ever running auto-sync).
-    if (total > 0 && confirmed >= total && !session().syncDone) {
-        session().syncDone = true;
-    }
-    // Re-run enable/disable for buttons that weren't covered above.
-    // The export button stays enabled based on session().syncDone (set above) — the
-    // missing-default-shots warning is handled by the export handler dialog
-    // and the status label, so we don't gate the button here.
-    if (session().syncDone) {
+    // Manual confirmations affect button availability. Repainting the panel
+    // or switching scripts must not rewrite the stored workflow flags.
+    if (session().syncDone || (total > 0 && confirmed >= total)) {
         if (m_confirmBtn)      m_confirmBtn->setEnabled(true);
         if (m_confirmAllBtn)   m_confirmAllBtn->setEnabled(true);
         if (m_confirmAllActionBtn) m_confirmAllActionBtn->setEnabled(true);

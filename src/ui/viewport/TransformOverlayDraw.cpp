@@ -4,6 +4,7 @@
 
 #include "viewport/TransformOverlayWidget.h"
 #include "viewport/VulkanViewport.h"
+#include "viewport/SafeMarginsPaint.h"
 #include "timeline/OpacityMask.h"
 #include "timeline/KeyframeTrack.h"
 #include "timeline/Keyframe.h"
@@ -417,25 +418,7 @@ void TransformOverlayWidget::drawCropOverlay(QPainter& painter)
 
 void TransformOverlayWidget::drawSafeAreas(QPainter& painter)
 {
-    QRectF fr = computeFrameRect();
-    if (fr.isEmpty()) return;
-
-    QColor safeColor = Theme::colors().textPrimary; safeColor.setAlpha(80);
-    QPen safePen(safeColor, 1, Qt::DashLine);
-    painter.setPen(safePen);
-    painter.setBrush(Qt::NoBrush);
-
-    // Action safe (90% — 5% inset on each side)
-    QRectF actionSafe = fr;
-    actionSafe.adjust(fr.width() * 0.05, fr.height() * 0.05,
-                     -fr.width() * 0.05, -fr.height() * 0.05);
-    painter.drawRect(actionSafe);
-
-    // Title safe (80% — 10% inset on each side)
-    QRectF titleSafe = fr;
-    titleSafe.adjust(fr.width() * 0.1, fr.height() * 0.1,
-                    -fr.width() * 0.1, -fr.height() * 0.1);
-    painter.drawRect(titleSafe);
+    safemargins::paint(painter, computeFrameRect());
 }
 
 void TransformOverlayWidget::drawGrid(QPainter& painter)

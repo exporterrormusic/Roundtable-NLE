@@ -4,6 +4,7 @@
  */
 
 #include "QtHelpers.h"
+#include "MediaTaskQueue.h"
 #include "panels/project/ProjectBin.h"
 #include "panels/project/ProjectBinInternal.h"
 #include "Theme.h"
@@ -17,8 +18,12 @@
 
 #include <QInputDialog>
 #include <QLineEdit>
+#include <QHash>
+#include <QSignalBlocker>
+#include <QTreeWidgetItemIterator>
 
 #include <memory>
+#include <unordered_set>
 
 namespace rt {
 
@@ -34,7 +39,23 @@ void ProjectBin::setThumbnailGenerator(ThumbnailGenerator* gen)
 
 void ProjectBin::setMediaPool(MediaPool* pool) noexcept
 {
+    if (m_pool == pool) return;
+    cancelMediaRequests();
+    if (m_probePool) {
+        // Retire copied probe work before its borrowed pool can go away.
+        std::unique_lock lock(m_probePool->lifetime);
+        m_probePool->pool = nullptr;
+    }
+    m_probePool.reset();
+    if (m_ownedGenerator) {
+        if (m_generator == m_ownedGenerator.get()) setThumbnailGenerator(nullptr);
+        m_ownedGenerator.reset(); // discards pending work and joins active decodes
+    }
     m_pool = pool;
+    if (pool) {
+        m_probePool = std::make_shared<ProbePool>();
+        m_probePool->pool = pool;
+    }
 
     // Create a ThumbnailGenerator if we don't have one yet
     if (pool && !m_generator) {
@@ -46,8 +67,46 @@ void ProjectBin::setMediaPool(MediaPool* pool) noexcept
         setThumbnailGenerator(m_ownedGenerator.get());
     }
 
-    if (m_grid)
+    if (m_grid) {
         m_grid->setMediaPool(pool);
+        // Handles are local to one MediaPool. Clear both representations
+        // in place, including rows hidden by search and nested bin rows.
+        QHash<quint64, const ThumbnailItem*> resetRows;
+        std::unordered_set<std::filesystem::path> requested;
+        for (auto& item : m_grid->mutableItems()) {
+            if (item.isFolder) continue;
+            item.mediaHandle = 0;
+            if (item.filePath.empty() || projectBinIsAdjustmentPath(item.filePath)) continue;
+            resetRows.insert(item.itemId, &item);
+            // A detach and a canceled in-flight probe both leave zero
+            // handles. Rebind each real source once, even in those cases.
+            if (pool && (item.type == MediaType::Video || item.type == MediaType::Image ||
+                         item.type == MediaType::Audio) && requested.insert(item.filePath).second)
+                probeInBackground(item.filePath);
+        }
+        if (m_listWidget && !m_destroying.load(std::memory_order_acquire)) {
+            const QSignalBlocker blocker(m_listWidget);
+            for (QTreeWidgetItemIterator it(m_listWidget); *it; ++it) {
+                auto* row = *it;
+                if (!row->data(0, Qt::UserRole + 1).toULongLong()) continue;
+                const auto* item = resetRows.value(row->data(0, kBinItemIdRole).toULongLong());
+                if (!item) continue;
+                row->setData(0, Qt::UserRole + 1, QVariant::fromValue(quint64(0)));
+                row->setToolTip(3, {});
+                fillMetadataColumns(row, *item, nullptr);
+            }
+        }
+        if (pool) m_grid->loadVisibleThumbnails();
+    }
+}
+
+void ProjectBin::cancelMediaRequests() noexcept
+{
+    if (m_probeOwner) MediaTaskQueue::instance().cancelOwner(m_probeOwner);
+    m_probeOwner = 0;
+    m_completedProbes.clear();
+    if (m_ownedGenerator) m_ownedGenerator->cancelAll();
+    if (m_grid) m_grid->setThumbnailGenerator(m_generator);
 }
 
 void ProjectBin::setMediaSourceService(MediaSourceService* service) noexcept
@@ -57,6 +116,7 @@ void ProjectBin::setMediaSourceService(MediaSourceService* service) noexcept
 
 void ProjectBin::setProject(Project* project) noexcept
 {
+    if (m_project != project) cancelMediaRequests();
     m_project = project;
     if (m_listView) syncListView();
 }

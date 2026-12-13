@@ -10,6 +10,7 @@
 #include "panels/monitors/ProgramMonitor.h"
 #include "panels/timeline/TimelinePanel.h"
 #include "playback/PlaybackController.h"
+#include "playback/SnapshotPublisher.h"
 #include "playback/EngineContracts.h"
 #include "panels/timeline/SnapshotSync.h"
 #include "command/CommandStack.h"
@@ -23,8 +24,10 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QMessageBox>
+#include <QPointer>
 #include <QProgressDialog>
 #include <QRegularExpression>
+#include <QScopeGuard>
 
 #include <cmath>
 
@@ -247,44 +250,69 @@ int TimelineWorkspace::renderInToOut()
     // Ctrl+Shift+R action while a render is already running.
     if (m_renderingInToOut) return 0;
     m_renderingInToOut = true;
-    struct Guard { bool& f; ~Guard() { f = false; } } guard{m_renderingInToOut};
+    const QPointer<TimelineWorkspace> owner(this);
+    QPointer<QProgressDialog> progress;
+    const auto guard = qScopeGuard([&] {
+        if (progress) {
+            progress->hide();
+            progress->deleteLater();
+        }
+        if (owner) owner->m_renderingInToOut = false;
+    });
+    auto* const timeline = m_timeline;
+    auto* const project = m_project;
+    auto* const compositor = m_compositeService.get();
+    const auto sequenceId = timeline->id();
+    const auto stillBound = [&] {
+        return owner && !owner->isDestroying() && owner->m_project == project &&
+               owner->m_compositeService.get() == compositor &&
+               owner->m_timeline == timeline && timeline->id() == sequenceId;
+    };
 
     if (m_playbackController && m_playbackController->isPlaying())
         m_playbackController->stop();
+    if (!stillBound()) return 0;
+    const auto snapshot = m_snapshotSync->latest();
+    if (!snapshot) return 0;
 
     // NON-MODAL progress so the UI stays responsive and Cancel works.  A modal
     // dialog is forbidden here: compositeFrame()'s s_modalDialogActive guard
     // suppresses compositing during a modal exec — it would stall the very
     // render we're driving.  show() (never exec()) doesn't trip that guard.
     // minimumDuration hides the dialog entirely for short ranges (no flash).
-    QProgressDialog progress(QObject::tr("Pre-rendering In to Out…"),
-                             QObject::tr("Cancel"), 0, 0, this);
-    progress.setWindowModality(Qt::NonModal);
-    progress.setMinimumDuration(500);
-    progress.setAutoClose(false);
-    progress.setAutoReset(false);
+    progress = new QProgressDialog(QObject::tr("Pre-rendering In to Out…"),
+                                   QObject::tr("Cancel"), 0, 0, this);
+    progress->setWindowModality(Qt::NonModal);
+    progress->setMinimumDuration(500);
+    progress->setAutoClose(false);
+    progress->setAutoReset(false);
 
     // forceFullResolution makes the layer decodes Full and keys the cache at
     // the Full tier (effectiveCacheTier) — the same key export will consult.
-    const int rendered = m_compositeService->renderRangeToCache(
+    const int rendered = compositor->renderRangeToCache(
         in, out, outW, outH,
-        [&progress]() { return progress.wasCanceled(); },
+        [&] {
+            return !stillBound() || !progress || progress->wasCanceled() ||
+                   owner->m_snapshotSync->isDirty() ||
+                   owner->m_snapshotSync->publisher()->latest() != snapshot;
+        },
         [&](int done, int total) {
-            if (progress.maximum() != total) progress.setMaximum(total);
-            progress.setValue(done);
+            if (!progress || !stillBound()) return;
+            if (progress->maximum() != total) progress->setMaximum(total);
+            progress->setValue(done);
             // Live green-bar fill, throttled — refreshRenderBar re-probes the
             // cache, too costly to run every single frame.
-            if (m_timelinePanel && (done % 30) == 0)
-                m_timelinePanel->refreshRenderBar();
+            if (stillBound() && owner->m_timelinePanel && (done % 30) == 0)
+                owner->m_timelinePanel->refreshRenderBar();
             QCoreApplication::processEvents();
         },
         /*forceFullResolution=*/true);
 
     // Read-consult is default-on; ensure it's live even if a kill switch was
     // flipped earlier this session.
-    m_compositeService->setSegmentCacheReadEnabled(true);
+    if (!stillBound()) return rendered;
+    compositor->setSegmentCacheReadEnabled(true);
 
-    progress.close();
     // Final repaint so the fully-cached span shows green.
     if (m_timelinePanel) m_timelinePanel->refreshRenderBar();
 

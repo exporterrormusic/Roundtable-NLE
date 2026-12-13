@@ -267,6 +267,7 @@ void TimelineWorkspace::registerKeyboardShortcuts()    { m_shortcuts->registerKe
 
 void TimelineWorkspace::keyPressEvent(QKeyEvent* event)
 {
+    if (m_timelinePanel) m_timelinePanel->updateCursorModifiers(*event);
     m_shortcuts->handleKeyPress(event);
     if (!event->isAccepted())
         QWidget::keyPressEvent(event);
@@ -274,6 +275,7 @@ void TimelineWorkspace::keyPressEvent(QKeyEvent* event)
 
 void TimelineWorkspace::keyReleaseEvent(QKeyEvent* event)
 {
+    if (m_timelinePanel) m_timelinePanel->updateCursorModifiers(*event);
     m_shortcuts->handleKeyRelease(event);
     if (!event->isAccepted())
         QWidget::keyReleaseEvent(event);

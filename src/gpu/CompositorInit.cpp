@@ -125,6 +125,8 @@ void Compositor::shutdown()
 
 void Compositor::shutdown(GpuTeardownMode mode)
 {
+    std::lock_guard lock(m_readbackMutex);
+    for (auto& generation : m_readbackGeneration) ++generation;
     if (!m_device) return;
 
     VkDevice dev = m_device->handle();

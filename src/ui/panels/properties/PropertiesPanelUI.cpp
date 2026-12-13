@@ -9,6 +9,7 @@
 #include "panels/properties/PropertiesPanel.h"
 #include "widgets/ScrubbySpinBox.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include "timeline/Clip.h"
 #include "timeline/SpineClip.h"
@@ -28,6 +29,7 @@
 #include "effects/EffectStack.h"
 #include "command/commands/EffectCommands.h"
 
+#include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -50,6 +52,12 @@
 
 namespace rt {
 
+static QString inspectorStyle(const QString& selector, const QString& declarations)
+{
+    return QStringLiteral(R"(QWidget[rtDarkerWorkspace="true"] %1 { %2 })")
+        .arg(selector, declarations);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  Construction
 // ═════════════════════════════════════════════════════════════════════════════
@@ -58,6 +66,45 @@ PropertiesPanel::PropertiesPanel(QWidget* parent)
     : QWidget(parent)
 {
     setupUI();
+    syncInspectorAppearance();
+}
+
+void PropertiesPanel::changeEvent(QEvent* event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::StyleChange || event->type() == QEvent::ParentChange)
+        syncInspectorAppearance();
+}
+
+void PropertiesPanel::syncInspectorAppearance()
+{
+    if (!m_statusLabel || !m_transformSection || !m_opacitySpin) return;
+    const bool compact = WorkspaceTheme::enabled(this);
+    if (compact == m_compactInspector) return;
+    auto* grid = qobject_cast<QGridLayout*>(m_transformSection->layout());
+    if (!grid) return;
+    m_compactInspector = compact;
+
+    // Align single values with X in the compact grid. Keep the same widgets
+    // and layout items so that a workspace switch preserves any active edit.
+    grid->setColumnStretch(5, compact ? 3 : 0);
+    for (auto* spin : {m_rotationSpin, m_opacitySpin}) {
+        const int index = grid->indexOf(spin);
+        if (index < 0) continue;
+        int row, col, rows, cols;
+        grid->getItemPosition(index, &row, &col, &rows, &cols);
+        grid->addItem(grid->takeAt(index), row, compact ? 2 : 1, rows, compact ? 1 : 4);
+    }
+}
+
+void PropertiesPanel::setTypeBadgeColor(const QColor& color, int lighter, int darker)
+{
+    m_typeLabel->setStyleSheet(
+        QStringLiteral("QLabel { color: %1; font-size: 11px; padding: 1px 6px; "
+                       "border-radius: %2px; background: %3; border: none; }")
+            .arg(Theme::hex(color.lighter(lighter)), QString::number(Theme::metrics().radiusSm),
+                 Theme::hex(color.darker(darker)))
+        + inspectorStyle("QLabel", "color: #b4b4b4; background: transparent;"));
 }
 
 PropertiesPanel::~PropertiesPanel()
@@ -86,6 +133,8 @@ ScrubbySpinBox* PropertiesPanel::createScrubby(double min, double max,
     spin->setDecimals(decimals);
     if (!suffix.isEmpty())
         spin->setSuffix(suffix);
+    spin->setStyleSheet(spin->styleSheet() + WorkspaceTheme::scrubbyRules()
+        + inspectorStyle("QDoubleSpinBox", "font-size: 12px; font-weight: 400;"));
     return spin;
 }
 
@@ -107,8 +156,11 @@ void PropertiesPanel::makeCollapsible(QGroupBox* box)
             "background: %2; color: %3; font-size: 12px; font-weight: bold; }")
             .arg(Theme::hex(tc.panelBorder),
                  Theme::hex(tc.surface2),
-                 Theme::hex(tc.text)));
-
+                 Theme::hex(tc.text))
+        + inspectorStyle("QGroupBox", "background: #1e1e1e; border-color: #303030; color: #bcbcbc; font-size: 12px;")
+        + inspectorStyle("QGroupBox::title", "background: #1e1e1e; color: #c4c4c4; font-size: 12px; font-weight: 400;")
+        + inspectorStyle("QLabel", "color: #bcbcbc; font-size: 12px; font-weight: 400;")
+        + inspectorStyle("QCheckBox", "color: #bcbcbc; font-size: 12px; font-weight: 400;"));
     connect(box, &QGroupBox::toggled, box, [box, title](bool expanded) {
         box->setTitle((expanded ? QStringLiteral("\u25BC ") : QStringLiteral("\u25B6 ")) + title);
         if (auto* lay = box->layout())
@@ -161,6 +213,10 @@ void PropertiesPanel::setupUI()
             .arg(Theme::hex(tc.textSecondary), QString::number(m.radiusSm)));
     toolbarLayout->addWidget(m_typeLabel);
     toolbarLayout->addStretch();
+    toolbar->setStyleSheet(toolbar->styleSheet()
+        + inspectorStyle("QWidget", "background: #1e1e1e; border-color: #303030;"));
+    m_headerLabel->setStyleSheet(m_headerLabel->styleSheet()
+        + inspectorStyle("QLabel", "font-size: 12px; font-weight: 400; color: #c4c4c4;"));
     mainLayout->addWidget(toolbar);
 
     // ── Search / filter bar (26px) ──────────────────────────────────────
@@ -186,6 +242,11 @@ void PropertiesPanel::setupUI()
                  Theme::hex(tc.controlBorder),
                  QString::number(m.radiusSm),
                  Theme::hex(tc.accent)));
+    filterBar->setStyleSheet(filterBar->styleSheet()
+        + inspectorStyle("QWidget", "background: #1e1e1e; border-color: #303030;"));
+    m_searchField->setStyleSheet(m_searchField->styleSheet()
+        + inspectorStyle("QLineEdit", "background: #161616; border-color: #393939; color: #bcbcbc;")
+        + inspectorStyle("QLineEdit:focus", "border-color: #249aff;"));
     filterLayout->addWidget(m_searchField, 1);
 
     m_searchDebounce = new QTimer(this);
@@ -228,6 +289,12 @@ void PropertiesPanel::setupUI()
     m_scrollContainer->setStyleSheet(
         QStringLiteral("QDoubleSpinBox:hover, QComboBox:hover, QCheckBox:hover { background: %1; }")
             .arg(Theme::hex(tc.controlBgHover)));
+    m_scrollArea->setStyleSheet(m_scrollArea->styleSheet()
+        + inspectorStyle("QScrollArea", "background: #1e1e1e;"));
+    m_scrollContainer->setObjectName(QStringLiteral("InspectorProperties"));
+    m_scrollContainer->setStyleSheet(m_scrollContainer->styleSheet()
+        + inspectorStyle("#InspectorProperties", "background: #1e1e1e;")
+        + inspectorStyle("QComboBox", "color: #bcbcbc; font-size: 12px; background: #272727; border-color: #383838;"));
     auto* containerLayout = new QVBoxLayout(m_scrollContainer);
     containerLayout->setContentsMargins(0, 0, 0, 0);
     containerLayout->setSpacing(0);
@@ -272,7 +339,8 @@ void PropertiesPanel::setupUI()
     m_emptyLabel->setAlignment(Qt::AlignCenter);
     m_emptyLabel->setStyleSheet(
         QString("QLabel { color: %1; font-size: 13px; background: %2; border: none; }")
-            .arg(Theme::hex(tc.textTertiary), Theme::hex(tc.surface0)));
+            .arg(Theme::hex(tc.textTertiary), Theme::hex(tc.surface0))
+        + inspectorStyle("QLabel", "color: #999999; background: #1e1e1e; font-size: 12px;"));
     mainLayout->addWidget(m_emptyLabel, 1);
 
     // ── Status bar (22px) ───────────────────────────────────────────────
@@ -289,6 +357,10 @@ void PropertiesPanel::setupUI()
     m_statusLabel->setStyleSheet(
         QStringLiteral("QLabel { color: %1; font-size: 12px; background: transparent; border: none; }")
             .arg(Theme::hex(tc.textSecondary)));
+    statusBar->setStyleSheet(statusBar->styleSheet()
+        + inspectorStyle("QWidget", "background: #1e1e1e; border-color: #303030;"));
+    m_statusLabel->setStyleSheet(m_statusLabel->styleSheet()
+        + inspectorStyle("QLabel", "font-size: 11px; color: #969696;"));
     statusLayout->addWidget(m_statusLabel);
     statusLayout->addStretch();
     mainLayout->addWidget(statusBar);
@@ -350,7 +422,8 @@ void PropertiesPanel::setupTransformSection(QWidget* container)
         lbl->setFixedWidth(14);
         lbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         lbl->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 11px; font-weight: bold; }")
-            .arg(Theme::hex(Theme::colors().textTertiary)));
+            .arg(Theme::hex(Theme::colors().textTertiary))
+            + inspectorStyle("QLabel", "font-weight: 400;"));
         return lbl;
     };
 
@@ -364,7 +437,8 @@ void PropertiesPanel::setupTransformSection(QWidget* container)
     // ── Position ────────────────────────────────────────────────────
     auto* posLabel = new QLabel("Position", m_transformSection);
     posLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textPrimary)));
+        .arg(Theme::hex(Theme::colors().textPrimary))
+        + inspectorStyle("QLabel", "font-size: 12px; font-weight: 400;"));
     m_posXSpin = createScrubby(-1000000.0, 1000000.0, 1.0, 1);
     m_posXSpin->setToolTip(tr("Horizontal position in pixels"));
     m_posYSpin = createScrubby(-1000000.0, 1000000.0, 1.0, 1);
@@ -381,7 +455,8 @@ void PropertiesPanel::setupTransformSection(QWidget* container)
     // ── Scale ───────────────────────────────────────────────────────
     auto* scaleLabel = new QLabel("Scale", m_transformSection);
     scaleLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textPrimary)));
+        .arg(Theme::hex(Theme::colors().textPrimary))
+        + inspectorStyle("QLabel", "font-size: 12px; font-weight: 400;"));
     m_scaleXSpin = createScrubby(-1000.0, 1000.0, 0.1, 1);
     m_scaleXSpin->setToolTip(tr("Horizontal scale percentage (negative = flip horizontally)"));
     m_scaleYSpin = createScrubby(-1000.0, 1000.0, 0.1, 1);
@@ -407,7 +482,8 @@ void PropertiesPanel::setupTransformSection(QWidget* container)
     // ── Rotation ────────────────────────────────────────────────────
     auto* rotLabel = new QLabel("Rotation", m_transformSection);
     rotLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textPrimary)));
+        .arg(Theme::hex(Theme::colors().textPrimary))
+        + inspectorStyle("QLabel", "font-size: 12px; font-weight: 400;"));
     m_rotationSpin = createScrubby(-3600.0, 3600.0, 0.1, 1, QStringLiteral("\u00B0"));
     m_rotationSpin->setToolTip(tr("Rotation in degrees"));
     grid->addWidget(rotLabel,        row, 0);
@@ -419,7 +495,8 @@ void PropertiesPanel::setupTransformSection(QWidget* container)
     // ── Opacity ─────────────────────────────────────────────────────
     auto* opLabel = new QLabel("Opacity", m_transformSection);
     opLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textPrimary)));
+        .arg(Theme::hex(Theme::colors().textPrimary))
+        + inspectorStyle("QLabel", "font-size: 12px; font-weight: 400;"));
     m_opacitySpin = createScrubby(0.0, 100.0, 0.1, 1, "%");
     m_opacitySpin->setToolTip(tr("Clip opacity percentage"));
     grid->addWidget(opLabel,        row, 0);
@@ -431,7 +508,8 @@ void PropertiesPanel::setupTransformSection(QWidget* container)
     // ── Crop ────────────────────────────────────────────────────────
     auto* cropLabel = new QLabel("Crop", m_transformSection);
     cropLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textPrimary)));
+        .arg(Theme::hex(Theme::colors().textPrimary))
+        + inspectorStyle("QLabel", "font-size: 12px; font-weight: 400;"));
     grid->addWidget(cropLabel, row, 0);
     ++row;
 
@@ -440,14 +518,16 @@ void PropertiesPanel::setupTransformSection(QWidget* container)
     cropLLabel->setFixedWidth(14);
     cropLLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     cropLLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 11px; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textTertiary)));
+        .arg(Theme::hex(Theme::colors().textTertiary))
+        + inspectorStyle("QLabel", "font-weight: 400;"));
     m_tfCropLeftSpin = createScrubby(0.0, 100.0, 0.5, 1, "%");
     m_tfCropLeftSpin->setToolTip(tr("Crop from the left edge (%)"));
     auto* cropRLabel = new QLabel("R", m_transformSection);
     cropRLabel->setFixedWidth(14);
     cropRLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     cropRLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 11px; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textTertiary)));
+        .arg(Theme::hex(Theme::colors().textTertiary))
+        + inspectorStyle("QLabel", "font-weight: 400;"));
     m_tfCropRightSpin = createScrubby(0.0, 100.0, 0.5, 1, "%");
     m_tfCropRightSpin->setToolTip(tr("Crop from the right edge (%)"));
     grid->addWidget(cropLLabel,         row, 1);
@@ -461,14 +541,16 @@ void PropertiesPanel::setupTransformSection(QWidget* container)
     cropTLabel->setFixedWidth(14);
     cropTLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     cropTLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 11px; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textTertiary)));
+        .arg(Theme::hex(Theme::colors().textTertiary))
+        + inspectorStyle("QLabel", "font-weight: 400;"));
     m_tfCropTopSpin = createScrubby(0.0, 100.0, 0.5, 1, "%");
     m_tfCropTopSpin->setToolTip(tr("Crop from the top edge (%)"));
     auto* cropBLabel = new QLabel("B", m_transformSection);
     cropBLabel->setFixedWidth(14);
     cropBLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     cropBLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 11px; font-weight: bold; }")
-        .arg(Theme::hex(Theme::colors().textTertiary)));
+        .arg(Theme::hex(Theme::colors().textTertiary))
+        + inspectorStyle("QLabel", "font-weight: 400;"));
     m_tfCropBottomSpin = createScrubby(0.0, 100.0, 0.5, 1, "%");
     m_tfCropBottomSpin->setToolTip(tr("Crop from the bottom edge (%)"));
     grid->addWidget(cropTLabel,          row, 1);

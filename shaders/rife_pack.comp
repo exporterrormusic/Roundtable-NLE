@@ -1,0 +1,125 @@
+#version 450
+// RIFE optical flow: build one IFBlock's input at block resolution
+// (padded size / scale), as fp16 channel pairs.
+//
+// mode 0 (first block): img0.rgb, img1.rgb, f0, f1, t            (15 + 1 pad)
+// mode 1:               warp(img0), warp(img1), warp(f0), warp(f1), t,
+//                       mask, flow / scale                        (20)
+//
+// The full-resolution values are bilinearly downsampled exactly as
+// F.interpolate(scale_factor = 1/scale, align_corners = False) does, and the
+// warps match grid_sample(bilinear, border, align_corners = True).
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 1) buffer Arena { uint arena[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint outOff;
+    uint img0Off;
+    uint img1Off;
+    uint f0Off;
+    uint f1Off;
+    uint flowOff;
+    uint maskOff;
+    int  padW;
+    int  padH;
+    int  scale;
+    int  mode;
+    float t;
+} pc;
+
+uint plane;
+
+vec4 fetch4(uint off, int x, int y)
+{
+    uint i = uint(y * pc.padW + x);
+    return vec4(unpackHalf2x16(arena[off + i]),
+                unpackHalf2x16(arena[off + plane + i]));
+}
+
+vec4 warp4(uint off, vec2 pos)
+{
+    pos = clamp(pos, vec2(0.0), vec2(pc.padW - 1, pc.padH - 1));
+    ivec2 p0 = ivec2(floor(pos));
+    vec2 f = pos - vec2(p0);
+    ivec2 p1 = min(p0 + 1, ivec2(pc.padW - 1, pc.padH - 1));
+    vec4 v00 = fetch4(off, p0.x, p0.y);
+    vec4 v10 = fetch4(off, p1.x, p0.y);
+    vec4 v01 = fetch4(off, p0.x, p1.y);
+    vec4 v11 = fetch4(off, p1.x, p1.y);
+    return (v00 * (1.0 - f.x) + v10 * f.x) * (1.0 - f.y) +
+           (v01 * (1.0 - f.x) + v11 * f.x) * f.y;
+}
+
+float flowAt(uint c, uint i)
+{
+    return uintBitsToFloat(arena[pc.flowOff + c * plane + i]);
+}
+
+void main()
+{
+    plane = uint(pc.padW * pc.padH);
+    int bw = pc.padW / pc.scale;
+    int bh = pc.padH / pc.scale;
+    ivec2 d = ivec2(gl_GlobalInvocationID.xy);
+    if (d.x >= bw || d.y >= bh) return;
+
+    float s = float(pc.scale);
+    float sx = max((float(d.x) + 0.5) * s - 0.5, 0.0);
+    float sy = max((float(d.y) + 0.5) * s - 0.5, 0.0);
+    int x0 = int(sx);
+    int y0 = int(sy);
+    int x1 = x0 + (x0 < pc.padW - 1 ? 1 : 0);
+    int y1 = y0 + (y0 < pc.padH - 1 ? 1 : 0);
+    float lx = sx - float(x0);
+    float ly = sy - float(y0);
+
+    vec4 i0 = vec4(0.0), i1 = vec4(0.0), g0 = vec4(0.0), g1 = vec4(0.0);
+    vec4 fl = vec4(0.0);
+    float mk = 0.0;
+    for (int ty = 0; ty < 2; ++ty) {
+        float wy = ty == 0 ? 1.0 - ly : ly;
+        for (int tx = 0; tx < 2; ++tx) {
+            float wx = tx == 0 ? 1.0 - lx : lx;
+            float w = wx * wy;
+            if (w == 0.0) continue;
+            int qx = tx == 0 ? x0 : x1;
+            int qy = ty == 0 ? y0 : y1;
+            if (pc.mode == 0) {
+                i0 += w * fetch4(pc.img0Off, qx, qy);
+                i1 += w * fetch4(pc.img1Off, qx, qy);
+                g0 += w * fetch4(pc.f0Off, qx, qy);
+                g1 += w * fetch4(pc.f1Off, qx, qy);
+            } else {
+                uint i = uint(qy * pc.padW + qx);
+                vec4 f = vec4(flowAt(0u, i), flowAt(1u, i),
+                              flowAt(2u, i), flowAt(3u, i));
+                vec2 q = vec2(qx, qy);
+                i0 += w * warp4(pc.img0Off, q + f.xy);
+                i1 += w * warp4(pc.img1Off, q + f.zw);
+                g0 += w * warp4(pc.f0Off, q + f.xy);
+                g1 += w * warp4(pc.f1Off, q + f.zw);
+                fl += w * f;
+                mk += w * uintBitsToFloat(arena[pc.maskOff + i]);
+            }
+        }
+    }
+
+    float v[20];
+    v[0] = i0.x; v[1] = i0.y; v[2] = i0.z;
+    v[3] = i1.x; v[4] = i1.y; v[5] = i1.z;
+    v[6] = g0.x; v[7] = g0.y; v[8] = g0.z; v[9] = g0.w;
+    v[10] = g1.x; v[11] = g1.y; v[12] = g1.z; v[13] = g1.w;
+    v[14] = pc.t;
+    v[15] = mk;
+    fl /= s;
+    v[16] = fl.x; v[17] = fl.y; v[18] = fl.z; v[19] = fl.w;
+
+    int planes = pc.mode == 0 ? 8 : 10;
+    uint bplane = uint(bw * bh);
+    uint pix = uint(d.y * bw + d.x);
+    for (int j = 0; j < planes; ++j)
+        arena[pc.outOff + uint(j) * bplane + pix] =
+            packHalf2x16(vec2(v[j * 2], v[j * 2 + 1]));
+}

@@ -90,13 +90,20 @@ bool VideoDecoder::seek(double timeSeconds, SeekMode mode)
         mode == SeekMode::ForwardToKeyframe && !m_draining;
     if (!seekDemuxer(timeSeconds, /*flushDecoder=*/!keepDecoder)) return false;
     if (mode == SeekMode::Precise || mode == SeekMode::ForwardToKeyframe) {
+        // A decoder that was not flushed still holds the pictures from before
+        // the jump. Landing on a keyframe shown AFTER the target (see below)
+        // it would predict the target from one of those and return a picture
+        // that looks valid. A flushed decoder drops such pictures instead.
+        bool landedPast = keepDecoder && nextPictureIsPast(timeSeconds);
         // Open GOP: B-frames shown just before a keyframe are coded after
         // it, so the keyframe's DECODE time precedes them and a backward
         // seek can pick a keyframe that is SHOWN after the target (target
         // 44, keyframe 45). If decoding starts past the target, seek
         // further back and decode forward again.
         for (double backoff = 1.0;
-             decodeForwardTo(timeSeconds) && backoff <= 16.0; backoff *= 2.0) {
+             (landedPast || decodeForwardTo(timeSeconds)) && backoff <= 16.0;
+             backoff *= 2.0) {
+            landedPast = false;
             const double from = std::max(0.0, timeSeconds - backoff);
             if (!seekDemuxer(from)) return false;
             if (from <= 0.0) {
@@ -108,6 +115,22 @@ bool VideoDecoder::seek(double timeSeconds, SeekMode mode)
 
     m_currentFrame = secondsToFrame(timeSeconds);
     return true;
+}
+
+bool VideoDecoder::nextPictureIsPast(double timeSeconds)
+{
+    const double fps = m_info.fps > 0.0 ? m_info.fps : 30.0;
+    while (!m_hasHeldPacket) {
+        if (av_read_frame(m_fmtCtx, m_packet) < 0) return false;
+        if (m_packet->stream_index != m_info.videoStreamIndex) {
+            av_packet_unref(m_packet);
+            continue;
+        }
+        av_packet_move_ref(m_heldPacket, m_packet);   // sent first, later
+        m_hasHeldPacket = true;
+    }
+    return m_heldPacket->pts != AV_NOPTS_VALUE &&
+           ptsToSeconds(m_heldPacket->pts) >= timeSeconds + 0.5 / fps;
 }
 
 bool VideoDecoder::decodeForwardTo(double timeSeconds)

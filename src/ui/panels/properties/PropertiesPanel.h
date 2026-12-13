@@ -305,6 +305,10 @@ private:
     [[nodiscard]] bool canMutateBoundClip() noexcept;
     [[nodiscard]] bool resolveBoundClip() noexcept;
     void setupUI();
+    void changeEvent(QEvent* event) override;
+    void syncInspectorAppearance();
+    void setTypeBadgeColor(const QColor& color, int lighter = 180, int darker = 200);
+    bool m_compactInspector{false};
     void setupIdentitySection(QWidget* container);
     void setupTransformSection(QWidget* container);
     void setupCharacterSection(QWidget* container);
@@ -453,11 +457,24 @@ private:
     void rebuildGfxFontStyleCombo(const QString& family);
     void previewGfxFontFamily(const QString& family);
     void endGfxFontPreview();
-    // Undo for the Graphic section: snapshot the text layer when an edit
-    // starts (first live change), push ONE restore command when the control
-    // commits — one history step per finished gesture.
+    // Undo for the Graphic section: snapshot the target text layers when an
+    // edit starts (first live change), push ONE restore command when the
+    // control commits — one history step per finished gesture, however many
+    // text clips it touched.
     void beginGfxLayerEdit();
     void commitGfxLayerEdit(const char* description);
+    /// A text layer a Graphic-section change applies to, with its clip's id.
+    struct GfxTarget { uint64_t clipId; TextLayer* layer; };
+    /// Every layer a Graphic-section change applies to: the active text
+    /// object of the bound clip, or, with several text clips selected, every
+    /// text object of every selected (unlocked) graphic clip. The first entry
+    /// is the one the section shows.
+    [[nodiscard]] std::vector<GfxTarget> gfxEditTargets() const;
+    /// True while several text clips are selected (edits go to all of them).
+    [[nodiscard]] bool gfxMultiEdit() const noexcept { return m_gfxMultiClipIds.size() > 1; }
+    /// Re-read the Graphic section after an undo/redo without clobbering the
+    /// multi-selection header.
+    void repopulateGraphicSection();
     /// Undo record for a layer just added at `index` (keeps its id on redo).
     void pushGfxLayerAddedCommand(const char* description, GraphicClip* gc,
                                   size_t index, uint64_t layerId);
@@ -621,9 +638,16 @@ private:
     QLineEdit*      m_gfxTextEdit{nullptr};
     FontFamilyCombo* m_gfxFontFamilyCombo{nullptr};
     QComboBox*      m_gfxFontStyleCombo{nullptr};
-    std::shared_ptr<GraphicLayer> m_gfxEditBaseline;   // state before the open edit
-    uint64_t        m_gfxEditBaselineClipId{0};
-    uint64_t        m_gfxEditBaselineLayerId{0};
+    /// State of each target layer before the open edit (empty = no edit open).
+    struct GfxBaseline {
+        uint64_t clipId{0};
+        uint64_t layerId{0};
+        std::shared_ptr<GraphicLayer> state;
+    };
+    std::vector<GfxBaseline> m_gfxEditBaselines;
+    /// Graphic clips of a multi-selection whose text edits apply together
+    /// (representative first); empty for a single clip.
+    std::vector<uint64_t> m_gfxMultiClipIds;
     bool            m_gfxFontPreviewActive{false};
     ScrubbySpinBox* m_gfxFontSizeSpin{nullptr};
     ScrubbySpinBox* m_gfxFontWeightSpin{nullptr};

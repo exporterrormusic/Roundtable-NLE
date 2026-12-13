@@ -11,6 +11,7 @@
 #include <QGraphicsOpacityEffect>
 #include <QHeaderView>
 #include <QComboBox>
+#include <QDir>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScrollBar>
@@ -33,7 +34,7 @@ QWidget* createProjectThumb(const ProjectInfo& info, QWidget* parent,
 
 void ProjectPanel::rebuildTable()
 {
-    QString prevSelected = selectedProjectName();
+    const QString prevSelected = selectedProjectFilePath();
     int prevScroll = m_projectTable->verticalScrollBar()
                          ? m_projectTable->verticalScrollBar()->value()
                          : 0;
@@ -89,6 +90,9 @@ void ProjectPanel::rebuildTable()
         nameItem->setData(Qt::UserRole, info.name);
         nameItem->setData(Qt::UserRole + 1, info.filePath);
         nameItem->setData(Qt::UserRole + 2, info.show);
+        nameItem->setData(Qt::UserRole + 3, info.isExternal);
+        nameItem->setData(Qt::UserRole + 4, info.isFlat);
+        nameItem->setToolTip(QDir::toNativeSeparators(info.filePath));
         QFont nameFont(t.fontFamily, 26,
                        info.isCurrent ? t.weightBold : t.weightSemiBold);
         nameItem->setFont(nameFont);
@@ -133,7 +137,7 @@ void ProjectPanel::rebuildTable()
             }
         }
 
-        if (!prevSelected.isEmpty() && info.name == prevSelected)
+        if (!prevSelected.isEmpty() && info.filePath == prevSelected)
             m_projectTable->selectRow(row);
     }
 
@@ -154,6 +158,14 @@ QString ProjectPanel::selectedProjectName() const
     return nameItem ? nameItem->data(Qt::UserRole).toString() : QString();
 }
 
+QString ProjectPanel::selectedProjectFilePath() const
+{
+    const auto items = m_projectTable->selectedItems();
+    if (items.isEmpty()) return {};
+    const auto* item = m_projectTable->item(items.first()->row(), 1);
+    return item ? item->data(Qt::UserRole + 1).toString() : QString();
+}
+
 // =============================================================================
 // Action button state
 // =============================================================================
@@ -161,6 +173,10 @@ QString ProjectPanel::selectedProjectName() const
 void ProjectPanel::updateActionButtons()
 {
     bool hasSelection = !selectedProjectName().isEmpty();
+    const auto* selected = hasSelection
+        ? m_projectTable->item(m_projectTable->selectedItems().first()->row(), 1) : nullptr;
+    m_deleteActionBtn->setText(selected && selected->data(Qt::UserRole + 3).toBool()
+                                   ? tr("Remove from List") : tr("Move to Recovery"));
     m_openActionBtn->setEnabled(hasSelection);
     m_dupeActionBtn->setEnabled(hasSelection);
     m_renameActionBtn->setEnabled(hasSelection);

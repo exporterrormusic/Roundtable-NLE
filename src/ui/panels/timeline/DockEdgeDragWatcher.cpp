@@ -6,7 +6,7 @@
  */
 
 #include "panels/timeline/DockBehavior.h"
-#include "panels/timeline/TimelineWorkspace.h"
+
 
 #include "widgets/DockTitleBar.h"
 
@@ -16,20 +16,10 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
-#include <QMenu>
-#include <QPointer>
-#include <QSet>
 #include <QApplication>
-#include <QPainter>
+#include <QKeyEvent>
 #include <QMouseEvent>
-#include <QCoreApplication>
 #include <QCursor>
-#include <QWidget>
-#include <QWindow>
-#include <QBoxLayout>
-
-#include <spdlog/spdlog.h>
-
 #include <algorithm>
 #include <climits>
 
@@ -51,152 +41,137 @@ DockEdgeDragWatcher::DockEdgeDragWatcher(QMainWindow* host, QSplitter* edgeSplit
 void DockEdgeDragWatcher::beginExternalDrag(QDockWidget* dock)
 {
     if (!dock) return;
+    if (m_draggedDock || m_committing) endTracking();
     m_draggedDock = dock;
+    m_allowedAreas = dock->allowedAreas();
     m_dragConfirmed = true;
-    m_initialCursorPos = QCursor::pos();
+    m_externalDrag = true;
     m_dragOffset = dock->pos() - QCursor::pos();
     dock->setAllowedAreas(Qt::NoDockWidgetArea);
-    if (!m_pollTimer->isActive())
-        m_pollTimer->start();
+    m_pollTimer->start();
 }
 
-bool DockEdgeDragWatcher::eventFilter(QObject* /*watched*/, QEvent* event)
+bool DockEdgeDragWatcher::eventFilter(QObject* watched, QEvent* event)
 {
     switch (event->type()) {
     case QEvent::MouseButtonPress: {
         auto* me = static_cast<QMouseEvent*>(event);
-        if (me->button() == Qt::LeftButton && !m_pollTimer->isActive()) {
-            m_dragConfirmed = false;
-            m_initialCursorPos = QCursor::pos();
-            m_draggedDock = nullptr;
-            m_pressTargetDock = nullptr;
-            QWidget* w = QApplication::widgetAt(QCursor::pos());
-            bool onDragHandle = false;
-            QDockWidget* targetDock = nullptr;
-            {
-                QWidget* check = w;
-                while (check) {
-                    if (qobject_cast<rt::DockTitleBar*>(check) ||
-                        qobject_cast<QTabBar*>(check))
-                        onDragHandle = true;
-                    if (auto* dock = qobject_cast<QDockWidget*>(check)) {
-                        targetDock = dock;
-                        break;
-                    }
-                    check = check->parentWidget();
-                }
-            }
-            if (onDragHandle && targetDock) {
-                m_pressTargetDock = targetDock;
-                m_pollTimer->start();
-            }
-        }
+        if (me->button() != Qt::LeftButton || m_pollTimer->isActive()) break;
+        // Only an actual dock title press propagated to QDockWidget starts
+        // native dragging. Document tabs and controls in the panel do not.
+        auto* dock = qobject_cast<QDockWidget*>(watched);
+        if (!dock || !qobject_cast<rt::DockTitleBar*>(dock->titleBarWidget()) ||
+            !dock->titleBarWidget()->geometry().contains(me->position().toPoint())) break;
+        QWidget* owner = dock;
+        while (owner && owner != m_splitter) owner = owner->parentWidget();
+        if (!owner) break;
+        if (m_committing) endTracking();
+        m_initialCursorPos = me->globalPosition().toPoint();
+        m_draggedDock = dock;
+        m_allowedAreas = dock->allowedAreas();
+        m_pollTimer->start();
         break;
     }
     case QEvent::MouseButtonRelease: {
         auto* me = static_cast<QMouseEvent*>(event);
-        if (me->button() != Qt::LeftButton) break;
-        if (m_dragConfirmed && m_draggedDock)
-            updateEdgeHighlight();
-        if (m_innerTarget && m_draggedDock && m_dragConfirmed)
-            commitInnerDrop();
-        else if (m_activeEdge != Edge::None && m_draggedDock && m_dragConfirmed)
-            commitEdgeDrop();
-        else
-            endTracking();
+        if (me->button() == Qt::LeftButton && m_pollTimer->isActive())
+            finishDrag(me->globalPosition().toPoint());
         break;
     }
+    case QEvent::ApplicationDeactivate:
+        if (m_pollTimer->isActive() || m_committing) cancelTracking();
+        break;
+    case QEvent::KeyPress:
+        if (static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape &&
+            (m_pollTimer->isActive() || m_committing)) cancelTracking();
+        break;
     default:
         break;
     }
     return false;
 }
 
-void DockEdgeDragWatcher::setEdge(Edge edge, QRect zone)
+void DockEdgeDragWatcher::cancelTracking()
 {
-    if (edge == Edge::None) {
-        m_activeEdge = Edge::None;
-        if (m_overlay) m_overlay->hideOverlay();
-        return;
-    }
-    m_activeEdge = edge;
-    if (m_overlay) {
-        QPoint globalTL = m_splitter->mapToGlobal(zone.topLeft());
-        m_overlay->setGeometry(QRect(globalTL, zone.size()));
-        m_overlay->show();
-        m_overlay->raise();
-        m_overlay->update();
-    }
+    endTracking();
+    for (auto* guard : m_splitter->findChildren<EdgeColumnGuard*>())
+        guard->cancelPending();
+    emit trackingCancelled();
 }
 
 void DockEdgeDragWatcher::endTracking()
 {
+    ++m_generation;
     m_pollTimer->stop();
     m_overlay->hideOverlay();
+    const auto dock = m_draggedDock;
     m_activeEdge = Edge::None;
     m_dropMode = DropMode::None;
     m_dropTarget = nullptr;
-    m_innerTarget = nullptr;
-    m_innerMode = DropMode::None;
     m_draggedDock = nullptr;
-    m_pressTargetDock = nullptr;
     m_dragConfirmed = false;
-    m_initialCursorPos = QPoint();
-    m_dragOffset = QPoint();
+    m_externalDrag = false;
     m_committing = false;
+    if (dock) {
+        dock->setProperty("_rt_edgeDrop", QVariant());
+        if (dock->allowedAreas() != m_allowedAreas)
+            dock->setAllowedAreas(m_allowedAreas);
+    }
 }
 
 void DockEdgeDragWatcher::poll()
 {
+    const QPoint cursor = QCursor::pos();
     if (!(QApplication::mouseButtons() & Qt::LeftButton)) {
-        if (m_dragConfirmed && m_draggedDock)
-            updateEdgeHighlight();
-        if (m_innerTarget && m_draggedDock && m_dragConfirmed)
-            commitInnerDrop();
-        else if (m_activeEdge != Edge::None && m_draggedDock && m_dragConfirmed)
-            commitEdgeDrop();
-        else
-            endTracking();
+        finishDrag(cursor);
         return;
     }
-    QDockWidget* dock = findDraggedDock();
-    if (!dock) dock = m_pressTargetDock;
-    if (!dock && m_draggedDock) dock = m_draggedDock;
-    if (!dock) {
-        if (m_activeEdge != Edge::None) setEdge(Edge::None);
-        clearInner();
-        m_dragConfirmed = false;
-        return;
+    // Keep the drag bound to the pressed dock even if another floating
+    // window intersects the pointer. Qt moves native title drags itself.
+    if (!m_draggedDock) { endTracking(); return; }
+    if (m_externalDrag && m_draggedDock->isFloating()) {
+        const QPoint pos = cursor + m_dragOffset;
+        if (m_draggedDock->pos() != pos) m_draggedDock->move(pos);
     }
-    m_draggedDock = dock;
-    if (m_draggedDock && m_draggedDock->isFloating() && !m_dragOffset.isNull())
-        m_draggedDock->move(QCursor::pos() + m_dragOffset);
-    if (!m_initialCursorPos.isNull()) {
-        if ((QCursor::pos() - m_initialCursorPos).manhattanLength() > 30)
-            m_dragConfirmed = true;
-    }
-    if (m_dragConfirmed)
-        updateEdgeHighlight();
-    else
-        setEdge(Edge::None);
+    if (!m_dragConfirmed && m_draggedDock->isFloating() &&
+        (cursor - m_initialCursorPos).manhattanLength() > 30)
+        m_dragConfirmed = true;
+    if (m_dragConfirmed) updateEdgeHighlight(cursor);
 }
 
-QDockWidget* DockEdgeDragWatcher::findDraggedDock() const
+void DockEdgeDragWatcher::finishDrag(QPoint globalPos)
 {
-    QPoint cursor = QCursor::pos();
-    QWidget* hostWindow = m_host->window();
-    for (auto* w : QApplication::topLevelWidgets()) {
-        if (!w->isVisible()) continue;
-        if (w == hostWindow || w == m_host) continue;
-        QRect geom = w->frameGeometry();
-        if (!geom.adjusted(-40, -40, 40, 40).contains(cursor)) continue;
-        if (auto* dock = qobject_cast<QDockWidget*>(w)) return dock;
-        if (auto* mw = qobject_cast<QMainWindow*>(w)) {
-            auto docks = mw->findChildren<QDockWidget*>();
-            if (!docks.isEmpty()) return docks.first();
-        }
-    }
-    return nullptr;
+    if (m_committing) return;
+    if (!m_draggedDock || !m_dragConfirmed) { endTracking(); return; }
+    updateEdgeHighlight(globalPos);
+    if (m_dropMode == DropMode::None) { endTracking(); return; }
+
+    m_pollTimer->stop();
+    m_overlay->hideOverlay();
+    m_committing = true;
+    m_draggedDock->setProperty("_rt_edgeDrop", true);
+    // Defer until Qt has finished its native mouse release. A workspace
+    // switch or a new drag may invalidate this result before delivery.
+    QTimer::singleShot(0, this, [this, generation = m_generation] {
+        if (generation == m_generation && m_committing) commitDrop();
+    });
+}
+
+void DockEdgeDragWatcher::commitDrop()
+{
+    const auto dock = m_draggedDock;
+    const auto target = m_dropTarget;
+    const auto mode = m_dropMode;
+    const auto edge = m_activeEdge;
+    const int previewWidth = m_previewWidth;
+    endTracking();
+    if (!dock || !m_host || (mode != DropMode::NewColumn && mode != DropMode::EmptyColumn && !target))
+        return;
+    if (target && (target == dock || target->isFloating() || !target->isVisible())) return;
+    if (edge == Edge::None)
+        commitInnerDrop(dock, target, mode);
+    else
+        commitEdgeDrop(dock, target, mode, edge == Edge::Left, previewWidth);
 }
 
 QMainWindow* DockEdgeDragWatcher::findEdgeColumn(bool isLeft) const
@@ -213,17 +188,16 @@ QMainWindow* DockEdgeDragWatcher::findEdgeColumn(bool isLeft) const
     return nullptr;
 }
 
-QRect DockEdgeDragWatcher::computeColumnDropZone(QMainWindow* edgeCol, bool /*isLeft*/)
+QRect DockEdgeDragWatcher::computeColumnDropZone(QMainWindow* edgeCol, QPoint globalCursor)
 {
-    QPoint globalCursor = QCursor::pos();
     QRect colGeoInSplitter = edgeCol->geometry();
     QList<QDockWidget*> docks;
     for (auto* d : edgeCol->findChildren<QDockWidget*>()) {
-        if (!d->isFloating() && d != m_draggedDock)
+        if (!d->isFloating() && d->isVisible() && d != m_draggedDock)
             docks.append(d);
     }
     if (docks.isEmpty()) {
-        m_dropMode = DropMode::TabWith;
+        m_dropMode = DropMode::EmptyColumn;
         m_dropTarget = nullptr;
         return colGeoInSplitter;
     }
@@ -274,87 +248,56 @@ QRect DockEdgeDragWatcher::computeColumnDropZone(QMainWindow* edgeCol, bool /*is
     }
 }
 
-void DockEdgeDragWatcher::updateEdgeHighlight()
+void DockEdgeDragWatcher::updateEdgeHighlight(QPoint globalPos)
 {
-    QPoint cursor = m_splitter->mapFromGlobal(QCursor::pos());
-    QRect splitterRect = m_splitter->rect();
-    if (cursor.y() < -20 || cursor.y() > splitterRect.height() + 20) {
-        setEdge(Edge::None);
-        return;
-    }
-    int kEdgeTrigger = std::max(48, splitterRect.width() / 30);
-    static constexpr int kNewColStrip = 40;
-    int h = splitterRect.height();
-    int hostIndex = m_splitter->indexOf(m_host);
-    bool leftExisting  = (hostIndex > 0);
-    bool rightExisting = (hostIndex >= 0 && hostIndex < m_splitter->count() - 1);
-    int leftTrigger  = kEdgeTrigger;
-    int rightTrigger = splitterRect.width() - kEdgeTrigger;
-    if (leftExisting) {
-        QWidget* leftCol = m_splitter->widget(0);
-        leftTrigger = leftCol->geometry().right() + 1;
-    }
-    if (rightExisting) {
-        QWidget* rightCol = m_splitter->widget(m_splitter->count() - 1);
-        rightTrigger = rightCol->geometry().left();
-    }
-    auto previewWidth = [&](bool isLeft) -> int {
-        if (isLeft && leftExisting) return std::max(200, m_splitter->widget(0)->width());
-        if (!isLeft && rightExisting) return std::max(200, m_splitter->widget(m_splitter->count() - 1)->width());
-        return std::max(200, splitterRect.width() / 5);
-    };
-    if (cursor.x() >= 0 && cursor.x() < leftTrigger) {
-        QMainWindow* edgeCol = leftExisting ? findEdgeColumn(true) : nullptr;
-        int pw = previewWidth(true);
-        m_previewWidth = pw;
-        if (edgeCol && cursor.x() < kNewColStrip) {
-            m_dropMode = DropMode::NewColumn;
-            m_dropTarget = nullptr;
-            setEdge(Edge::Left, QRect(0, 0, pw, h));
-        } else if (edgeCol) {
-            QRect zone = computeColumnDropZone(edgeCol, true);
-            setEdge(Edge::Left, zone);
-        } else {
-            m_dropMode = DropMode::NewColumn;
-            m_dropTarget = nullptr;
-            setEdge(Edge::Left, QRect(0, 0, pw, h));
-        }
-    } else if (cursor.x() >= rightTrigger && cursor.x() <= splitterRect.width()) {
-        QMainWindow* edgeCol = rightExisting ? findEdgeColumn(false) : nullptr;
-        int pw = previewWidth(false);
-        m_previewWidth = pw;
-        if (edgeCol && cursor.x() >= splitterRect.width() - kNewColStrip) {
-            m_dropMode = DropMode::NewColumn;
-            m_dropTarget = nullptr;
-            setEdge(Edge::Right, QRect(splitterRect.width() - pw, 0, pw, h));
-        } else if (edgeCol) {
-            QRect zone = computeColumnDropZone(edgeCol, false);
-            setEdge(Edge::Right, zone);
-        } else {
-            m_dropMode = DropMode::NewColumn;
-            m_dropTarget = nullptr;
-            setEdge(Edge::Right, QRect(splitterRect.width() - pw, 0, pw, h));
-        }
-    } else {
-        setEdge(Edge::None);
-        updateInnerHighlight();
-    }
-}
+    // Resolve exactly one destination before changing the overlay. Hiding
+    // on every inner hover would unmap and show its native window each poll.
+    m_activeEdge = Edge::None;
+    m_dropTarget = nullptr;
+    m_dropMode = DropMode::None;
+    const QPoint cursor = m_splitter->mapFromGlobal(globalPos);
+    const QRect bounds = m_splitter->rect();
+    QRect zone;
+    if (bounds.adjusted(0, -20, 0, 20).contains(cursor)) {
+        auto* left = findEdgeColumn(true);
+        auto* right = findEdgeColumn(false);
+        const int trigger = std::max(48, bounds.width() / 30);
+        if (cursor.x() < (left ? left->geometry().right() + 1 : trigger))
+            m_activeEdge = Edge::Left;
+        else if (cursor.x() >= (right ? right->geometry().left() : bounds.width() - trigger))
+            m_activeEdge = Edge::Right;
 
-void DockEdgeDragWatcher::clearInner()
-{
-    if (m_innerTarget) {
-        m_innerTarget = nullptr;
-        m_innerMode = DropMode::None;
-        if (m_draggedDock)
-            m_draggedDock->setAllowedAreas(Qt::AllDockWidgetAreas);
+        if (m_activeEdge == Edge::None) {
+            zone = computeInnerDropZone(globalPos);
+        } else {
+            const bool isLeft = m_activeEdge == Edge::Left;
+            auto* column = isLeft ? left : right;
+            m_previewWidth = std::max(200, column ? column->width() : bounds.width() / 5);
+            constexpr int kNewColStrip = 40;
+            if (column && (isLeft ? cursor.x() >= kNewColStrip
+                                  : cursor.x() < bounds.width() - kNewColStrip)) {
+                zone = computeColumnDropZone(column, globalPos);
+            } else {
+                m_dropMode = DropMode::NewColumn;
+                zone = QRect(isLeft ? 0 : bounds.width() - m_previewWidth, 0,
+                             m_previewWidth, bounds.height());
+            }
+        }
+    }
+    if (m_draggedDock) {
+        const auto areas = m_externalDrag || !zone.isEmpty()
+                         ? Qt::DockWidgetAreas(Qt::NoDockWidgetArea) : m_allowedAreas;
+        if (m_draggedDock->allowedAreas() != areas)
+            m_draggedDock->setAllowedAreas(areas);
+    }
+    if (zone.isEmpty())
         m_overlay->hideOverlay();
-    }
+    else
+        m_overlay->showZone(zone, m_dropMode == DropMode::TabWith);
 }
 
-void DockEdgeDragWatcher::updateInnerHighlight()
+QRect DockEdgeDragWatcher::computeInnerDropZone(QPoint globalCursor)
 {
-    QPoint globalCursor = QCursor::pos();
     QDockWidget* hoveredDock = nullptr;
     for (int i = 0; i < m_splitter->count(); ++i) {
         auto* mw = qobject_cast<QMainWindow*>(m_splitter->widget(i));
@@ -367,7 +310,7 @@ void DockEdgeDragWatcher::updateInnerHighlight()
         }
         if (hoveredDock) break;
     }
-    if (!hoveredDock) { clearInner(); return; }
+    if (!hoveredDock) return {};
     QPoint dockTL = hoveredDock->mapToGlobal(QPoint(0, 0));
     int localX = globalCursor.x() - dockTL.x();
     int localY = globalCursor.y() - dockTL.y();
@@ -398,226 +341,142 @@ void DockEdgeDragWatcher::updateInnerHighlight()
         mode = DropMode::TabWith;
         zone = QRect(dockInSplitter.x(), dockInSplitter.y(), dockW, dockH);
     }
-    m_innerTarget = hoveredDock;
-    m_innerMode = mode;
-    m_overlay->showZone(zone, mode == DropMode::TabWith);
-    if (m_draggedDock)
-        m_draggedDock->setAllowedAreas(Qt::NoDockWidgetArea);
+    m_dropTarget = hoveredDock;
+    m_dropMode = mode;
+    return zone;
 }
 
-void DockEdgeDragWatcher::commitEdgeDrop()
+void DockEdgeDragWatcher::commitEdgeDrop(QDockWidget* dock, QDockWidget* dropTarget,
+                                         DropMode dropMode, bool isLeft, int savedPreviewWidth)
 {
-    if (m_committing) return;
-    m_committing = true;
-    QPointer<QDockWidget> dock = m_draggedDock;
-    QPointer<QSplitter>   splitter = m_splitter;
-    QPointer<QMainWindow> host = m_host;
-    DropMode dropMode = m_dropMode;
-    QPointer<QDockWidget> dropTarget = m_dropTarget;
-    int savedPreviewWidth = m_previewWidth;
-    bool isLeft = (m_activeEdge == Edge::Left);
-
-    if (dock) {
-        dock->setProperty("_rt_edgeDrop", true);
-        dock->setAllowedAreas(Qt::NoDockWidgetArea);
-    }
-    m_pollTimer->stop();
-    m_overlay->hideOverlay();
-    m_activeEdge = Edge::None;
-    m_dropMode = DropMode::None;
-    m_dropTarget = nullptr;
-    m_draggedDock = nullptr;
-    m_pressTargetDock = nullptr;
-    m_dragConfirmed = false;
-    m_initialCursorPos = QPoint();
-
-    QTimer::singleShot(0, this, [this, dock, splitter, host, isLeft,
-                                  dropMode, dropTarget, savedPreviewWidth]() {
-        m_committing = false;
-        if (!dock || !splitter || !host) {
-            if (dock) {
-                dock->setAllowedAreas(Qt::AllDockWidgetAreas);
-                dock->setProperty("_rt_edgeDrop", QVariant());
-            }
-            return;
-        }
-        int hostIndex = splitter->indexOf(host);
-        QMainWindow* existingEdge = nullptr;
-        if (isLeft && hostIndex > 0) {
-            auto* first = qobject_cast<QMainWindow*>(splitter->widget(0));
-            if (first && first != host.data() && first->isVisible())
-                existingEdge = first;
-        } else if (!isLeft && hostIndex >= 0 && hostIndex < splitter->count() - 1) {
-            auto* last = qobject_cast<QMainWindow*>(
-                splitter->widget(splitter->count() - 1));
-            if (last && last != host.data() && last->isVisible())
-                existingEdge = last;
-        }
-
-        if (existingEdge && dropMode != DropMode::NewColumn) {
-            if (!dock->isFloating()) {
-                QMainWindow* currentMW = nullptr;
-                QWidget* p = dock->parentWidget();
-                while (p) {
-                    if (auto* mw = qobject_cast<QMainWindow*>(p)) { currentMW = mw; break; }
-                    p = p->parentWidget();
-                }
-                if (currentMW && currentMW != existingEdge)
-                    currentMW->removeDockWidget(dock);
-            }
-            dock->setAllowedAreas(Qt::AllDockWidgetAreas);
-            if (dropTarget && dropMode == DropMode::TabWith) {
-                existingEdge->tabifyDockWidget(dropTarget, dock);
-            } else if (dropTarget && dropMode == DropMode::SplitAbove) {
-                existingEdge->removeDockWidget(dropTarget);
-                existingEdge->addDockWidget(Qt::TopDockWidgetArea, dock);
-                existingEdge->addDockWidget(Qt::BottomDockWidgetArea, dropTarget);
-                dropTarget->show();
-            } else if (dropTarget && dropMode == DropMode::SplitBelow) {
-                existingEdge->addDockWidget(Qt::BottomDockWidgetArea, dock);
-            } else {
-                existingEdge->addDockWidget(Qt::TopDockWidgetArea, dock);
-            }
-            dock->setFloating(false);
-            dock->show();
-            dock->raise();
-            dock->setAllowedAreas(Qt::AllDockWidgetAreas);
-            dock->setProperty("_rt_edgeDrop", QVariant());
-            auto* guard = EdgeColumnGuard::forColumn(existingEdge);
-            if (!guard) guard = new EdgeColumnGuard(existingEdge, host);
-            guard->watchDock(dock);
-            return;
-        }
-
-        // No existing edge column — create one.
-        if (!dock->isFloating()) dock->setFloating(true);
-        auto* edgeMW = new QMainWindow(splitter);
-        edgeMW->setObjectName(QStringLiteral("EdgeColumn"));
-        edgeMW->setWindowFlags(Qt::Widget);
-        edgeMW->setDockNestingEnabled(true);
-        edgeMW->setAnimated(false);
-        edgeMW->setMinimumWidth(150);
-        edgeMW->setTabPosition(Qt::TopDockWidgetArea, QTabWidget::North);
-        edgeMW->setTabPosition(Qt::BottomDockWidgetArea, QTabWidget::North);
-        edgeMW->setTabPosition(Qt::LeftDockWidgetArea, QTabWidget::North);
-        edgeMW->setTabPosition(Qt::RightDockWidgetArea, QTabWidget::North);
-        edgeMW->setDockOptions(
-            QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks |
-            QMainWindow::GroupedDragging);
-        auto* placeholder = new QWidget(edgeMW);
-        placeholder->setMaximumSize(0, 0);
-        edgeMW->setCentralWidget(placeholder);
-        edgeMW->setCorner(Qt::TopLeftCorner, Qt::TopDockWidgetArea);
-        edgeMW->setCorner(Qt::TopRightCorner, Qt::TopDockWidgetArea);
-        edgeMW->setCorner(Qt::BottomLeftCorner, Qt::BottomDockWidgetArea);
-        edgeMW->setCorner(Qt::BottomRightCorner, Qt::BottomDockWidgetArea);
-        if (isLeft) splitter->insertWidget(0, edgeMW);
-        else        splitter->addWidget(edgeMW);
-        int totalW = splitter->width();
-        int colW   = std::max(200, savedPreviewWidth);
-        QList<int> sizes;
-        for (int i = 0; i < splitter->count(); ++i) {
-            if (splitter->widget(i) == host.data())
-                sizes.append(totalW - colW * (splitter->count() - 1));
-            else
-                sizes.append(colW);
-        }
-        splitter->setSizes(sizes);
-        edgeMW->show();
-        dock->setAllowedAreas(Qt::AllDockWidgetAreas);
-        edgeMW->addDockWidget(Qt::TopDockWidgetArea, dock);
-        dock->setProperty("_rt_edgeDrop", QVariant());
-        dock->setVisible(true);
-        dock->show();
-        auto* guard = new EdgeColumnGuard(edgeMW, host);
-        guard->watchDock(dock);
-    });
-}
-
-void DockEdgeDragWatcher::commitInnerDrop()
-{
-    if (m_committing) return;
-    m_committing = true;
-    QPointer<QDockWidget> dock = m_draggedDock;
-    QPointer<QDockWidget> target = m_innerTarget;
-    QPointer<QMainWindow> host = m_host;
-    DropMode mode = m_innerMode;
-
-    if (dock) {
-        dock->setProperty("_rt_edgeDrop", true);
-        dock->setAllowedAreas(Qt::NoDockWidgetArea);
-    }
-    m_pollTimer->stop();
-    m_overlay->hideOverlay();
-    m_innerTarget = nullptr;
-    m_innerMode = DropMode::None;
-    m_activeEdge = Edge::None;
-    m_dropMode = DropMode::None;
-    m_dropTarget = nullptr;
-    m_draggedDock = nullptr;
-    m_pressTargetDock = nullptr;
-    m_dragConfirmed = false;
-    m_initialCursorPos = QPoint();
-
-    QTimer::singleShot(0, this, [this, dock, target, host, mode]() {
-        m_committing = false;
-        if (!dock || !target || !host) {
-            if (dock) {
-                dock->setAllowedAreas(Qt::AllDockWidgetAreas);
-                dock->setProperty("_rt_edgeDrop", QVariant());
-            }
-            return;
-        }
-        QMainWindow* targetMW = nullptr;
-        QWidget* p = target->parentWidget();
-        while (p) {
-            if (auto* mw = qobject_cast<QMainWindow*>(p)) { targetMW = mw; break; }
-            p = p->parentWidget();
-        }
-        if (!targetMW) targetMW = host;
+    auto* host = m_host.data();
+    auto* splitter = m_splitter;
+    if (dropMode != DropMode::NewColumn) {
+        auto* existingEdge = findEdgeColumn(isLeft);
+        if (!existingEdge || (dropTarget && dropTarget->parentWidget() != existingEdge)) return;
         if (!dock->isFloating()) {
             QMainWindow* currentMW = nullptr;
-            QWidget* p2 = dock->parentWidget();
-            while (p2) {
-                if (auto* mw = qobject_cast<QMainWindow*>(p2)) { currentMW = mw; break; }
-                p2 = p2->parentWidget();
+            QWidget* p = dock->parentWidget();
+            while (p) {
+                if (auto* mw = qobject_cast<QMainWindow*>(p)) { currentMW = mw; break; }
+                p = p->parentWidget();
             }
-            if (currentMW && currentMW != targetMW)
+            if (currentMW && currentMW != existingEdge)
                 currentMW->removeDockWidget(dock);
         }
-        dock->setAllowedAreas(Qt::AllDockWidgetAreas);
-        switch (mode) {
-        case DropMode::SplitAbove:
-            targetMW->tabifyDockWidget(target, dock);
-            targetMW->splitDockWidget(dock, target, Qt::Vertical);
-            break;
-        case DropMode::SplitBelow:
-            targetMW->splitDockWidget(target, dock, Qt::Vertical);
-            break;
-        case DropMode::SplitLeft:
-            targetMW->tabifyDockWidget(target, dock);
-            targetMW->splitDockWidget(dock, target, Qt::Horizontal);
-            break;
-        case DropMode::SplitRight:
-            targetMW->splitDockWidget(target, dock, Qt::Horizontal);
-            break;
-        case DropMode::TabWith:
-            targetMW->tabifyDockWidget(target, dock);
-            break;
-        default:
-            targetMW->addDockWidget(Qt::TopDockWidgetArea, dock);
-            break;
+        if (dropTarget && dropMode == DropMode::TabWith) {
+            existingEdge->tabifyDockWidget(dropTarget, dock);
+        } else if (dropTarget && dropMode == DropMode::SplitAbove) {
+            existingEdge->removeDockWidget(dropTarget);
+            existingEdge->addDockWidget(Qt::TopDockWidgetArea, dock);
+            existingEdge->addDockWidget(Qt::BottomDockWidgetArea, dropTarget);
+            dropTarget->show();
+        } else if (dropTarget && dropMode == DropMode::SplitBelow) {
+            existingEdge->addDockWidget(Qt::BottomDockWidgetArea, dock);
+        } else {
+            existingEdge->addDockWidget(Qt::TopDockWidgetArea, dock);
         }
         dock->setFloating(false);
         dock->show();
         dock->raise();
-        dock->setAllowedAreas(Qt::AllDockWidgetAreas);
-        dock->setProperty("_rt_edgeDrop", QVariant());
-        if (targetMW != host) {
-            auto* guard = EdgeColumnGuard::forColumn(targetMW);
-            if (guard) guard->watchDock(dock);
+        auto* guard = EdgeColumnGuard::forColumn(existingEdge);
+        if (!guard) guard = new EdgeColumnGuard(existingEdge, host);
+        guard->watchDock(dock);
+        return;
+    }
+
+    // No existing edge column — create one.
+    if (!dock->isFloating()) dock->setFloating(true);
+    auto* edgeMW = new QMainWindow(splitter);
+    edgeMW->setObjectName(QStringLiteral("EdgeColumn"));
+    edgeMW->setWindowFlags(Qt::Widget);
+    edgeMW->setDockNestingEnabled(true);
+    edgeMW->setAnimated(false);
+    edgeMW->setMinimumWidth(150);
+    edgeMW->setTabPosition(Qt::TopDockWidgetArea, QTabWidget::North);
+    edgeMW->setTabPosition(Qt::BottomDockWidgetArea, QTabWidget::North);
+    edgeMW->setTabPosition(Qt::LeftDockWidgetArea, QTabWidget::North);
+    edgeMW->setTabPosition(Qt::RightDockWidgetArea, QTabWidget::North);
+    edgeMW->setDockOptions(
+        QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks |
+        QMainWindow::GroupedDragging);
+    auto* placeholder = new QWidget(edgeMW);
+    placeholder->setMaximumSize(0, 0);
+    edgeMW->setCentralWidget(placeholder);
+    edgeMW->setCorner(Qt::TopLeftCorner, Qt::TopDockWidgetArea);
+    edgeMW->setCorner(Qt::TopRightCorner, Qt::TopDockWidgetArea);
+    edgeMW->setCorner(Qt::BottomLeftCorner, Qt::BottomDockWidgetArea);
+    edgeMW->setCorner(Qt::BottomRightCorner, Qt::BottomDockWidgetArea);
+    if (isLeft) splitter->insertWidget(0, edgeMW);
+    else        splitter->addWidget(edgeMW);
+    int totalW = splitter->width();
+    int colW   = std::max(200, savedPreviewWidth);
+    QList<int> sizes;
+    for (int i = 0; i < splitter->count(); ++i) {
+        if (splitter->widget(i) == host)
+            sizes.append(totalW - colW * (splitter->count() - 1));
+        else
+            sizes.append(colW);
+    }
+    splitter->setSizes(sizes);
+    edgeMW->show();
+    edgeMW->addDockWidget(Qt::TopDockWidgetArea, dock);
+    dock->setFloating(false);
+    dock->show();
+    dock->raise();
+    auto* guard = new EdgeColumnGuard(edgeMW, host);
+    guard->watchDock(dock);
+}
+
+void DockEdgeDragWatcher::commitInnerDrop(QDockWidget* dock, QDockWidget* target, DropMode mode)
+{
+    auto* host = m_host.data();
+    QMainWindow* targetMW = nullptr;
+    QWidget* p = target->parentWidget();
+    while (p) {
+        if (auto* mw = qobject_cast<QMainWindow*>(p)) { targetMW = mw; break; }
+        p = p->parentWidget();
+    }
+    if (!targetMW) targetMW = host;
+    if (!dock->isFloating()) {
+        QMainWindow* currentMW = nullptr;
+        QWidget* p2 = dock->parentWidget();
+        while (p2) {
+            if (auto* mw = qobject_cast<QMainWindow*>(p2)) { currentMW = mw; break; }
+            p2 = p2->parentWidget();
         }
-    });
+        if (currentMW && currentMW != targetMW)
+            currentMW->removeDockWidget(dock);
+    }
+    switch (mode) {
+    case DropMode::SplitAbove:
+        targetMW->tabifyDockWidget(target, dock);
+        targetMW->splitDockWidget(dock, target, Qt::Vertical);
+        break;
+    case DropMode::SplitBelow:
+        targetMW->splitDockWidget(target, dock, Qt::Vertical);
+        break;
+    case DropMode::SplitLeft:
+        targetMW->tabifyDockWidget(target, dock);
+        targetMW->splitDockWidget(dock, target, Qt::Horizontal);
+        break;
+    case DropMode::SplitRight:
+        targetMW->splitDockWidget(target, dock, Qt::Horizontal);
+        break;
+    case DropMode::TabWith:
+        targetMW->tabifyDockWidget(target, dock);
+        break;
+    default:
+        targetMW->addDockWidget(Qt::TopDockWidgetArea, dock);
+        break;
+    }
+    dock->setFloating(false);
+    dock->show();
+    dock->raise();
+    if (targetMW != host) {
+        auto* guard = EdgeColumnGuard::forColumn(targetMW);
+        if (guard) guard->watchDock(dock);
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

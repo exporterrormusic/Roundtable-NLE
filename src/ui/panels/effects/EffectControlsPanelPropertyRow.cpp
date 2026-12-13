@@ -5,6 +5,7 @@
  */
 
 #include "panels/effects/EffectControlsPanel.h"
+#include "panels/effects/EffectControlsStyle.h"
 #include "widgets/ScrubbySpinBox.h"
 #include "Theme.h"
 
@@ -75,6 +76,17 @@ static QPixmap createStopwatchPixmap(const QColor& color, int sz = 14)
     return pix;
 }
 
+static void setStopwatchIcon(QToolButton* button, bool compact)
+{
+    const auto& c = WorkspaceTheme::colors(compact);
+    QIcon icon;
+    icon.addPixmap(createStopwatchPixmap(compact ? QColor(146, 146, 146) : c.textTertiary),
+                   QIcon::Normal, QIcon::Off);
+    icon.addPixmap(createStopwatchPixmap(compact ? QColor(36, 154, 255) : c.accent),
+                   QIcon::Normal, QIcon::On);
+    button->setIcon(icon);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  PropertyRow
 // ═════════════════════════════════════════════════════════════════════════════
@@ -83,14 +95,44 @@ PropertyRow::PropertyRow(const QString& name, KeyframeTrack<float>* track,
                          QWidget* parent)
     : QWidget(parent), m_name(name), m_track(track)
 {
-    buildUI();
     setFixedHeight(28);
+    buildUI();
     setAttribute(Qt::WA_Hover, true);
     const auto& tc = Theme::colors();
     setStyleSheet(QStringLiteral(
         "PropertyRow { background: transparent; }"
         "PropertyRow:hover { background: %1; }")
-        .arg(Theme::hex(tc.controlBgHover)));
+        .arg(Theme::hex(tc.controlBgHover))
+        + effectStyle::scoped(QStringLiteral("rt--PropertyRow"),
+              QStringLiteral("background: #1e1e1e; border: none; border-bottom: 1px solid #121212;"))
+        + effectStyle::scoped(QStringLiteral("rt--PropertyRow:hover"),
+              QStringLiteral("background: #242424;")));
+    syncRowAppearance();
+}
+
+void PropertyRow::changeEvent(QEvent* event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::StyleChange || event->type() == QEvent::ParentChange)
+        syncRowAppearance();
+}
+
+void PropertyRow::syncRowAppearance()
+{
+    if (!m_resetBtn) return;
+    const bool compact = WorkspaceTheme::enabled(this);
+    if (m_compactRow == compact) return;
+    m_compactRow = compact;
+    setAttribute(Qt::WA_StyledBackground, compact);
+    setFixedHeight(compact ? 23 : 28);
+    for (auto* button : {m_prevKfBtn, m_addKfBtn, m_nextKfBtn, m_resetBtn})
+        button->setFixedHeight(compact ? 20 : 22);
+    layout()->setContentsMargins(compact ? 3 : 8, compact ? 0 : 2,
+                                compact ? 2 : 6, compact ? 0 : 2);
+    layout()->setSpacing(compact ? 1 : 4);
+    m_nameLabel->setMinimumWidth(compact ? 0 : 90);
+    m_valueLayout->setSpacing(compact ? 2 : 6);
+    setStopwatchIcon(m_stopwatch, compact);
 }
 
 void PropertyRow::setTrack(KeyframeTrack<float>* track)
@@ -154,16 +196,10 @@ void PropertyRow::syncStopwatchState()
 void PropertyRow::configureStopwatchButton(QToolButton* button)
 {
     if (!button) return;
-    const auto& tc = Theme::colors();
     button->setText({});
     button->setFixedSize(18, 18);
     button->setCheckable(true);
-    QIcon icon;
-    icon.addPixmap(createStopwatchPixmap(tc.textTertiary),
-                   QIcon::Normal, QIcon::Off);
-    icon.addPixmap(createStopwatchPixmap(tc.accent),
-                   QIcon::Normal, QIcon::On);
-    button->setIcon(icon);
+    setStopwatchIcon(button, WorkspaceTheme::enabled(button));
     button->setIconSize(QSize(14, 14));
     button->setStyleSheet(QStringLiteral(
         "QToolButton { background: transparent; border: none; padding: 0; }"));
@@ -172,6 +208,7 @@ void PropertyRow::configureStopwatchButton(QToolButton* button)
 void PropertyRow::buildUI()
 {
     const auto& tc = Theme::colors();
+    const auto& dark = WorkspaceTheme::colors(true);
 
     auto* layout = new QHBoxLayout(this);
     layout->setContentsMargins(8, 2, 6, 2);
@@ -186,7 +223,11 @@ void PropertyRow::buildUI()
         "QToolButton { background: transparent; color: %1; border: none; font-size: %3px; padding: 0; }"
         "QToolButton:checked { color: %2; }")
         .arg(Theme::hex(tc.textTertiary), Theme::hex(tc.textPrimary))
-        .arg(Theme::typography().sizeXxs));
+        .arg(Theme::typography().sizeXxs)
+        + effectStyle::scoped(QStringLiteral("QToolButton:!checked"),
+              QStringLiteral("color: %1; font-size: 12px;").arg(dark.textSecondary.name()))
+        + effectStyle::scoped(QStringLiteral("QToolButton:checked"),
+              QStringLiteral("color: %1; font-size: 12px;").arg(dark.accent.name())));
     layout->addWidget(m_expandBtn);
     m_expandBtn->setToolTip(tr("Show keyframe value and velocity graphs"));
     connect(m_expandBtn, &QToolButton::toggled, this, [this](bool expanded) {
@@ -214,7 +255,9 @@ void PropertyRow::buildUI()
     m_nameLabel->setStyleSheet(QStringLiteral(
         "QLabel { color: %1; font-size: %2px; background: transparent; padding-left: 2px; }")
         .arg(Theme::hex(tc.textPrimary))
-        .arg(Theme::typography().sizeXs));
+        .arg(Theme::typography().sizeXs)
+        + effectStyle::scoped(QStringLiteral("QLabel"),
+              QStringLiteral("color: #bababa; font-size: 12px; font-weight: 400; padding: 0 2px 0 2px;")));
     layout->addWidget(m_nameLabel);
 
     // Value area (populated by addValueWidget / addValuePair)
@@ -230,7 +273,9 @@ void PropertyRow::buildUI()
         "QToolButton:disabled { color: %3; }")
         .arg(Theme::hex(tc.textSecondary), Theme::hex(tc.textPrimary),
              Theme::hex(tc.textTertiary))
-        .arg(Theme::typography().sizeXxs);
+        .arg(Theme::typography().sizeXxs)
+        + effectStyle::scoped(QStringLiteral("QToolButton:enabled:!hover"),
+              QStringLiteral("color: %1;").arg(dark.textSecondary.name()));
 
     m_prevKfBtn = new QToolButton(this);
     m_prevKfBtn->setText(QStringLiteral("\u25C0")); // ◀
@@ -291,7 +336,8 @@ void PropertyRow::buildUI()
         "QToolButton { background: transparent; color: %1; border: none; font-size: %3px; padding: 0; }"
         "QToolButton:hover { color: %2; }")
         .arg(Theme::hex(tc.textSecondary), Theme::hex(tc.warning))
-        .arg(Theme::typography().sizeXs));
+        .arg(Theme::typography().sizeXs)
+        + effectStyle::scoped(QStringLiteral("QToolButton"), QStringLiteral("font-size: 12px;")));
     connect(m_resetBtn, &QToolButton::clicked, this, [this]() {
         emit resetRequested();
     });
@@ -347,17 +393,18 @@ void PropertyRow::updateForTime(int64_t time)
 
     // Update diamond button style based on whether we're at a keyframe
     const auto& tc = Theme::colors();
-    if (atKeyframe) {
-        m_addKfBtn->setStyleSheet(QStringLiteral(
-            "QToolButton { background: transparent; color: %1; border: none; font-size: 9px; padding: 0; }"
-            "QToolButton:hover { color: %2; }")
-            .arg(Theme::hex(tc.accent), Theme::hex(tc.accentHover)));
-    } else {
-        m_addKfBtn->setStyleSheet(QStringLiteral(
-            "QToolButton { background: transparent; color: %1; border: none; font-size: 9px; padding: 0; }"
-            "QToolButton:hover { color: %2; }")
-            .arg(Theme::hex(tc.textSecondary), Theme::hex(tc.textPrimary)));
-    }
+    const auto& dark = WorkspaceTheme::colors(true);
+    const auto diamondStyle = QStringLiteral(
+        "QToolButton { background: transparent; color: %1; border: none; font-size: 9px; padding: 0; }"
+        "QToolButton:hover { color: %2; }")
+        .arg((atKeyframe ? tc.accent : tc.textSecondary).name(),
+             (atKeyframe ? tc.accentHover : tc.textPrimary).name())
+        + effectStyle::scoped(QStringLiteral("QToolButton"),
+              QStringLiteral("font-size: 12px; color: %1;")
+                  .arg((atKeyframe ? dark.dockTitleActive : dark.textSecondary).name()))
+        + effectStyle::scoped(QStringLiteral("QToolButton:hover"),
+              QStringLiteral("color: %1;").arg(dark.textBright.name()));
+    if (m_addKfBtn->styleSheet() != diamondStyle) m_addKfBtn->setStyleSheet(diamondStyle);
 
     // Enable/disable prev/next based on whether keyframes exist in that
     // direction on ANY bound track.

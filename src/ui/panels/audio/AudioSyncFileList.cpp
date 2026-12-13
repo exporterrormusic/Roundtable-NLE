@@ -316,10 +316,10 @@ void AudioSync::renameScriptHistoryEntry(int index)
     }
 
     // Also update the in-memory session display name if this session is loaded
-    for (auto& [sKey, session] : m_scriptSessions) {
+    for (auto& [sKey, session] : m_sessions->sessions) {
         if (QString::fromStdString(sKey) == url ||
             QString::fromStdString(session.sourceUrl) == url) {
-            session.displayName = newName.trimmed().toStdString();
+            m_sessions->edit(sKey).displayName = newName.trimmed().toStdString();
             break;
         }
     }
@@ -404,8 +404,8 @@ QColor AudioSync::characterColor(const std::string& character) const
 {
     if (character.empty()) return Theme::colors().textSecondary;
 
-    auto it = session().characterColors.find(character);
-    if (it != session().characterColors.end()) return it->second;
+    auto it = m_characterColors.find(character);
+    if (it != m_characterColors.end()) return it->second;
 
     // Deterministic color from character name hash
     static const QColor palette[] = {
@@ -424,7 +424,7 @@ QColor AudioSync::characterColor(const std::string& character) const
     for (char c : character) hash = hash * 33 + static_cast<unsigned char>(c);
     QColor color = palette[hash % paletteSize];
 
-    session().characterColors[character] = color;
+    m_characterColors[character] = color;
     return color;
 }
 
@@ -674,17 +674,17 @@ void AudioSync::sortAudioFileList(int criterion)
     }
 
     // Keep transcription results paired with their audio paths while sorting.
-    session().allTranscriptionResults.resize(session().audioPaths.size());
+    editSession().allTranscriptionResults.resize(editSession().audioPaths.size());
     std::vector<std::string> sorted;
     std::vector<TranscriptionResult> sortedResults;
     sorted.reserve(session().audioPaths.size());
     sortedResults.reserve(session().allTranscriptionResults.size());
     for (size_t i : indices) {
         sorted.push_back(session().audioPaths[i]);
-        sortedResults.push_back(std::move(session().allTranscriptionResults[i]));
+        sortedResults.push_back(std::move(editSession().allTranscriptionResults[i]));
     }
-    session().audioPaths = std::move(sorted);
-    session().allTranscriptionResults = std::move(sortedResults);
+    editSession().audioPaths = std::move(sorted);
+    editSession().allTranscriptionResults = std::move(sortedResults);
 
     // Rebuild the list widget
     m_audioFileList->clear();
@@ -710,10 +710,8 @@ void AudioSync::refreshTranscribeFileList()
     const auto& tc = Theme::colors();
     const auto _rad = QString::number(Theme::metrics().radiusSm);
 
-    // One result slot per imported path. Shrinking here also repairs stale
-    // entries saved by older builds.
-    session().allTranscriptionResults.resize(session().audioPaths.size());
-
+    // A missing legacy transcription slot is pending. Painting this list
+    // must never change the document or allocate a revision checkpoint.
     for (size_t i = 0; i < session().audioPaths.size(); ++i) {
         QFileInfo fi(QString::fromStdString(session().audioPaths[i]));
         // "Transcribed" if this file has segments OR any clip references it.
@@ -721,7 +719,8 @@ void AudioSync::refreshTranscribeFileList()
         // reload session().allTranscriptionResults is empty while the clips persist —
         // a segments-only check wrongly shows "Pending".  Matches the context-
         // menu + startTranscription skip logic (clips outlive segments).
-        bool done = !session().allTranscriptionResults[i].segments.empty();
+        bool done = i < session().allTranscriptionResults.size() &&
+                    !session().allTranscriptionResults[i].segments.empty();
         if (!done) {
             const std::string& p = session().audioPaths[i];
             for (const auto& c : session().clips)
@@ -892,11 +891,11 @@ void AudioSync::relinkAudioFile(int fileIdx)
     if (newPathStr == oldPathStr) return;
 
     // Update the path in session().audioPaths
-    session().audioPaths[static_cast<size_t>(fileIdx)] = newPathStr;
+    editSession().audioPaths[static_cast<size_t>(fileIdx)] = newPathStr;
 
     // Update SyncClip::sourceFile for every clip pointing at the old path
     int relinkCount = 0;
-    for (auto& clip : session().clips) {
+    for (auto& clip : editSession().clips) {
         if (clip.sourceFile == oldPathStr) {
             clip.sourceFile = newPathStr;
             ++relinkCount;
@@ -989,46 +988,46 @@ void AudioSync::removeFilesFromSync(std::vector<int> fileIndices)
     m_selectedLeftCard = nullptr;
 
     // Restore the one-path/one-result invariant before erasing paired entries.
-    session().allTranscriptionResults.resize(session().audioPaths.size());
+    editSession().allTranscriptionResults.resize(editSession().audioPaths.size());
 
     // Descending indices keep each erase valid while both vectors stay paired.
     for (int index : fileIndices) {
         const std::string& path = session().audioPaths[static_cast<size_t>(index)];
         session().audioSamples.erase(path);
-        session().audioPaths.erase(session().audioPaths.begin() + index);
-        session().allTranscriptionResults.erase(session().allTranscriptionResults.begin() + index);
+        editSession().audioPaths.erase(editSession().audioPaths.begin() + index);
+        editSession().allTranscriptionResults.erase(editSession().allTranscriptionResults.begin() + index);
     }
 
     // Remove every derived clip and script-line assignment for these files.
-    auto clipsEnd = std::remove_if(session().clips.begin(), session().clips.end(),
+    auto clipsEnd = std::remove_if(editSession().clips.begin(), editSession().clips.end(),
         [&removedPaths](const SyncClip& clip) {
             return removedPaths.find(clip.sourceFile) != removedPaths.end();
         });
-    session().clips.erase(clipsEnd, session().clips.end());
+    editSession().clips.erase(clipsEnd, editSession().clips.end());
 
-    for (auto it = session().lineAudioFile.begin(); it != session().lineAudioFile.end(); ) {
+    for (auto it = editSession().lineAudioFile.begin(); it != editSession().lineAudioFile.end(); ) {
         if (removedPaths.find(it->second) != removedPaths.end())
-            it = session().lineAudioFile.erase(it);
+            it = editSession().lineAudioFile.erase(it);
         else ++it;
     }
 
-    session().audioImported = !session().audioPaths.empty();
+    editSession().audioImported = !editSession().audioPaths.empty();
     if (session().audioPaths.empty()) {
-        session().audioPath.clear();
+        editSession().audioPath.clear();
     } else if (std::find(session().audioPaths.begin(), session().audioPaths.end(), session().audioPath)
                == session().audioPaths.end()) {
-        session().audioPath = session().audioPaths.front();
+        editSession().audioPath = editSession().audioPaths.front();
     }
-    session().transcriptionDone = !session().clips.empty();
+    editSession().transcriptionDone = !editSession().clips.empty();
     if (!session().transcriptionDone) {
         for (const auto& result : session().allTranscriptionResults) {
             if (!result.segments.empty()) {
-                session().transcriptionDone = true;
+                editSession().transcriptionDone = true;
                 break;
             }
         }
     }
-    if (session().clips.empty()) session().syncDone = false;
+    if (editSession().clips.empty()) editSession().syncDone = false;
 
     // Rebuild the import list so every remaining waveform callback captures
     // its new index rather than the index it had before the erase.

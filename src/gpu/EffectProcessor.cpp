@@ -118,6 +118,15 @@ std::vector<const char*> mainShaders()
     for (const char* name : kUltraKeyShaders) names.push_back(name);
     return names;
 }
+
+// The command pool passed to init() belongs to the family of the queue passed
+// with it, so a submission has to go to that same queue.
+GpuQueueKind queueKind(VkQueue queue)
+{
+    return queue == GpuContext::get().computeQueue() ? GpuQueueKind::Compute
+                                                     : GpuQueueKind::Graphics;
+}
+
 } // namespace
 
 struct EffectPipelineSet
@@ -595,12 +604,11 @@ bool EffectProcessor::processSync(const VkDescriptorImageInfo& sourceImage,
         }
         vkResetFences(m_device->handle(), 1, &m_syncFence);
 
-        // P1.1: route through GpuScheduler.  EffectProcessor's m_queue
-        // is the compute queue (set at init); scheduler dispatches to
-        // Compute kind explicitly so it owns the locking discipline.
+        // P1.1: route through GpuScheduler, which owns the locking
+        // discipline.
         rt::GpuSubmission sub{};
         sub.cmd             = cmd;
-        sub.queue           = rt::GpuQueueKind::Compute;
+        sub.queue           = queueKind(m_queue);
         sub.completionFence = m_syncFence;
         sub.tag             = "EffectProcessor::sync";
         rt::GpuContext::get().scheduler().submit(sub);
@@ -713,7 +721,7 @@ bool EffectProcessor::snapshotOutputSync(Texture& dst)
     if (m_syncFence != VK_NULL_HANDLE) {
         vkResetFences(dev, 1, &m_syncFence);
         rt::GpuSubmission sub{};
-        sub.cmd = cmd; sub.queue = rt::GpuQueueKind::Compute;
+        sub.cmd = cmd; sub.queue = queueKind(m_queue);
         sub.completionFence = m_syncFence; sub.tag = "EffectProcessor::snapshot";
         rt::GpuContext::get().scheduler().submit(sub);
         vkWaitForFences(dev, 1, &m_syncFence, VK_TRUE, 100'000'000ull);

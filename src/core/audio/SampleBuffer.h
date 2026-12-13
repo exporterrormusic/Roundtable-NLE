@@ -40,6 +40,8 @@ public:
     [[nodiscard]] const float* begin() const noexcept { return m_data; }
     [[nodiscard]] const float* end() const noexcept { return m_data + m_size; }
 
+    /// Aliasing ownership pins both heap storage and file mappings without copying PCM.
+    [[nodiscard]] std::shared_ptr<const float> share() const noexcept { return {m_storage, m_data}; }
     [[nodiscard]] bool isMapped() const noexcept;
 
     void reset() noexcept;

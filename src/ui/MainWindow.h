@@ -1,35 +1,12 @@
 /*
- * MainWindow — Tabbed workspace (DaVinci Resolve–style page tabs).
- *
- * Step 26 (revised): 5 top-level tabs replace the single dock-everything view.
- *
- * ┌──────────────────────────────────────────────────────────────────┐
- * │ Menu:  File  Edit  View  Timeline  Audio  Help                  │
- * ├──────────────────────────────────────────────────────────────────┤
- * │ [ PROJECTS ] [ AUDIO ] [ CHARACTERS ] [ TIMELINE ] [ EXPORT ]  │
- * ├══════════════════════════════════════════════════════════════════┤
- * │                                                                  │
- * │            << active page fills remaining space >>               │
- * │                                                                  │
- * └──────────────────────────────────────────────────────────────────┘
- * │ Status bar                                                       │
- *
- * Pages:
- *   0. PROJECTS   — ProjectPanel (new/open/save/import/settings + project table)
- *   1. AUDIO      — AudioSync panel (script → audio → transcribe → sync → export)
- *   2. CHARACTERS — CharacterShotPanel (LIBRARY + COMPOSE + SETTINGS sub-rail)
- *   3. TIMELINE   — TimelineWorkspace (nested QMainWindow with dockable NLE panels)
- *   4. EXPORT     — ExportPanel (render settings, queue, progress)
- *
- * The TIMELINE page uses a nested QMainWindow so it retains full dock support.
+ * Main application shell with six pages. The Timeline page contains
+ * a nested QMainWindow for rearrangeable editing panels.
  */
 
 #pragma once
 
 #include <QMainWindow>
 #include <QMap>
-
-#include "project/Settings.h"  // for Resolution
 
 #include "project/Settings.h"
 #include <QString>
@@ -55,6 +32,7 @@ class QTabBar;
 class QLabel;
 class QProgressBar;
 class QTimer;
+class QTemporaryDir;
 
 namespace rt {
 
@@ -92,7 +70,7 @@ class ProjectBin;
 class SourceMonitor;
 class TimelinePanel;
 
-/// Page index constants (5 top-level pages).
+/// Page IDs are stable across rail layouts and saved workspaces.
 enum class Page : int
 {
     Projects   = 0,
@@ -177,7 +155,12 @@ public:
     bool restoreWorkspaceFromFile(const QString& filePath);
 
     /// Load a saved workspace preset (e.g. "DEFAULT") into the dock layout.
-    void restoreWorkspacePreset(const QString& presetName);
+    bool restoreWorkspacePreset(const QString& presetName);
+
+    /// Explicit session choice. The startup workspace stays independent.
+    [[nodiscard]] bool dualMonitorWorkspaceActive() const noexcept {
+        return m_previousLayout != nullptr;
+    }
 
     // ── Panel accessors (for testing / backward compat) ─────────────────
 
@@ -196,6 +179,7 @@ public:
     // The explicit surface ProjectController works through — replaces the
     // former `friend class ProjectController`.
     [[nodiscard]] Project*            currentProject()     const noexcept { return m_currentProject.get(); }
+    [[nodiscard]] ProjectController&  projectController()  noexcept { return *m_projectController; }
     [[nodiscard]] Timeline*           timeline()           const noexcept { return m_timeline; }
     [[nodiscard]] CommandStack*       commandStack()       const noexcept { return m_commandStack; }
     [[nodiscard]] PlaybackController* playbackController() const noexcept { return m_playbackController; }
@@ -284,11 +268,6 @@ private slots:
     void onRestoreFromAutoSave();
     void onCreateProjectFromPanel(const QString& name, uint32_t resW, uint32_t resH,
                                   double fps, const QString& saveDir);
-    void onOpenProjectFromPanel(const QString& name);
-    void onDeleteProjectFromPanel(const QString& name, const QString& filePath);
-    void onRenameProjectFromPanel(const QString& oldName, const QString& newName);
-    void onDuplicateProjectFromPanel(const QString& name);
-    void onRevealProjectInExplorer(const QString& name);
     void onNewProjectForMedia(const QString& filePath, int64_t atTick, size_t trackIndex);
     void onSequenceSettingsRequested(size_t seqIdx);
 
@@ -299,7 +278,6 @@ private slots:
     /// Refresh the UI after sequence settings change.
     void applySequenceSettingsRefresh(uint32_t resW, uint32_t resH, double fps);
     void onOpenRecentProjectFromPanel(const QString& filePath);
-    void onExportProject(const QString& name, const QString& dstPath);
     void onImportSrt();
     void onExportSrt();
     void onExportChapters();
@@ -363,6 +341,16 @@ private:
     QPushButton*     m_navExpandBtn{nullptr};
     bool             m_navCollapsed{false};
     void             toggleNavRail();
+    QWidget*         m_navSeparator{nullptr};
+    QWidget*         m_compactRail{nullptr};
+    QButtonGroup*    m_compactPages{nullptr};
+    void showCompactRail(bool enabled);
+
+    // A private return snapshot also captures splitter columns and floating
+    // geometry, without borrowing any saved preset or the last session.
+    std::unique_ptr<QTemporaryDir> m_previousLayout;
+    void setDualMonitorWorkspace(bool enabled);
+    void saveDualMonitorLayout();
     // ── Pages (owned by QStackedWidget) ─────────────────────────────────
     ProjectPanel*        m_projectPanel{nullptr};
     AudioSync*           m_audioSync{nullptr};

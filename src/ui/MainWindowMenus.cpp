@@ -605,6 +605,25 @@ void MainWindow::buildWindowMenu(QMenuBar* menuBar)
         // ── Workspaces section ──────────────────────────────────────────
         QMenu* wsMenu = m_windowMenu->addMenu("Workspaces");
 
+        auto* dual = wsMenu->addAction(tr("Dual Monitors"));
+        dual->setObjectName(QStringLiteral("workspaceDualMonitors"));
+        dual->setCheckable(true);
+        dual->setChecked(dualMonitorWorkspaceActive());
+        dual->setStatusTip(tr("Toggle the compact Source and Program layout. Uncheck to return to your previous layout."));
+        connect(dual, &QAction::triggered, this, [this](bool checked) {
+            if (!m_destroying.load(std::memory_order_acquire))
+                setDualMonitorWorkspace(checked);
+        });
+        if (dualMonitorWorkspaceActive()) {
+            auto* reset = wsMenu->addAction(tr("Reset Dual Monitors Layout"), this, [this]() {
+                if (m_destroying.load(std::memory_order_acquire) || !dualMonitorWorkspaceActive()) return;
+                if (currentPage() != Page::Timeline) setCurrentPage(Page::Timeline);
+                m_timelineWorkspace->applyDualMonitorLayout();
+            });
+            reset->setObjectName(QStringLiteral("resetDualMonitors"));
+        }
+        wsMenu->addSeparator();
+
         // Built-in workspace presets (Premiere Pro style)
         struct BuiltinPreset {
             const char* name;
@@ -624,11 +643,11 @@ void MainWindow::buildWindowMenu(QMenuBar* menuBar)
               "Effect Controls", "Audio Meters"},
              "Effect Controls"},
             {"Color",     QKeySequence(Qt::ALT | Qt::SHIFT | Qt::Key_3),
-             {"Program Monitor", "Color Grading", "Video Scopes"},
-             "Color Grading"},
+             {"Program Monitor", "Color Correction", "Scopes"},
+             "Color Correction"},
              {"Effects",   QKeySequence(Qt::ALT | Qt::SHIFT | Qt::Key_4),
               {"Source Monitor", "Program Monitor", "Effect Controls",
-               "Effects", "Text Graphics"},
+               "Effects", "Graphics Editor"},
               "Effect Controls"},
             {"Audio",     QKeySequence(Qt::ALT | Qt::SHIFT | Qt::Key_5),
              {"Source Monitor", "Program Monitor", "Audio Meters",
@@ -642,19 +661,9 @@ void MainWindow::buildWindowMenu(QMenuBar* menuBar)
                 [this, visible = bp.visible, raiseTab = bp.raiseTab]() {
                     if (m_destroying.load(std::memory_order_acquire)) return;
                     if (!m_timelineWorkspace) return;
+                    setDualMonitorWorkspace(false);
                     setCurrentPage(Page::Timeline);
-                    const auto& docks = m_timelineWorkspace->dockWidgets();
-                    for (auto it = docks.constBegin(); it != docks.constEnd(); ++it) {
-                        bool show = visible.isEmpty() || visible.contains(it.key());
-                        it.value()->setVisible(show);
-                    }
-                    if (!raiseTab.isEmpty()) {
-                        if (auto* d = docks.value(raiseTab))
-                            d->raise();
-                    }
-                    // Recovery: refresh Program Monitor after dock visibility change
-                    if (auto* pm = m_timelineWorkspace->programMonitor())
-                        pm->resetViewState();
+                    m_timelineWorkspace->resetToDefaultDockLayout(visible, raiseTab);
                     statusBar()->showMessage(
                         QString("Workspace applied"), 2000);
                 });
@@ -667,6 +676,7 @@ void MainWindow::buildWindowMenu(QMenuBar* menuBar)
         wsMenu->addAction("Reset to Default Layout", this, [this]() {
             if (m_destroying.load(std::memory_order_acquire)) return;
             if (!m_timelineWorkspace) return;
+            setDualMonitorWorkspace(false);
             setCurrentPage(Page::Timeline);
             m_timelineWorkspace->resetToDefaultDockLayout();
             statusBar()->showMessage("Layout reset to default", 2000);
@@ -676,6 +686,7 @@ void MainWindow::buildWindowMenu(QMenuBar* menuBar)
         wsMenu->addAction("Reset to Saved Layout", this, [this]() {
             if (m_destroying.load(std::memory_order_acquire)) return;
             if (!m_timelineWorkspace) return;
+            setDualMonitorWorkspace(false);
             auto s = rt::appSettings();
             s.beginGroup("workspace/last_session");
             if (m_timelineWorkspace->restoreDockLayout(s))
@@ -732,10 +743,10 @@ void MainWindow::buildWindowMenu(QMenuBar* menuBar)
                     QMenu* presetMenu = wsMenu->addMenu(preset);
                     presetMenu->addAction("Load", this, [this, preset]() {
                         if (m_destroying.load(std::memory_order_acquire)) return;
-                        auto s = rt::appSettings();
-                        s.beginGroup("WorkspacePresets/" + preset);
-                        m_timelineWorkspace->restoreDockLayout(s);
-                        s.endGroup();
+                        if (!restoreWorkspacePreset(preset)) {
+                            statusBar()->showMessage("Could not load workspace '" + preset + "'", 3000);
+                            return;
+                        }
                         // Recovery: refresh Program Monitor after dock layout change
                         if (auto* pm = m_timelineWorkspace->programMonitor())
                             pm->resetViewState();
@@ -841,6 +852,14 @@ void MainWindow::buildWindowMenu(QMenuBar* menuBar)
             colorPanels, static_cast<int>(std::size(colorPanels)));
         addPanelSection(
             audioPanels, static_cast<int>(std::size(audioPanels)));
+        if (dualMonitorWorkspaceActive()) {
+            const PanelEntry specialistPanels[] = {
+                {"Scopes", "Scopes", {}},
+                {"Captions", "Captions", {}},
+                {"Tier List", "Tier List", {}},
+            };
+            addPanelSection(specialistPanels, static_cast<int>(std::size(specialistPanels)));
+        }
     });
 }
 
@@ -933,7 +952,15 @@ void MainWindow::onAutoUpdateCheck(bool available, const QString &version)
         QMessageBox::Yes | QMessageBox::No);
 
     if (result == QMessageBox::Yes) {
-        m_updateChecker->doUpdate(); // starts download
+        m_updateChecker->doUpdate([this] {
+            // A download may finish inside a Save As or another close prompt.
+            // Never start a second close from that nested event loop.
+            if (QApplication::activeModalWidget()) {
+                statusBar()->showMessage(tr("Update deferred. Check for updates again after closing the dialog."), 10000);
+                return;
+            }
+            close();
+        });
     }
 }
 

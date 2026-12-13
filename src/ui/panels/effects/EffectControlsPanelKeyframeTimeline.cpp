@@ -7,8 +7,10 @@
 #include "panels/effects/EffectControlsPanel.h"
 #include "widgets/ScrubbySpinBox.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include "timeline/Clip.h"
+#include "timeline/ClipVisibleRange.h"
 #include "timeline/KeyframeTrack.h"
 #include "command/CommandStack.h"
 #include "edit/EditSession.h"
@@ -17,6 +19,7 @@
 #include "command/commands/EffectCommands.h"
 #include "effects/Effect.h"
 
+#include <QCursor>
 #include <QFrame>
 #include <QGridLayout>
 #include <QPushButton>
@@ -44,6 +47,15 @@
 namespace rt {
 
 namespace {
+// Hover only needs the fixed time strip. A press already resolves the
+// diamond under the pointer, including mask paths overlapping this strip.
+void updateKeyframeHover(QWidget* lane, const QMouseEvent* event, int stripHeight)
+{
+    const bool seek = event && lane->rect().contains(event->pos()) && event->pos().y() < stripHeight;
+    const auto shape = seek ? Qt::PointingHandCursor : Qt::ArrowCursor;
+    if (lane->cursor().shape() != shape) lane->setCursor(shape);
+}
+
 
 OpacityMask* resolveMaskById(Clip* clip, quint64 effectId, uint64_t maskId)
 {
@@ -122,6 +134,7 @@ KeyframeTimeline::KeyframeTimeline(QWidget* parent)
     setMinimumWidth(100);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setMouseTracking(true);
+    setCursor(Qt::ArrowCursor);
     setFocusPolicy(Qt::ClickFocus);
 
     setStyleSheet(QStringLiteral("background: %1;")
@@ -142,25 +155,52 @@ void KeyframeTimeline::setClip(Clip* clip)
     const bool clipChanged = (m_clip != clip);
     m_clip = clip;
     if (clip) {
+        std::tie(m_rangeFirst, m_rangeLast) = clipRange();
         // Refreshes re-call setClip for the same clip: keep a user zoom,
         // only clamped to the clip (it may have been trimmed).
         if (clipChanged || m_viewFit) {
             fitViewToClip();
         } else {
-            const int64_t clipEnd = std::max<int64_t>(1, clip->duration());
-            const int64_t range = std::min(m_viewEnd - m_viewStart, clipEnd);
-            m_viewStart = std::clamp<int64_t>(m_viewStart, 0, clipEnd - range);
-            m_viewEnd = m_viewStart + range;
+            clampViewToRange();
         }
     }
     update();
 }
 
+std::pair<int64_t, int64_t> KeyframeTimeline::clipRange() const
+{
+    if (!m_clip) return {0, 0};
+    return clipVisibleLocalRange(m_ownerTrack, *m_clip);
+}
+
+void KeyframeTimeline::syncClipRange()
+{
+    if (!m_clip) return;
+    const auto [first, last] = clipRange();
+    if (first == m_rangeFirst && last == m_rangeLast) return;
+    m_rangeFirst = first;
+    m_rangeLast = last;
+    // A transition was added/removed/resized: the whole-clip view grows or
+    // shrinks with it (the keyframes keep their times and so shift on
+    // screen, as in Premiere); a user zoom is only kept inside the span.
+    if (m_viewFit) fitViewToClip();
+    else clampViewToRange();
+}
+
+void KeyframeTimeline::clampViewToRange()
+{
+    const int64_t span = std::max<int64_t>(1, m_rangeLast - m_rangeFirst);
+    const int64_t range = std::clamp<int64_t>(m_viewEnd - m_viewStart, 1, span);
+    m_viewStart = std::clamp<int64_t>(m_viewStart, m_rangeFirst,
+                                      m_rangeFirst + span - range);
+    m_viewEnd = m_viewStart + range;
+}
+
 void KeyframeTimeline::fitViewToClip()
 {
-    m_viewStart = 0;
-    m_viewEnd = m_clip ? m_clip->duration() : 0;
-    if (m_viewEnd <= 0) m_viewEnd = 48000 * 10;
+    m_viewStart = m_clip ? m_rangeFirst : 0;
+    m_viewEnd = m_clip ? m_rangeLast : 0;
+    if (m_viewEnd <= m_viewStart) m_viewEnd = m_viewStart + 48000 * 10;
     m_viewFit = true;
 }
 
@@ -177,7 +217,8 @@ void KeyframeTimeline::wheelEvent(QWheelEvent* event)
         return;
     }
 
-    const int64_t clipEnd = std::max<int64_t>(1, m_clip->duration());
+    syncClipRange();
+    const int64_t span = std::max<int64_t>(1, m_rangeLast - m_rangeFirst);
     const int64_t range = std::max<int64_t>(1, m_viewEnd - m_viewStart);
     constexpr int64_t kMinRange = 48000 / 10;   // ~3 frames at 30 fps
     int64_t newRange = range;
@@ -186,17 +227,18 @@ void KeyframeTimeline::wheelEvent(QWheelEvent* event)
         // Wheel up zooms in, about the tick under the pointer.
         const double factor = std::pow(0.8, delta / 120.0);
         newRange = std::clamp<int64_t>(std::llround(range * factor),
-                                       std::min(kMinRange, clipEnd), clipEnd);
+                                       std::min(kMinRange, span), span);
         const int64_t anchor = xToTick(qRound(event->position().x()));
         const double frac = static_cast<double>(anchor - m_viewStart) / range;
         newStart = anchor - std::llround(frac * newRange);
     } else {
         newStart = m_viewStart - std::llround(range * 0.1 * (delta / 120.0));
     }
-    newStart = std::clamp<int64_t>(newStart, 0, clipEnd - newRange);
+    newStart = std::clamp<int64_t>(newStart, m_rangeFirst,
+                                   m_rangeFirst + span - newRange);
     m_viewStart = newStart;
     m_viewEnd = newStart + newRange;
-    m_viewFit = (newRange >= clipEnd);
+    m_viewFit = (newRange >= span);
     update();
     event->accept();
 }
@@ -248,7 +290,7 @@ void KeyframeTimeline::setViewRange(int64_t startTick, int64_t endTick)
 {
     m_viewStart = startTick;
     m_viewEnd = endTick;
-    m_viewFit = startTick <= 0 && (!m_clip || endTick >= m_clip->duration());
+    m_viewFit = startTick <= m_rangeFirst && (!m_clip || endTick >= m_rangeLast);
     update();
 }
 
@@ -267,24 +309,11 @@ int64_t KeyframeTimeline::xToTick(int x) const
     return m_viewStart + static_cast<int64_t>(ratio * (m_viewEnd - m_viewStart));
 }
 
-int KeyframeTimeline::rowY(const PropertyRow* row) const
-{
-    // Use the PropertyRow's actual Y position within its parent container
-    // rather than a calculated rowIndex * kRowHeight. This ensures the
-    // keyframe tracks line up with the effect entries even when section
-    // headers, checkboxes, and other non-row widgets add vertical space
-    // between PropertyRows in the left-side layout.
-    //
-    // The left scrollArea and this KeyframeTimeline share the same Y=0
-    // origin (both are children of the same QSplitter), so the row's
-    // container position maps directly to this widget's coordinates
-    // after subtracting the synced scroll offset.
-    return row->pos().y() + kRowHeight / 2 - m_scrollOffsetY;
-}
-
 int KeyframeTimeline::rowY(const QWidget* row) const
 {
-    return row ? row->pos().y() + kRowHeight / 2 - m_scrollOffsetY : -1;
+    // Drawing, hit testing, and marquee selection all share the actual
+    // visible row center. Mask and property rows need not be the same size.
+    return row ? row->pos().y() + row->height() / 2 - m_scrollOffsetY : -1;
 }
 
 OpacityMask* KeyframeTimeline::resolveMaskPath(const MaskPathId& id) const
@@ -307,7 +336,11 @@ void KeyframeTimeline::paintEvent(QPaintEvent* /*event*/)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
 
-    const auto& tc = Theme::colors();
+    const auto& tc = WorkspaceTheme::colors(WorkspaceTheme::enabled(this));
+
+    // A transition added/removed since the last paint changes where the clip
+    // is seen; lay the view out for that before drawing anything.
+    syncClipRange();
 
     // Background
     p.fillRect(rect(), tc.surface0);
@@ -320,7 +353,8 @@ void KeyframeTimeline::paintEvent(QPaintEvent* /*event*/)
 
 void KeyframeTimeline::drawRuler(QPainter& p)
 {
-    const auto& tc = Theme::colors();
+    const bool compact = WorkspaceTheme::enabled(this);
+    const auto& tc = WorkspaceTheme::colors(compact);
 
     // Ruler background
     QRect rulerRect(0, 0, width(), kRulerHeight);
@@ -331,9 +365,9 @@ void KeyframeTimeline::drawRuler(QPainter& p)
     p.drawLine(0, kRulerHeight - 1, width(), kRulerHeight - 1);
 
     // Time labels
-    p.setPen(tc.textTertiary);
+    p.setPen(compact ? tc.textSecondary : tc.textTertiary);
     QFont rulerFont;
-    rulerFont.setPixelSize(9);
+    rulerFont.setPixelSize(compact ? 10 : 9);
     p.setFont(rulerFont);
 
     int64_t range = m_viewEnd - m_viewStart;
@@ -366,6 +400,9 @@ void KeyframeTimeline::drawRuler(QPainter& p)
             .arg(seconds, 2, 10, QChar('0'))
             .arg(frames, 2, 10, QChar('0'));
 
+        // The narrow inspector has space for MM:SS;FF. Omit only the
+        // redundant zero hours, keeping ticks and hit testing identical.
+        if (compact && width() < 70) tc_str.remove(0, 3);
         p.drawText(x + 2, kRulerHeight - 8, tc_str);
     }
 }
@@ -385,6 +422,18 @@ void KeyframeTimeline::drawClipBar(QPainter& p)
     p.setBrush(QColor(200, 70, 200, 180));
     p.drawRect(barRect);
 
+    // Where a cross-dissolve keeps the clip on screen past its cut, the
+    // strip continues dimmer: keyframes can live (and play) there too.
+    p.setBrush(QColor(200, 70, 200, 70));
+    if (m_rangeFirst < 0) {
+        const int hx0 = tickToX(m_rangeFirst);
+        p.drawRect(QRect(hx0, y, std::max(1, x0 - hx0), kClipBarHeight - 2));
+    }
+    if (m_rangeLast > m_clip->duration()) {
+        const int hx1 = tickToX(m_rangeLast);
+        p.drawRect(QRect(x1, y, std::max(1, hx1 - x1), kClipBarHeight - 2));
+    }
+
     // The clip name already appears in the panel header. Keeping this as a
     // slim duration strip prevents it from covering the first keyframe lane.
 }
@@ -393,20 +442,22 @@ void KeyframeTimeline::drawKeyframeDiamonds(QPainter& p)
 {
     if (!m_clip) return;
 
-    const auto& tc = Theme::colors();
+    const bool compact = WorkspaceTheme::enabled(this);
+    const auto& tc = WorkspaceTheme::colors(compact);
+    const auto& unselected = compact ? tc.textSecondary : tc.textTertiary;
 
     // Draw horizontal divider lines for each visible property row
     p.setPen(QPen(tc.border, 1.0));
     for (const auto* row : m_rows) {
         if (!row->isVisible()) continue;
-        int y = rowY(row) + kRowHeight / 2;
+        const int y = row->geometry().bottom() - m_scrollOffsetY + (compact ? 0 : 1);
         if (y > kRulerHeight && y < height()) {
             p.drawLine(0, y, width(), y);
         }
     }
     for (const auto& lane : m_maskPathLanes) {
         if (!lane.row || !lane.row->isVisible()) continue;
-        int y = rowY(lane.row) + kRowHeight / 2;
+        const int y = lane.row->geometry().bottom() - m_scrollOffsetY + (compact ? 0 : 1);
         if (y > kRulerHeight && y < height())
             p.drawLine(0, y, width(), y);
     }
@@ -449,7 +500,7 @@ void KeyframeTimeline::drawKeyframeDiamonds(QPainter& p)
             // Premiere convention: unselected = neutral grey, selected =
             // the accent color so the user can see exactly which keyframes
             // will move.
-            p.setBrush(selected ? tc.accent : tc.textTertiary);
+            p.setBrush(selected ? tc.accent : unselected);
 
             // Premiere-style per-mode keyframe icon:
             //   Linear            → diamond
@@ -496,7 +547,7 @@ void KeyframeTimeline::drawKeyframeDiamonds(QPainter& p)
             const int x = tickToX(kf.time);
             constexpr int d = kDiamondRadius;
             const bool selected = m_selectedMaskKeys.count({id, kf.time}) > 0;
-            p.setBrush(selected ? tc.accent : tc.textTertiary);
+            p.setBrush(selected ? tc.accent : unselected);
             QPolygonF diamond;
             diamond << QPointF(x, y - d) << QPointF(x + d, y)
                     << QPointF(x, y + d) << QPointF(x - d, y);
@@ -517,7 +568,9 @@ void KeyframeTimeline::drawKeyframeDiamonds(QPainter& p)
 
 void KeyframeTimeline::drawPlayhead(QPainter& p)
 {
-    const auto& tc = Theme::colors();
+    const bool compact = WorkspaceTheme::enabled(this);
+    const auto& tc = WorkspaceTheme::colors(compact);
+    const auto& playhead = compact ? tc.dockTitleActive : tc.playhead;
 
     // Clip-relative playhead
     int64_t relTick = m_playheadTick;
@@ -529,14 +582,14 @@ void KeyframeTimeline::drawPlayhead(QPainter& p)
     if (x < 0 || x > width()) return;
 
     // Thin vertical line (Premiere Pro blue)
-    p.setPen(QPen(tc.playhead, 1.0));
+    p.setPen(QPen(playhead, 1.0));
     p.drawLine(x, 0, x, height());
 
     // Small triangle at top
     QPolygonF tri;
     tri << QPointF(x - 4, 0) << QPointF(x + 4, 0) << QPointF(x, 6);
     p.setPen(Qt::NoPen);
-    p.setBrush(tc.playhead);
+    p.setBrush(playhead);
     p.drawPolygon(tri);
 }
 
@@ -643,16 +696,16 @@ void KeyframeTimeline::mousePressEvent(QMouseEvent* event)
         // A diamond takes priority wherever its click target meets the
         // ruler/duration strip. The old ordering turned top-lane Volume
         // keyframe clicks into playhead scrubs.
+        syncClipRange();
         auto hit = hitTestKeyframe(event->pos());
-        // Ruler / clip-bar area → scrub, clamped to clip edges
+        // Ruler / clip-bar area → scrub, clamped to where the clip is seen
         if (!hit.valid()
             && event->pos().y() < kRulerHeight + kClipBarHeight) {
             m_scrubbing = true;
+            setCursor(Qt::SizeHorCursor);
             int64_t tick = xToTick(event->pos().x());
             if (m_clip) {
-                int64_t clipDur = m_clip->duration();
-                if (tick < 0) tick = 0;
-                if (tick > clipDur) tick = clipDur;
+                tick = std::clamp(tick, m_rangeFirst, m_rangeLast);
                 tick += m_clip->timelineIn();
             }
             emit playheadScrubbed(tick);
@@ -678,6 +731,7 @@ void KeyframeTimeline::mousePressEvent(QMouseEvent* event)
             beginSelectionDrag(xToTick(event->pos().x()));
             setFocus();
             update();
+            if (hasSelectedKeyframes()) emit keyframesSelected();
             return;
         }
         if (hit.track) {
@@ -735,6 +789,7 @@ void KeyframeTimeline::mousePressEvent(QMouseEvent* event)
             // dragged keyframe momentarily collided with them.
             setFocus();
             update();
+            if (hasSelectedKeyframes()) emit keyframesSelected();
             return;
         }
 
@@ -746,6 +801,7 @@ void KeyframeTimeline::mousePressEvent(QMouseEvent* event)
         m_preMarqueeSelection = m_selectedKeys;
         m_preMarqueeMaskSelection = m_selectedMaskKeys;
         m_marqueeActive = true;
+        setCursor(Qt::CrossCursor);
         m_marqueeOrigin = event->pos();
         m_marqueeCurrent = event->pos();
         m_draggingSelection = false;
@@ -807,16 +863,18 @@ void KeyframeTimeline::beginSelectionDrag(int64_t anchorTick)
     }
 
     m_draggingSelection = !m_dragEntries.empty() || !m_maskDragEntries.empty();
+    if (m_draggingSelection) setCursor(Qt::ClosedHandCursor);
 }
 
 void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
 {
+    if (!m_scrubbing && !m_marqueeActive && !m_draggingSelection)
+        updateKeyframeHover(this, event, kRulerHeight + kClipBarHeight);
+
     if (m_scrubbing) {
         int64_t tick = xToTick(event->pos().x());
         if (m_clip) {
-            int64_t clipDur = m_clip->duration();
-            if (tick < 0) tick = 0;
-            if (tick > clipDur) tick = clipDur;
+            tick = std::clamp(tick, m_rangeFirst, m_rangeLast);
             tick += m_clip->timelineIn();
         }
         emit playheadScrubbed(tick);
@@ -869,8 +927,11 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
         (!m_dragEntries.empty() || !m_maskDragEntries.empty())) {
         int64_t currentTick = xToTick(event->pos().x());
         int64_t delta = currentTick - m_dragAnchorTick;
+        // Keys may go anywhere the clip is seen, including the part of a
+        // cross-dissolve past its cut (Premiere's transition handles).
+        const int64_t minTime = m_clip ? m_rangeFirst : 0;
         const int64_t maxTime = m_clip
-            ? std::max<int64_t>(0, m_clip->duration())
+            ? m_rangeLast
             : std::numeric_limits<int64_t>::max();
 
         // Premiere-style magnetism (hold Shift to disable). Snap delta so
@@ -918,8 +979,8 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
             // ~6 px snap radius — wide enough to feel sticky, narrow enough
             // to not interfere with fine placement. Convert to ticks via
             // the local ruler scale (1 px ≈ tickRangePerPx).
-            const double pxPerTick = (m_clip && m_clip->duration() > 0)
-                ? (static_cast<double>(width()) / static_cast<double>(m_clip->duration()))
+            const double pxPerTick = (m_viewEnd > m_viewStart)
+                ? (static_cast<double>(width()) / static_cast<double>(m_viewEnd - m_viewStart))
                 : 1.0;
             const int64_t snapRadiusTicks = pxPerTick > 0.0
                 ? static_cast<int64_t>(6.0 / pxPerTick)
@@ -967,7 +1028,8 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
             latest = std::max(latest, entry.origTime);
         }
         if (earliest != std::numeric_limits<int64_t>::max()) {
-            delta = std::clamp(delta, -earliest, maxTime - latest);
+            delta = std::clamp(delta, minTime - earliest,
+                               std::max(minTime - earliest, maxTime - latest));
         }
 
         // Restore each affected track from its drag-start snapshot. This
@@ -1042,6 +1104,7 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
 
 void KeyframeTimeline::mouseReleaseEvent(QMouseEvent* event)
 {
+    updateKeyframeHover(this, event, kRulerHeight + kClipBarHeight);
     // Re-evaluate the marquee with the release position so a fast drag
     // that stopped firing mouseMoveEvent right before release still has
     // the final rect — otherwise edge keyframes that the cursor swept
@@ -1174,7 +1237,16 @@ void KeyframeTimeline::mouseReleaseEvent(QMouseEvent* event)
         // Repaint to erase the marquee rubber-band; otherwise it stays on
         // screen until something else triggers a repaint.
         update();
+        if (hasSelectedKeyframes()) emit keyframesSelected();
     }
+}
+
+void KeyframeTimeline::clearSelection()
+{
+    if (m_selectedKeys.empty() && m_selectedMaskKeys.empty()) return;
+    m_selectedKeys.clear();
+    m_selectedMaskKeys.clear();
+    update();
 }
 
 void KeyframeTimeline::focusOutEvent(QFocusEvent* event)
@@ -1527,7 +1599,7 @@ void KeyframeTimeline::pasteKeyframes()
         auto& state = (*maskStates)[it->second];
         const int64_t rawTime = pasteTime + entry.relativeTime;
         const int64_t t = std::clamp<int64_t>(
-            rawTime, 0, m_clip ? std::max<int64_t>(0, m_clip->duration()) : INT64_MAX);
+            rawTime, m_clip ? m_rangeFirst : 0, m_clip ? m_rangeLast : INT64_MAX);
         auto keyIt = std::lower_bound(
             state.after.begin(), state.after.end(), t,
             [](const MaskPathKeyframe& kf, int64_t time) { return kf.time < time; });
@@ -1572,7 +1644,7 @@ void KeyframeTimeline::pasteKeyframes()
         if (validMaskPaths.count(e.id) == 0) continue;
         const int64_t rawTime = pasteTime + e.relativeTime;
         const int64_t t = std::clamp<int64_t>(
-            rawTime, 0, m_clip ? std::max<int64_t>(0, m_clip->duration()) : INT64_MAX);
+            rawTime, m_clip ? m_rangeFirst : 0, m_clip ? m_rangeLast : INT64_MAX);
         m_selectedMaskKeys.insert({e.id, t});
     }
 
@@ -1587,6 +1659,7 @@ void KeyframeTimeline::keyPressEvent(QKeyEvent* event)
     // zoom-to-fit).
     if (event->key() == Qt::Key_Backslash && !(event->modifiers()
             & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier))) {
+        syncClipRange();
         fitViewToClip();
         update();
         event->accept();

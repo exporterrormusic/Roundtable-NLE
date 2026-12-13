@@ -62,6 +62,7 @@ private:
     int              m_videoStream{-1};
     double           m_fps{0.0};
     int64_t          m_startPts{0};
+    int64_t          m_nextFrame{-1};
     std::string      m_path;
 
     // Persistent buffer for packet data (avoids per-frame allocation)

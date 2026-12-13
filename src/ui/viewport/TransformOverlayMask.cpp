@@ -652,6 +652,7 @@ bool TransformOverlayWidget::commitPenMask()
     m_masks->push_back(committed);
     m_activeMaskIndex = index;
     m_penDrawing = false;
+    applyToolCursor();
     m_penDraft = OpacityMask{};
     m_drag.reset();
     emit maskCreated(index, committed);
@@ -664,6 +665,7 @@ void TransformOverlayWidget::cancelPenMask() noexcept
 {
     if (!m_penDrawing) return;
     m_penDrawing = false;
+    applyToolCursor();
     m_penDraft = OpacityMask{};
     if (dragMode() == DragMode::DrawMaskPoint)
         m_drag.reset();

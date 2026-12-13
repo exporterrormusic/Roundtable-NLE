@@ -30,6 +30,7 @@
 #pragma once
 
 #include <QObject>
+#include <QMessageBox>
 #include <QString>
 
 #include <atomic>
@@ -37,7 +38,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "threading/WorkerThread.h"
@@ -46,6 +49,8 @@ namespace rt {
 
 class MainWindow;
 class Project;
+struct ProjectSaveState;
+struct DecodedAudioSync;
 
 class ProjectController : public QObject {
 public:
@@ -58,17 +63,39 @@ public:
     void onSaveProject();
     void onSaveProjectAs();
 
+    enum class SaveMode { Save, SaveAs };
+    enum class SaveStatus { Saved, Cancelled, Failed };
+    struct SaveResult {
+        SaveStatus status;
+        QString path;
+        QString error;
+    };
+
+    // Empty callbacks use the native dialogs and the verified project writer.
+    struct SaveServices {
+        std::function<QMessageBox::StandardButton()> askUnsaved;
+        std::function<QString()> choosePath;
+        std::function<bool(const QString&, bool)> confirmDestination;
+        std::function<bool(const Project&, const std::filesystem::path&,
+                           const ProjectSaveState&, bool, std::string&)> write;
+        std::function<void(const QString&)> reportFailure;
+    };
+    void setSaveServices(SaveServices services) { m_saveServices = std::move(services); }
+    [[nodiscard]] SaveResult saveProject(SaveMode mode = SaveMode::Save);
+
     // ── ProjectPanel handlers ───────────────────────────────────────────
     void onCreateProjectFromPanel(const QString& name, uint32_t resW, uint32_t resH,
                                   double fps, const QString& saveDir);
-    void onOpenProjectFromPanel(const QString& name);
+    void onOpenProjectFromPanel(const QString& name, const QString& filePath = {});
     void onDeleteProjectFromPanel(const QString& name, const QString& filePath);
-    void onRenameProjectFromPanel(const QString& oldName, const QString& newName);
-    void onDuplicateProjectFromPanel(const QString& name);
-    void onRevealProjectInExplorer(const QString& name);
+    void onRenameProjectFromPanel(const QString& oldName, const QString& newName, const QString& filePath);
+    void onDuplicateProjectFromPanel(const QString& name, const QString& filePath);
+    void onRevealProjectInExplorer(const QString& name, const QString& filePath);
     void onNewProjectForMedia(const QString& filePath, int64_t atTick, size_t trackIndex);
     void onOpenRecentProjectFromPanel(const QString& filePath);
-    void onExportProject(const QString& name, const QString& dstPath);
+    void onExportProject(const QString& name, const QString& dstPath, const QString& filePath);
+    void onMoveProjectToFolder(const QString& filePath);
+    void onRestoreProject();
     void onProjectsDirChanged(const QString& newDir);
 
     // ── SRT subtitles / chapters ────────────────────────────────────────
@@ -79,7 +106,7 @@ public:
     // ── Core lifecycle ──────────────────────────────────────────────────
     [[nodiscard]] QString projectsDirectory() const;
     void refreshProjectsList();
-    void setCurrentProject(std::unique_ptr<Project> project);
+    bool setCurrentProject(std::unique_ptr<Project> project, const QString& legacySettingsName = {});
     [[nodiscard]] bool checkUnsavedChanges();
     void captureProjectThumbnail();
     void beginAsyncProjectLoad(
@@ -103,15 +130,42 @@ public:
     void onRestoreFromAutoSave();
     void checkCrashRecovery();
     void showGpuFatalError();
-
-    /// Forget the AudioSync blob captured at last save (called when the
-    /// Audio tab is wiped, e.g. on auto-created projects).
-    void clearLastSavedAudioSyncBlob() { m_lastSavedAudioSyncBlob.clear(); }
+    [[nodiscard]] bool recoveryPending() const noexcept { return m_recoveryQueued || m_recoveryWriting; }
+    /// Invalidate queued work only once a save, replacement or close is committed.
+    void retireRecovery();
 
 private:
-    /// Persist the current saved project state before a fatal GPU exit.
-    /// Untitled projects are deliberately excluded, matching auto-save.
+    Project* ensureAudioProject();
+    [[nodiscard]] bool saveAndReport(SaveMode mode);
+    [[nodiscard]] ProjectSaveState captureSaveState(const Project& project) const;
+    void installProject(std::unique_ptr<Project> project, std::unique_ptr<DecodedAudioSync> audio,
+                        const QString& legacySettingsName = {});
+    void offerAudioSyncCopy(const std::filesystem::path& file);
+    void refreshProjectIdentity();
+    void projectPathChanged(const QString& oldPath, const QString& newPath);
+    SaveServices m_saveServices;
+    bool m_saving{false};
+    bool m_checkingUnsaved{false};
+
+    friend struct ProjectRecoveryTestAccess;
+    [[nodiscard]] std::filesystem::path recoveryIdentity();
+    [[nodiscard]] QString untitledRoot() const;
+    void startRecoveryWrite();
+    void reportRecoveryFailure(const QString& path, const QString& error);
+    void recoverPendingSnapshot();
+    bool restoreSnapshot(const std::filesystem::path& identity, bool untitled,
+                         const std::filesystem::path& selected, bool automatic, bool gpu);
     [[nodiscard]] std::filesystem::path saveGpuRecoverySnapshot();
+
+    // UI-owned state. The worker owns only serialized bytes and paths.
+    WorkerThread m_recoveryWriter;
+    uint64_t m_recoveryEpoch{0};
+    uint64_t m_recoveryRevision{0};
+    bool m_recoveryQueued{false};
+    bool m_recoveryWriting{false};
+    bool m_gpuRecovery{false};
+    std::filesystem::path m_untitledIdentity;
+    QString m_untitledRoot;
 
     struct ProjectLoadTask {
         std::shared_ptr<std::atomic<bool>> finished;
@@ -126,10 +180,6 @@ private:
     std::atomic<uint64_t> m_projectLoadGeneration{0};
     std::vector<ProjectLoadTask> m_projectLoadTasks;
 
-    /// Serialized AudioSync state captured at last save — compared on
-    /// auto-save to detect Audio-tab changes (project-lifecycle state,
-    /// moved here from MainWindow during friend-narrowing).
-    std::vector<uint8_t> m_lastSavedAudioSyncBlob;
 };
 
 } // namespace rt

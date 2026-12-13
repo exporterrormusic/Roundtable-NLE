@@ -4,6 +4,7 @@
 
 #include "QtHelpers.h"
 #include "panels/library/LibraryPanel.h"
+#include "panels/library/LibraryImport.h"
 #include "panels/backgrounds/BackgroundDownloadPanel.h"
 #include "panels/characters/CharactersPanel.h"
 #include "panels/characters/PuppetLibraryPanel.h"
@@ -12,6 +13,8 @@
 #include "Settings.h"
 
 #include <QApplication>
+#include <QCache>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QProcess>
@@ -42,6 +45,27 @@ namespace {
 constexpr const char* kBackgroundsDir = "assets/backgrounds";
 constexpr const char* kVideosDir      = "assets/videos";
 constexpr const char* kAudioDir       = "assets/audio";
+
+void filterFolderTree(QTreeWidget* tree, const QString& term)
+{
+    const auto filter = [&term](QTreeWidgetItem* item) {
+        const bool match = item->text(0).contains(term, Qt::CaseInsensitive);
+        if (!match) item->setSelected(false);
+        item->setHidden(!match);
+        return match;
+    };
+    for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+        auto* item = tree->topLevelItem(i);
+        if (!item->childCount()) {
+            filter(item);
+            continue;
+        }
+        bool any = false;
+        for (int j = 0; j < item->childCount(); ++j) any |= filter(item->child(j));
+        if (!any) item->setSelected(false);
+        item->setHidden(!any);
+    }
+}
 
 QStringList kImageFilters() {
     return {"*.png", "*.jpg", "*.jpeg", "*.bmp", "*.gif",
@@ -210,8 +234,7 @@ void LibraryPanel::buildUI()
         debounce->setSingleShot(true);
         debounce->setInterval(200);
         connect(debounce, &QTimer::timeout, this, [this]() {
-            refreshFolderTree(m_bgTree, kBackgroundsDir, kImageFilters(),
-                              m_bgSearch ? m_bgSearch->text().trimmed().toLower() : QString());
+            filterFolderTree(m_bgTree, m_bgSearch->text().trimmed());
         });
         connect(m_bgSearch, &QLineEdit::textChanged,
                 this, [debounce]() { debounce->start(); });
@@ -245,8 +268,7 @@ void LibraryPanel::buildUI()
         debounce->setSingleShot(true);
         debounce->setInterval(200);
         connect(debounce, &QTimer::timeout, this, [this]() {
-            refreshFolderTree(m_videoTree, kVideosDir, kVideoFilters(),
-                              m_videoSearch ? m_videoSearch->text().trimmed().toLower() : QString());
+            filterFolderTree(m_videoTree, m_videoSearch->text().trimmed());
         });
         connect(m_videoSearch, &QLineEdit::textChanged,
                 this, [debounce]() { debounce->start(); });
@@ -269,8 +291,7 @@ void LibraryPanel::buildUI()
         debounce->setSingleShot(true);
         debounce->setInterval(200);
         connect(debounce, &QTimer::timeout, this, [this]() {
-            refreshFolderTree(m_audioTree, kAudioDir, kAudioFilters(),
-                              m_audioSearch ? m_audioSearch->text().trimmed().toLower() : QString());
+            filterFolderTree(m_audioTree, m_audioSearch->text().trimmed());
         });
         connect(m_audioSearch, &QLineEdit::textChanged,
                 this, [debounce]() { debounce->start(); });
@@ -282,6 +303,8 @@ void LibraryPanel::buildUI()
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int) {
         QTimer::singleShot(0, this, [this]() { refreshCurrentTab(); });
     });
+    connect(&library::changes(), &library::LibraryChanges::filesChanged, this,
+            [this](const QStringList&) { refreshCurrentTab(); });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -393,23 +416,23 @@ void LibraryPanel::refreshFolderTree(MediaDragTreeWidget* tree,
     tree->clear();
 
     QDir dir(dirPath);
-    if (!dir.exists()) {
-        // Auto-create the asset folder so users have a clear target to drop files into.
-        QDir().mkpath(dirPath);
-        dir.setPath(dirPath);
-    }
     if (!dir.exists()) return;
 
     const auto& tc = Theme::colors();
 
     // Helper: build an icon for a file, honoring the current view mode.
     QFileIconProvider iconProvider;
+    const auto imageFormats = m_iconMode ? QImageReader::supportedImageFormats() : QList<QByteArray>{};
     auto makeIcon = [&](const QFileInfo& fi) -> QIcon {
+        const QString key = fi.absoluteFilePath() + QLatin1Char('|') + QString::number(fi.size())
+            + QLatin1Char('|') + QString::number(fi.lastModified().toMSecsSinceEpoch())
+            + (m_iconMode ? QStringLiteral("|grid") : QStringLiteral("|list"));
+        if (auto* cached = m_icons.object(key)) return *cached;
+        QIcon icon;
         if (m_iconMode) {
             // Try image thumbnail first; fall back to system file icon.
             const QByteArray ext = fi.suffix().toLower().toLatin1();
-            const auto imgFmts = QImageReader::supportedImageFormats();
-            if (imgFmts.contains(ext)) {
+            if (imageFormats.contains(ext)) {
                 QImageReader r(fi.absoluteFilePath());
                 r.setAutoTransform(true);
                 // Cap source decode to keep refresh snappy on huge images.
@@ -420,10 +443,12 @@ void LibraryPanel::refreshFolderTree(MediaDragTreeWidget* tree,
                 }
                 QImage img = r.read();
                 if (!img.isNull())
-                    return QIcon(QPixmap::fromImage(img));
+                    icon = QIcon(QPixmap::fromImage(img));
             }
         }
-        return iconProvider.icon(fi);
+        if (icon.isNull()) icon = iconProvider.icon(fi);
+        if (!icon.isNull()) m_icons.insert(key, new QIcon(icon), m_iconMode ? 144 : 4);
+        return icon;
     };
 
     // Single-level scan (subfolders rendered as expandable parents).
@@ -432,9 +457,6 @@ void LibraryPanel::refreshFolderTree(MediaDragTreeWidget* tree,
 
     for (const QFileInfo& fi : entries) {
         QString name = fi.fileName();
-        if (!searchTerm.isEmpty() && !name.toLower().contains(searchTerm))
-            continue;
-
         auto* item = new QTreeWidgetItem(tree);
         item->setText(0, name);
         item->setIcon(0, makeIcon(fi));
@@ -450,6 +472,7 @@ void LibraryPanel::refreshFolderTree(MediaDragTreeWidget* tree,
     const QFileInfoList subdirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot,
                                                     QDir::Name | QDir::IgnoreCase);
     for (const QFileInfo& sd : subdirs) {
+        if (sd.fileName().compare(".recovery", Qt::CaseInsensitive) == 0) continue;
         QDir sub(sd.absoluteFilePath());
         const QFileInfoList subEntries = sub.entryInfoList(nameFilters,
             QDir::Files | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase);
@@ -462,8 +485,6 @@ void LibraryPanel::refreshFolderTree(MediaDragTreeWidget* tree,
 
         for (const QFileInfo& fi : subEntries) {
             QString name = fi.fileName();
-            if (!searchTerm.isEmpty() && !name.toLower().contains(searchTerm))
-                continue;
             auto* item = new QTreeWidgetItem(parent);
             item->setText(0, name);
             item->setIcon(0, makeIcon(fi));
@@ -478,6 +499,7 @@ void LibraryPanel::refreshFolderTree(MediaDragTreeWidget* tree,
             delete parent;
         }
     }
+    if (!searchTerm.isEmpty()) filterFolderTree(tree, searchTerm);
 }
 
 void LibraryPanel::setupDoubleClick(MediaDragTreeWidget* tree)
@@ -523,33 +545,8 @@ void LibraryPanel::setupContextMenu(MediaDragTreeWidget* tree, const QString& fi
                 QString dir = QFileInfo(files.first()).absolutePath();
                 settings.setValue("Import/lastDir", dir);
                 settings.sync();
-                // Ensure the target directory exists
-                QDir().mkpath(importDir);
-                for (const QString& srcPath : files) {
-                    QFileInfo fi(srcPath);
-                    QString dstPath = importDir + QStringLiteral("/") + fi.fileName();
-                    if (QFile::exists(dstPath)) {
-                        auto reply = QMessageBox::question(
-                            tree, tr("File Exists"),
-                            tr("\"%1\" already exists in %2.\nOverwrite?")
-                                .arg(fi.fileName(), importDir),
-                            QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
-                            QMessageBox::No);
-                        if (reply == QMessageBox::Cancel)
-                            break;
-                        if (reply == QMessageBox::No)
-                            continue;
-                        QFile::remove(dstPath);
-                    }
-                    if (!QFile::copy(srcPath, dstPath)) {
-                        QMessageBox::warning(tree, tr("Import Failed"),
-                            tr("Failed to copy \"%1\" to %2.")
-                                .arg(fi.fileName(), importDir));
-                    }
-                }
-                // Refresh this tab to show the newly imported file
-                refresh();
-                emit mediaImported(importDir);
+                if (!library::importFiles(tree, files, importDir).isEmpty())
+                    emit mediaImported(importDir);
             }
             return;
         }
@@ -567,13 +564,7 @@ void LibraryPanel::setupContextMenu(MediaDragTreeWidget* tree, const QString& fi
         if (!chosen) return;
 
         if (chosen == deleteAct) {
-            auto reply = QMessageBox::question(tree, tr("Delete"),
-                tr("Permanently delete \"%1\"?\nThis cannot be undone.")
-                    .arg(QFileInfo(oldPath).fileName()),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-            if (reply != QMessageBox::Yes) return;
-            QFile::remove(oldPath);
-            refresh();
+            library::confirmRemoval(tree, importDir, {oldPath});
             return;
         }
 

@@ -80,15 +80,12 @@ void CompositeEngine::submitComposite(FrameRecording& frame)
         m_timingPoolUsed[timingSlot] = true;
     }
 
-    // Per-pass fault isolation: a failed Upload pass disables only that
-    // layer (see PassType::Upload case above, which sets gpuLayers[li].
-    // enabled = false on failure).  The compositor renders the surviving
-    // layers — the user sees one missing layer instead of a blank frame
-    // or a CPU-fallback regression.  This matches RenderPass::optional=true.
-    // The frame is only killed if the Composite pass itself failed below.
-    if (!uploadOk) {
-        spdlog::warn("[RENDER_GRAPH] one or more uploads failed — compositing "
-                     "surviving layers (fault-isolated)");
+    // Submit already-recorded uploads and barriers even if the finished
+    // picture is unusable. A failed exact frame must never reach publication.
+    if (!uploadOk || !frame.passesOk) {
+        spdlog::warn("[RENDER_GRAPH] incomplete composite tick={} uploads={} passes={}",
+                     tick, uploadOk, frame.passesOk);
+        if (frame.forceSyncReadback || !frame.gpuDisplayMode) compOk = false;
     }
 
     // Composite and viewport presentation both submit to the graphics queue.
@@ -115,40 +112,19 @@ void CompositeEngine::submitComposite(FrameRecording& frame)
         // graphicsQueue() falls back to the compute queue on devices
         // where the families coincide, preserving the previous path.
         //
-        // Cross-queue memory visibility (Path C optimisation): walk the
-        // layers vector and find the max producer timeline value across
-        // every CachedFrame the compositor is about to sample.  We
-        // assume one shared producer timeline semaphore — all
-        // prefetch-produced frames currently signal MediaPool's
-        // m_prefetchTimelineSem.  Layers whose frame was CPU-decoded
-        // or composite-output (no producer) contribute 0 and are
-        // ignored.  The wait is added GPU-side via a
-        // VkTimelineSemaphoreSubmitInfo so the prefetch worker thread
-        // does NOT block on vkWaitForFences — the previous per-frame
-        // ~5 ms CPU stall that limited prefetch throughput under
-        // seek-recovery and high playback rates is gone.
-        VkSemaphore producerSem      = VK_NULL_HANDLE;
-        uint64_t    producerMaxValue = 0;
+        GpuWorkSubmission::TimelineWaits waits;
         for (const auto& layer : layers) {
-            if (!layer.frame) continue;
-            const uint64_t semHandle = layer.frame->producerTimelineSem;
-            const uint64_t v         = layer.frame->producerTimelineValue;
-            if (semHandle == 0 || v == 0) continue;
-            // Currently all prefetch frames share one timeline sem.  If
-            // that ever changes, the per-sem map can replace this
-            // single-value tracker; for now we sanity-check the handle.
-            VkSemaphore sem = reinterpret_cast<VkSemaphore>(semHandle);
-            if (producerSem == VK_NULL_HANDLE) producerSem = sem;
-            if (sem == producerSem && v > producerMaxValue)
-                producerMaxValue = v;
+            for (const auto& endpoint : {layer.frame, layer.temporalFrame}) {
+                if (!endpoint) continue;
+                waits.add(reinterpret_cast<VkSemaphore>(endpoint->producerTimelineSem),
+                          endpoint->producerTimelineValue);
+                // Keep producer resources through the fence without retaining
+                // CPU-only image buffers for every layer in the submission ring.
+                if (endpoint->producerTimelineSem || endpoint->gpuReady)
+                    slot.retainForCurrentSlot(endpoint);
+            }
         }
-        if (producerSem != VK_NULL_HANDLE && producerMaxValue != 0) {
-            gpuSubmitOk = slot.submitWithTimelineWait(
-                ctx.graphicsQueue(), frameSem,
-                producerSem, producerMaxValue, nullptr);
-        } else {
-            gpuSubmitOk = slot.submit(ctx.graphicsQueue(), frameSem, nullptr);
-        }
+        gpuSubmitOk = slot.submitWithTimelineWaits(ctx.graphicsQueue(), frameSem, waits);
     }
     frame.splitSubmit = FrameRecording::SplitClock::now();
 
@@ -202,6 +178,11 @@ std::shared_ptr<CachedFrame> CompositeEngine::buildCompositeResult(
     result->width  = outW;
     result->height = outH;
     result->stride = outW * 4;
+    const bool hasPendingSourceFallback = std::any_of(
+        layers.begin(), layers.end(), [](const LayerInfo& layer) {
+            return layer.sourceFallbackPending;
+        });
+    result->provisionalSource = hasPendingSourceFallback || !frame.uploadOk || !frame.passesOk;
 
     // forceSyncReadback (export / Export Preview): the caller consumes
     // the CPU pixels on the SAME thread immediately after this returns,
@@ -244,63 +225,58 @@ std::shared_ptr<CachedFrame> CompositeEngine::buildCompositeResult(
     }
 
     if (readbackOk && gpuDisplayMode && !forceSyncReadback) {
-        auto compPtr = compositor;
-        uint32_t rW = outW, rH = outH;
-        const uint32_t readbackSlot = compPtr->outputSlot();
-        result->lazyReadback = [compPtr, rW, rH, readbackSlot](std::vector<uint8_t>& px) -> bool {
-            const size_t imgBytes = static_cast<size_t>(rW) * rH * 4;
-            px.resize(imgBytes);
-            return compPtr->mapAndCopyReadbackSlot(readbackSlot, px);
+        const auto completion = m_gpuSubmission->lastCompletion();
+        const auto slot = compositor->outputSlot();
+        const auto generation = compositor->readbackGeneration(slot);
+        result->lazyReadback = [compositor, completion, slot, generation](std::vector<uint8_t>& px) {
+            return completion->ready() && compositor->mapAndCopyReadbackSlot(slot, px, generation);
         };
     } else if (readbackOk) {
-        const size_t imgBytes = static_cast<size_t>(outW) * outH * 4;
-        if (!nv12ReadbackOk && m_compositeLru.size() >= kCacheSize) {
-            auto& victim = m_compositeLru[m_compositeLruIdx];
-            if (victim.frame && victim.frame.use_count() == 1 &&
-                victim.frame->pixels.size() == imgBytes)
-            {
-                result->pixels = std::move(victim.frame->pixels);
-            }
-        }
-        // Wait for the just-submitted composite + recordReadback to
-        // finish on the GPU before reading staging memory.  Without
-        // this, mapAndCopyReadback races the DMA into staging and
-        // returns a mix of the new frame's pixels and whatever the
-        // previous frame left behind — visible at cuts as "top of the
-        // previous frame leaking into the next one" because the GPU
-        // hasn't yet fully overwritten the staging buffer.  The
-        // lazyReadback path (GPU display mode) is unaffected — it runs
-        // from the FrameProducer after its own fence wait.
-        if (gpuSubmitOk && m_gpuSubmission) {
-            // 5-second timeout — same as other waits in this file;
-            // generous enough to survive a heavy frame, short enough to
-            // surface a wedged device instead of hanging the export.
+        {
             constexpr uint64_t kReadbackWaitNs = 5'000'000'000ull;
             ExportStageTimer waitTimer(exportStageTimes().readbackWaitUs);
-            if (!m_gpuSubmission->waitForCompletion(kReadbackWaitNs)) {
-                spdlog::warn("[RENDER_GRAPH] readback fence wait timed out — "
-                             "frame may contain partial/stale pixels");
+            if (!gpuSubmitOk || !m_gpuSubmission ||
+                !m_gpuSubmission->waitForCompletion(kReadbackWaitNs)) {
+                // waitForCompletion leaves the slot in flight on failure.
+                spdlog::error("[RENDER_GRAPH] incomplete GPU readback tick={}", frame.tick);
+                return nullptr;
             }
         }
         ExportStageTimer copyTimer(exportStageTimes().readbackCopyUs);
         if (nv12ReadbackOk) {
             result->stride = 0;
-            result->nv12 = compositor->mappedNv12(result->nv12Size,
-                                                  result->nv12Stride);
+            result->nv12 = compositor->mappedNv12(result->nv12Size, result->nv12Stride);
+            if (!result->hasNv12()) return nullptr;
         } else {
-            compositor->mapAndCopyReadback(result->pixels);
+            // Borrow storage only when success will replace the cache entry.
+            // A failed copy leaves the old bytes untouched. Restore ownership
+            // so subsequent cache hits still have a complete picture.
+            CachedFrame* borrowed = nullptr;
+            if (allowLruInsert && !result->provisionalSource &&
+                m_compositeLru.size() >= kCacheSize) {
+                auto& victim = m_compositeLru[m_compositeLruIdx];
+                if (victim.frame && victim.frame.use_count() == 1 &&
+                    victim.frame->pixels.size() == static_cast<size_t>(outW) * outH * 4) {
+                    borrowed = victim.frame.get();
+                    result->pixels = std::move(victim.frame->pixels);
+                }
+            }
+            if (!compositor->mapAndCopyReadback(result->pixels)) {
+                if (borrowed) borrowed->pixels = std::move(result->pixels);
+                spdlog::error("[RENDER_GRAPH] readback copy failed tick={}", frame.tick);
+                return nullptr;
+            }
         }
+    } else if (forceSyncReadback || !gpuDisplayMode) {
+        spdlog::error("[RENDER_GRAPH] no readback recorded tick={}", frame.tick);
+        return nullptr;
     }
 
     // A nearest-sampled temporal fallback is intentionally provisional:
     // the next request must rebuild once both exact endpoints arrive.
     // Caching that output by tick would make the clip remain sampled for
     // the lifetime of the LRU entry even though optical flow is selected.
-    const bool hasPendingSourceFallback = std::any_of(
-        layers.begin(), layers.end(), [](const LayerInfo& layer) {
-            return layer.sourceFallbackPending;
-        });
-    result->provisionalSource = hasPendingSourceFallback;
+    if (forceSyncReadback && result->provisionalSource) return nullptr;
 
     // allowLruInsert is false for nested-sequence inner composites:
     // their CPU result is the inner timeline WITHOUT the SequenceClip
@@ -308,7 +284,7 @@ std::shared_ptr<CachedFrame> CompositeEngine::buildCompositeResult(
     // shared (tick,w,h)-keyed LRU, flickering the nested clip every
     // other frame.
     // An NV12 export frame has no BGRA pixels for any other consumer.
-    if (allowLruInsert && !hasPendingSourceFallback && !result->gpuReady &&
+    if (allowLruInsert && !result->provisionalSource && !result->gpuReady &&
         !result->hasNv12()) {
         insertLru(cacheKey, result);
     }

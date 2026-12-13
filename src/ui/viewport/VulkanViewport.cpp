@@ -20,6 +20,7 @@
 #include <QPainter>
 #include <QVBoxLayout>
 #include <QCursor>
+#include <QGuiApplication>
 #include <QRegion>
 
 #include <spdlog/spdlog.h>
@@ -213,6 +214,33 @@ void VulkanViewport::scheduleDeferredRedraw()
     }, Qt::QueuedConnection);
 }
 
+void VulkanViewport::schedulePresentRetry()
+{
+    if (m_presentRetryQueued.exchange(true))
+        return;
+    QTimer::singleShot(kPresentRetryMs, this, [this]() {
+        m_presentRetryQueued.store(false);
+        if (!m_gpuActive)
+            return;
+        if (m_pendingValid || m_sourceView != VK_NULL_HANDLE)
+            presentFrame();
+        else
+            presentClearFrame();
+    });
+}
+
+void VulkanViewport::handleNoSwapchainImage()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (m_acquireLateSince == std::chrono::steady_clock::time_point{})
+        m_acquireLateSince = now;
+    if (m_swapchain->needsRecreation() || now - m_acquireLateSince > kStuckSwapchain) {
+        m_acquireLateSince = {};
+        handleResize();
+    }
+    schedulePresentRetry();
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  Qt Events
 // ═════════════════════════════════════════════════════════════════════════════
@@ -295,14 +323,19 @@ HCURSOR buildHCursor(const QCursor& c, bool& owned)
             HBITMAP mask = CreateBitmap(w, h, 1, 1, nullptr);
             ICONINFO ii{};
             ii.fIcon    = FALSE;          // FALSE ⇒ cursor (uses hotspot)
-            ii.xHotspot = static_cast<DWORD>(c.hotSpot().x());
-            ii.yHotspot = static_cast<DWORD>(c.hotSpot().y());
+            // QCursor hotspots are logical. The DIB and ICONINFO use device pixels.
+            const qreal dpr = pm.devicePixelRatio();
+            ii.xHotspot = static_cast<DWORD>(std::clamp(qRound(c.hotSpot().x() * dpr), 0, w - 1));
+            ii.yHotspot = static_cast<DWORD>(std::clamp(qRound(c.hotSpot().y() * dpr), 0, h - 1));
             ii.hbmMask  = mask;
             ii.hbmColor = color;
             HCURSOR hc = reinterpret_cast<HCURSOR>(CreateIconIndirect(&ii));
             if (mask)  DeleteObject(mask);
-            if (color) DeleteObject(color);
-            if (hc) { owned = true; return hc; }
+            if (hc) {
+                DeleteObject(color);
+                owned = true;
+                return hc;
+            }
         }
         if (color) DeleteObject(color);
         // fall through to a shape fallback if bitmap path failed
@@ -319,6 +352,7 @@ HCURSOR buildHCursor(const QCursor& c, bool& owned)
         case Qt::ClosedHandCursor:
         case Qt::PointingHandCursor: id = IDC_HAND;  break;
         case Qt::CrossCursor:     id = IDC_CROSS;    break;
+        case Qt::IBeamCursor:     id = IDC_IBEAM;    break;
         default:                  id = IDC_ARROW;    break;
     }
     return LoadCursorW(nullptr, id);   // shared — owned stays false
@@ -331,7 +365,8 @@ LRESULT CALLBACK cursorSubclassProc(HWND hwnd, UINT msg,
     VulkanViewport* self = (it != g_cursorSubclassMap.end()) ? it->second : nullptr;
     WNDPROC orig = self ? reinterpret_cast<WNDPROC>(self->origWndProc()) : nullptr;
 
-    if (self && msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+    if (self && msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT
+        && !QGuiApplication::overrideCursor()) {
         if (auto hc = reinterpret_cast<HCURSOR>(self->winCursor())) {
             ::SetCursor(hc);
             return TRUE;   // handled — stop Windows resetting to arrow
@@ -348,10 +383,10 @@ void VulkanViewport::installCursorSubclass()
     if (!m_nativeWindow || m_origWndProc) return;
     HWND hwnd = reinterpret_cast<HWND>(m_nativeWindow->winId());
     if (!hwnd) return;
-    g_cursorSubclassMap[hwnd] = this;
     m_origWndProc = reinterpret_cast<void*>(SetWindowLongPtrW(
         hwnd, GWLP_WNDPROC,
         reinterpret_cast<LONG_PTR>(&cursorSubclassProc)));
+    if (m_origWndProc) g_cursorSubclassMap[hwnd] = this;
 }
 
 void VulkanViewport::removeCursorSubclass()
@@ -377,6 +412,10 @@ void VulkanViewport::removeCursorSubclass() {}
 
 void VulkanViewport::setViewportCursor(const QCursor& cursor)
 {
+    // Mouse moves often resolve to the same cursor. Reuse its native handle.
+    if (m_desiredCursor == cursor && this->cursor() == cursor
+        && (!m_nativeWindow || m_nativeWindow->cursor() == cursor))
+        return;
     m_desiredCursor = cursor;
 
     // Qt-level set (covers non-Windows + keeps the widget tree consistent).
@@ -385,17 +424,19 @@ void VulkanViewport::setViewportCursor(const QCursor& cursor)
     setCursor(cursor);
 
 #ifdef _WIN32
-    // Build the native HCURSOR the WM_SETCURSOR subclass will force onto
-    // the surface.  Replace (and free, if we own it) the previous one.
-    if (m_winCursor && m_winCursorOwned)
-        DestroyIcon(reinterpret_cast<HICON>(m_winCursor));
+    if (!m_nativeWindow || !m_origWndProc) return;
+    auto previous = m_winCursorOwned ? reinterpret_cast<HICON>(m_winCursor) : nullptr;
     bool owned = false;
     m_winCursor = reinterpret_cast<void*>(buildHCursor(cursor, owned));
     m_winCursorOwned = owned;
 
-    // Apply immediately so it changes without waiting for the next move.
-    if (m_winCursor)
+    // Tool changes may originate from a toolbar or a shortcut in another
+    // panel. Only update the system pointer over this exact child window.
+    POINT pos{};
+    if (m_winCursor && !QGuiApplication::overrideCursor() && GetCursorPos(&pos)
+        && WindowFromPoint(pos) == reinterpret_cast<HWND>(m_nativeWindow->winId()))
         ::SetCursor(reinterpret_cast<HCURSOR>(m_winCursor));
+    if (previous) DestroyIcon(previous);
 #endif
 }
 

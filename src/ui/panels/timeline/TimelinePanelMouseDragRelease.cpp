@@ -18,6 +18,8 @@
 #include "command/commands/TransitionCmds.h"
 
 #include <QToolTip>
+#include <QGuiApplication>
+#include <QScrollArea>
 
 #include <spdlog/spdlog.h>
 
@@ -60,6 +62,11 @@ void TimelinePanel::mouseReleaseEvent(QMouseEvent* event)
         m_dragTool->release(*event);
 
     endDrag(DragEnd::Committed);
+    if (m_verticalScroll->viewport()->rect().contains(
+            m_verticalScroll->viewport()->mapFrom(this, event->position().toPoint()))) {
+        m_toolHoverPos = event->position();
+        updateCursorForTool(event->modifiers());
+    }
 
     // NOTE: the edit-point bracket is deliberately NOT cleared on release.
     // A plain edge/seam click (no drag) primes a ClipTrim* drag and
@@ -169,9 +176,9 @@ void TimelinePanel::resetDragState()
     if (m_ghostOverlay) m_ghostOverlay->hide();
     if (m_clipDragScrollTimer) m_clipDragScrollTimer->stop();
     m_clipDragLastMovePos = QPointF();
-    setCursor(Qt::ArrowCursor);
-    for (auto tw : m_trackWidgets)
-        tw->setHoverEdgeTick(-1);
+    m_toolHoverPos.reset();
+    clearToolHover();
+    updateCursorForTool(QGuiApplication::keyboardModifiers());
     m_snapEngine.resetHysteresis();
     // The snap-indicator (white dashed line) is a transient drag affordance:
     // it must disappear the moment the drag/roll/trim ends, not linger until

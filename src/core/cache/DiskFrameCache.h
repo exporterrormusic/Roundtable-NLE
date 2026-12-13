@@ -25,6 +25,7 @@
 #pragma once
 
 #include "FrameCache.h"
+#include "FrameDiskStorage.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -80,7 +81,7 @@ public:
                                 ResolutionTier tier) const;
 
     /// Remove all cached frames for a media file from disk.
-    void evictMedia(uint64_t mediaId);
+    void evictMedia(uint64_t mediaId, bool unregister = false);
 
     // ── Configuration ───────────────────────────────────────────────────
 
@@ -101,7 +102,7 @@ public:
     /// dropping oldest from there).
     [[nodiscard]] size_t writeQueueSize() const
     {
-        std::lock_guard lock(m_writerMutex);
+        std::lock_guard lock(m_mutex);
         return m_writeQueue.size();
     }
 
@@ -138,7 +139,6 @@ private:
 
     // ── Helpers ─────────────────────────────────────────────────────────
     std::string computePathHash(const std::filesystem::path& filePath) const;
-    std::string getPathHash(uint64_t mediaId) const;
     std::filesystem::path framePath(const std::string& hash,
                                     int64_t frameNumber,
                                     ResolutionTier tier) const;
@@ -147,7 +147,7 @@ private:
                     const CachedFrame& frame) const;
     std::shared_ptr<CachedFrame> readFrame(
         const std::filesystem::path& path,
-        uint64_t mediaId) const;
+        uint64_t mediaId, ResolutionTier tier) const;
 
     void writerThread(std::stop_token stop);
     void enforceBudget();
@@ -155,18 +155,30 @@ private:
 
     // ── State ───────────────────────────────────────────────────────────
     std::filesystem::path m_cacheDir;
-    size_t                m_budget;
+    struct Registration {
+        std::string hash;
+        uint64_t revision;
+    };
+    struct Write {
+        DiskKey key;
+        uint64_t revision;
+        std::shared_ptr<CachedFrame> frame;
+    };
+    void removeFiles(const std::vector<DiskKey>& keys, bool trim = false);
+    void updateStatsLocked();
 
-    mutable std::mutex m_mutex; // guards m_mediaToHash, m_diskIndex
-    std::unordered_map<uint64_t, std::string>      m_mediaToHash; // runtime id → hash
-    std::unordered_set<DiskKey, DiskKeyHash>        m_diskIndex;   // what's on disk
-
-    // Write-behind thread
-    // Stopped first in the destructor: the writer uses the members below.
-    WorkerThread             m_writer;
-    mutable std::mutex       m_writerMutex;
+    std::atomic<size_t> m_budget;
+    // Serialize directory changes and file promotion/eviction independently
+    // of admission and lookups. Never acquire this while holding m_mutex.
+    std::mutex m_maintenance;
+    mutable std::mutex m_mutex;
+    uint64_t m_revision = 0;
+    std::unordered_map<uint64_t, Registration> m_mediaToHash;
+    frame_disk::Index<DiskKey, DiskKeyHash> m_diskIndex;
+    WorkerThread m_writer;
     std::condition_variable_any m_writerCv;   // waits on the writer's stop_token
-    std::deque<std::shared_ptr<CachedFrame>> m_writeQueue;
+    std::deque<Write> m_writeQueue;
+    size_t m_queuedBytes = 0;
 
     // Hard ceiling on the write queue (UPGRADE_PLAN 2026-05-22 v4).
     //

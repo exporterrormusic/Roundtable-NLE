@@ -203,6 +203,7 @@ private:
     double m_thresholdPx{kDefaultThresholdPx};
     double m_pps{100.0};
     std::vector<SnapTarget> m_targets;
+    size_t m_sortedTargetCount{0};  // custom targets appended later retain their tie order
 
     /// Hysteresis: tick of the target we're currently locked onto (or
     /// INT64_MIN when not stuck). Mutable so snap() / snapPair() can remain
@@ -545,12 +546,10 @@ public:
     [[nodiscard]] static EditPoint findEditPoint(const Track& track, int64_t nearTime);
 
 private:
-    /// Keep keys in [localIn, localOut), rebasing to the surviving clip's zero.
-    /// Shared by overwrite remnants and explicit cuts so keys stay on the
-    /// original timeline position instead of replaying on a cloned right half.
-    static void sliceClipKeyframes(Clip& clip, int64_t localIn, int64_t localOut);
-    [[nodiscard]] static std::unique_ptr<Command> sliceClipKeyframesCommand(
-        Clip& clip, int64_t localIn, int64_t localOut);
+    /// For a cloned right piece that starts `localIn` into the original:
+    /// shift every key back by localIn so each stays on its timeline tick.
+    /// All keys are kept (Premiere): off-piece keys still shape the curve.
+    static void rebaseClipKeyframes(Clip& clip, int64_t localIn);
 
     /// Internal split that accepts an optional group-remap table.
     /// When splitting multiple clips from the same group, the remap table

@@ -500,8 +500,8 @@ bool AudioSync::isShotScript() const
 
 QString AudioSync::activeScriptName() const
 {
-    auto it = m_scriptSessions.find(m_activeScriptKey);
-    return it != m_scriptSessions.end() ? QString::fromStdString(it->second.displayName) : QString();
+    auto it = m_sessions->sessions.find(m_sessions->activeKey);
+    return it != m_sessions->sessions.end() ? QString::fromStdString(it->second.displayName) : QString();
 }
 
 std::vector<ShowShot> AudioSync::showShots() const
@@ -547,20 +547,22 @@ void AudioSync::setShotOverride(const ScriptLine& line, const std::string& shot)
     const std::string before = (it != session().shotOverrides.end()) ? it->second : std::string{};
     if (before == shot) return;
 
-    const std::string sessionKey = m_activeScriptKey;
-    auto apply = [this, key, sessionKey](const std::string& value) {
+    const std::string sessionKey = m_sessions->activeKey;
+    auto apply = [this, guard = QPointer<AudioSync>(this), owner = std::weak_ptr(m_sessions),
+                  key, sessionKey, identity = session().identity](const std::string& value) {
+        if (!guard || owner.lock() != m_sessions) return;
         if (m_destroying.load(std::memory_order_acquire)) return;
-        const bool active = (sessionKey == m_activeScriptKey);
-        auto sit = m_scriptSessions.find(sessionKey);
-        if (!active && sit == m_scriptSessions.end()) return;
-        auto& overrides = active ? session().shotOverrides : sit->second.shotOverrides;
+        const bool active = (sessionKey == m_sessions->activeKey);
+        auto sit = m_sessions->sessions.find(sessionKey);
+        if (sit == m_sessions->sessions.end() || sit->second.identity != identity) return;
+        auto& overrides = m_sessions->edit(sessionKey).shotOverrides;
         if (value.empty()) overrides.erase(key);
         else               overrides[key] = value;
         if (active) populateScriptList();
     };
     apply(shot);
     if (m_commandStack) {
-        m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
+        m_commandStack->pushWithoutExecute(std::make_unique<AudioSessionCommand>(
             "Set Shot",
             [apply, shot]() { apply(shot); },
             [apply, before]() { apply(before); }));
@@ -620,7 +622,9 @@ QWidget* AudioSync::createShotTag(const ScriptLine& line, int width)
         const std::string picked = chosen->data().toString().toStdString();
         // Deferred: the rebuild deletes this button, which is still in its
         // own clicked() handler here.
-        QTimer::singleShot(0, this, [this, line, picked]() { setShotOverride(line, picked); });
+        QTimer::singleShot(0, this, [this, line, picked, identity = session().identity]() {
+            if (session().identity == identity) setShotOverride(line, picked);
+        });
     });
     return btn;
 }

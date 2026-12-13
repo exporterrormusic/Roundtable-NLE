@@ -11,6 +11,9 @@
 #include "NotificationCenter.h"
 #include "PathUtils.h"
 #include "ProjectController.h"
+#include "LibraryFiles.h"
+#include "panels/library/LibraryImport.h"
+#include "ClipRenderers.h"
 #include "ShortcutManager.h"
 
 // Composite service (for modal-dialog compositor suppression)
@@ -154,6 +157,8 @@ void MainWindow::buildPanels()
     // ── Page 2: AUDIO ───────────────────────────────────────────────────
     m_voiceGenerationService = new VoiceGenerationService(this);
     m_audioSync = new AudioSync(this);
+    if (m_currentProject && m_currentProject->audioSessions())
+        m_audioSync->bindAudioSessions(m_currentProject->audioSessions());
     if (m_commandStack) m_audioSync->setCommandStack(m_commandStack);
     if (m_audioEngine) m_audioSync->setAudioEngine(m_audioEngine);
     m_voiceGenerationPanel = new VoiceGenerationPanel(
@@ -586,23 +591,18 @@ void MainWindow::buildPanels()
         connect(bin, &ProjectBin::sequencesChanged, this, [this]() {
             if (m_destroying.load(std::memory_order_acquire)) return;
             if (!m_currentProject) return;
-            // After add/delete/duplicate, ensure the active timeline is still valid
-            Timeline* active = m_currentProject->sequence(m_currentProject->activeSequenceIndex());
-            if (active && active != m_timeline) {
-                // Active sequence changed — switch to it
-                m_timeline = active;
-                if (m_timelineWorkspace) m_timelineWorkspace->setTimeline(active);
-                if (m_playbackController) m_playbackController->setTimeline(active);
-                if (m_exportPanel) {
-                    m_exportPanel->setTimeline(active);
-                    m_exportPanel->setProject(m_currentProject.get());
-                }
-                if (m_timelineWorkspace && m_timelineWorkspace->timelinePanel())
-                    m_timelineWorkspace->timelinePanel()->rebuildTracks();
-                if (auto* pm = programMonitor()) pm->refresh();
+            if (auto* monitor = m_timelineWorkspace->sourceMonitor();
+                monitor && monitor->isSequenceLoaded() &&
+                monitor->sequenceIndex() >= m_currentProject->sequenceCount())
+                monitor->clearClip();
+            // Emitters still own the outgoing object here, including during undo.
+            // Use the normal sequence handoff for transport, export and observers.
+            if (m_currentProject->timeline() != m_timeline) {
+                switchSequence(m_currentProject->activeSequenceIndex());
+                return;
             }
-            // Refresh the bin list and sequence tabs
-            if (auto* b = projectBin()) b->refreshSequences();
+            // The bin updates its own items before emitting this signal.
+            // Rebuilding its tree here can destroy an active inline editor.
             if (m_timelineWorkspace)
                 m_timelineWorkspace->refreshSequenceTabs();
         });
@@ -703,6 +703,24 @@ void MainWindow::buildPanels()
     connect(m_timelineWorkspace, &TimelineWorkspace::sequenceTabChanged,
             this, [this](size_t idx) { switchSequence(idx); });
 
+    connect(m_timelineWorkspace, &TimelineWorkspace::sequenceTabDuplicateRequested,
+            this, [this](size_t index) {
+        if (auto* bin = projectBin()) bin->duplicateSequence(index);
+    });
+    connect(m_timelineWorkspace, &TimelineWorkspace::sequenceTabRenameRequested,
+            this, [this](size_t index) {
+        auto* seq = m_currentProject ? m_currentProject->sequence(index) : nullptr;
+        if (!seq) return;
+        const auto id = seq->id();
+        bool accepted = false;
+        const auto name = QInputDialog::getText(this, tr("Rename Sequence"), tr("Sequence name"),
+            QLineEdit::Normal, QString::fromStdString(seq->name()), &accepted).trimmed();
+        if (!accepted || name.isEmpty() || !m_currentProject) return;
+        auto* target = m_currentProject->sequence(index);
+        if (target && target->id() == id)
+            if (auto* bin = projectBin()) bin->renameSequence(index, name);
+    });
+
     // ── Wire sequence tab settings request ──────────────────────────────
     connect(m_timelineWorkspace, &TimelineWorkspace::sequenceTabSettingsRequested,
             this, &MainWindow::onSequenceSettingsRequested);
@@ -725,6 +743,13 @@ void MainWindow::buildPanels()
             m_exportPanel->setTimeline(nullptr);
         m_timeline = nullptr;
 
+        // Capture standalone edits before the first write. A failed save must
+        // leave the live store dirty so Save As and recovery can retry it.
+        const auto sessions = m_audioSync ? m_audioSync->audioSessions() : nullptr;
+        project->setAudioSessions(sessions);
+        if (sessions && sessions->hasUnsavedChanges())
+            project->setAudioSyncBlob(sessions->serializeToBlob());
+
         // Save the auto-created project to disk so it survives swaps and
         // can be reopened from the PROJECTS page later.  Without this, an
         // auto-created project (from Project Bin "New Sequence" with no
@@ -734,24 +759,28 @@ void MainWindow::buildPanels()
             QString projName = QString::fromStdString(project->name());
             QString projDir = projectsDirectory();
             QString projectFolder = projDir + "/" + projName;
-            QDir().mkpath(projectFolder);
             std::filesystem::path savePath =
                 (projectFolder + "/" + projName + ".rtp").toStdWString();
-            project->setFilePath(savePath);
             ProjectSerializer serializer;
-            if (serializer.save(*project, savePath)) {
+            if (library::validLeaf(projName) &&
+                library::isManagedProject(projDir, QFileInfo(savePath).absoluteFilePath()) &&
+                QDir().mkpath(projectFolder) && serializer.saveNew(*project, savePath)) {
+                project->setFilePath(savePath);
+                if (sessions) sessions->markSaved();
                 spdlog::info("Auto-created project saved to: {}",
                              pathToUtf8(savePath));
                 addToRecentFiles(QString::fromStdString(pathToUtf8(savePath)));
             } else {
+                project->setFilePath({});
+                project->setModified(true);
+                statusBar()->showMessage(tr("Project not saved. Use Save As to choose a new location."), 8000);
                 spdlog::warn("Failed to save auto-created project '{}'",
                              projName.toStdString());
             }
         }
 
         // MainWindow takes ownership of the auto-created project
-        m_currentProject.reset(project);
-        m_projectController->clearLastSavedAudioSyncBlob();
+        adoptCurrentProject(std::unique_ptr<Project>(project));
         if (m_currentProject->timeline()) {
             m_timeline = m_currentProject->timeline();
             if (m_timelineWorkspace)
@@ -762,6 +791,8 @@ void MainWindow::buildPanels()
                 m_exportPanel->setTimeline(m_timeline);
         }
         QString name = QString::fromStdString(m_currentProject->name());
+        if (m_projectPanel)
+            m_projectPanel->setCurrentProjectName(name, QString::fromStdString(pathToUtf8(m_currentProject->filePath())));
         setWindowTitle(QString("ROUNDTABLE NLE %1 \u2014 %2")
                        .arg(ROUNDTABLE_VERSION).arg(name));
         if (auto* bin = projectBin())
@@ -854,8 +885,8 @@ void MainWindow::buildPanels()
         return !m_destroying.load(std::memory_order_acquire) && m_comfyPanel
             && m_comfyPanel->isRendering();
     });
-    // Queued: the recovery copy is written after the panel finished updating.
-    connect(m_comfyPanel, &ComfyPanel::renderRecorded, this, &MainWindow::onAutoSave, Qt::QueuedConnection);
+    // The controller queues capture with the current project generation.
+    connect(m_comfyPanel, &ComfyPanel::renderRecorded, this, &MainWindow::onAutoSave);
     connect(m_comfyPanel, &ComfyPanel::assembleRequested, this, [this]() {
         if (m_destroying.load(std::memory_order_acquire)) return;
         if (!m_currentProject || !m_comfyPanel) return;
@@ -1017,22 +1048,36 @@ void MainWindow::buildPanels()
     });
 
     // ── Wire ProjectPanel signals ────────────────────────────────────
+    connect(&library::changes(), &library::LibraryChanges::filesChanged, this,
+            [this](const QStringList& paths) {
+        for (const auto& path : paths) {
+            const auto file = QFileInfo(path).filesystemAbsoluteFilePath();
+            if (m_timelineWorkspace && m_mediaPool && m_mediaPool->isPathOpen(file))
+                m_timelineWorkspace->refreshChangedMedia(file);
+            else
+                invalidateTierListRenderCache(pathToUtf8(file));
+        }
+    });
     connect(m_projectPanel, &ProjectPanel::createProject,
             this, &MainWindow::onCreateProjectFromPanel);
     connect(m_projectPanel, &ProjectPanel::openProject,
-            this, &MainWindow::onOpenProjectFromPanel);
+            m_projectController.get(), &ProjectController::onOpenProjectFromPanel);
     connect(m_projectPanel, &ProjectPanel::deleteProject,
-            this, &MainWindow::onDeleteProjectFromPanel);
+            m_projectController.get(), &ProjectController::onDeleteProjectFromPanel);
+    connect(m_projectPanel, &ProjectPanel::moveProjectToFolder,
+            m_projectController.get(), &ProjectController::onMoveProjectToFolder);
+    connect(m_projectPanel, &ProjectPanel::restoreProjectRequested,
+            m_projectController.get(), &ProjectController::onRestoreProject);
     connect(m_projectPanel, &ProjectPanel::renameProject,
-            this, &MainWindow::onRenameProjectFromPanel);
+            m_projectController.get(), &ProjectController::onRenameProjectFromPanel);
     connect(m_projectPanel, &ProjectPanel::duplicateProject,
-            this, &MainWindow::onDuplicateProjectFromPanel);
+            m_projectController.get(), &ProjectController::onDuplicateProjectFromPanel);
     connect(m_projectPanel, &ProjectPanel::revealInExplorer,
-            this, &MainWindow::onRevealProjectInExplorer);
+            m_projectController.get(), &ProjectController::onRevealProjectInExplorer);
     connect(m_projectPanel, &ProjectPanel::openRecentProject,
             this, &MainWindow::onOpenRecentProjectFromPanel);
     connect(m_projectPanel, &ProjectPanel::exportProject,
-            this, &MainWindow::onExportProject);
+            m_projectController.get(), &ProjectController::onExportProject);
     connect(m_projectPanel, &ProjectPanel::projectsDirChanged,
             this, &MainWindow::onProjectsDirChanged);
     connect(m_projectPanel, &ProjectPanel::assignProjectToShow, this,
@@ -1041,15 +1086,14 @@ void MainWindow::buildPanels()
         // If this is the currently-open project, set it in memory (used
         // immediately by AudioSync) and mark modified — it persists on the
         // next save. Otherwise load the file, set the show, and save it back.
-        if (m_currentProject &&
-            QString::fromStdString(m_currentProject->name()) == name) {
+        const QString path = filePath.isEmpty() ? m_projectPanel->projectFilePath(name) : filePath;
+        if (path.isEmpty()) return;
+        if (m_currentProject && !m_currentProject->filePath().empty() &&
+            library::sameFile(QFileInfo(m_currentProject->filePath()).absoluteFilePath(), path)) {
             m_currentProject->setShow(showStd);
             m_currentProject->setModified(true);
             if (m_audioSync) m_audioSync->setCurrentShow(showStd);
         } else {
-            QString path = filePath.isEmpty()
-                ? m_projectPanel->projectFilePath(name) : filePath;
-            if (path.isEmpty()) return;
             std::filesystem::path fp(path.toStdWString());
             ProjectSerializer ser;
             auto proj = ser.load(fp);

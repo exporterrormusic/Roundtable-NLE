@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <random>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 
@@ -30,7 +32,7 @@ namespace rt {
 AnimationVideoCache::AnimationVideoCache(MediaPool* pool,
                                            const std::string& cacheDir,
                                            const std::string& assetsDir)
-    : m_cacheDir(cacheDir)
+    : m_cacheDir(utf8ToPath(cacheDir))
     , m_assetsDir(assetsDir)
     , m_mediaPool(pool)
 {
@@ -75,115 +77,74 @@ std::filesystem::path AnimationVideoCache::cachePath(const std::string& charName
 {
     std::string fmtDir = formatDirName(fmt);
     const char* ext = (fmt == SpineCacheFormat::ProRes4444) ? ".mov" : ".mp4";
-    return m_cacheDir / fmtDir / charName / outfit / (animName + ext);
+    return m_cacheDir / fmtDir / utf8ToPath(charName) / utf8ToPath(outfit) / utf8ToPath(animName + ext);
 }
 
 // ─── Inventory scan ──────────────────────────────────────────────────────────
 
 void AnimationVideoCache::scanCacheDirectory()
 {
-    std::lock_guard lock(m_mutex);
-
-    if (!fs::exists(m_cacheDir)) {
-        spdlog::info("AnimCache: cache directory does not exist yet: {}",
-                     pathToUtf8(m_cacheDir));
-        return;
+    // Scan outside the lock. Live render results take precedence, and
+    // concurrent removals invalidate this snapshot.
+    uint64_t revision;
+    {
+        std::lock_guard lock(m_mutex);
+        revision = m_inventoryRevision;
     }
-
-    int count = 0;
-    int cleaned = 0;
-
-    // Expect: {cacheDir}/{FormatDir}/{CharName}/{outfit}/{animName}.ext
-    // Known format subdirectory names
-    static const char* formatDirs[] = {"H264_Green", "H264_Blue", "H264_Custom", "ProRes"};
-
-    for (const auto& fmtName : formatDirs) {
-        fs::path fmtPath = m_cacheDir / fmtName;
-        if (!fs::exists(fmtPath)) continue;
-
-        for (const auto& charDir : fs::directory_iterator(fmtPath)) {
-            if (!charDir.is_directory()) continue;
-            std::string charName = pathToUtf8(charDir.path().filename());
-
-            for (const auto& outfitDir : fs::directory_iterator(charDir.path())) {
-                if (!outfitDir.is_directory()) continue;
-                std::string outfit = pathToUtf8(outfitDir.path().filename());
-
-                // First pass: find and clean up interrupted renders
-                for (const auto& f : fs::directory_iterator(outfitDir.path())) {
-                    if (!f.is_regular_file()) continue;
-                    if (f.path().extension() != ".rendering") continue;
-
-                    // Marker file found — the corresponding video is incomplete
-                    for (const auto& ext : {".mov", ".webm", ".mp4"}) {
-                        auto videoPath = f.path();
-                        videoPath.replace_extension(ext);
-                        std::error_code ec;
-                        if (fs::exists(videoPath, ec)) {
-                            spdlog::warn("AnimCache: removing incomplete render: {}",
-                                         pathToUtf8(videoPath));
-                            fs::remove(videoPath, ec);
-                        }
-                    }
-                    {
-                        std::error_code ec;
-                        fs::remove(f.path(), ec);  // remove the marker itself
-                    }
-                    ++cleaned;
+    std::unordered_map<std::string, AnimCacheEntry> discovered;
+    auto children = [](const fs::path& dir) {
+        std::vector<fs::directory_entry> files;
+        std::error_code ec;
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        for (; !ec && it != fs::directory_iterator{}; it.increment(ec))
+            if (!it->is_symlink(ec) && !ec) files.push_back(*it);
+        return files;
+    };
+    for (const auto* format : {"H264_Green", "H264_Blue", "H264_Custom", "ProRes"}) {
+        std::error_code ec;
+        for (const auto& character : children(m_cacheDir / format)) {
+            if (!character.is_directory(ec)) continue;
+            const auto name = pathToUtf8(character.path().filename());
+            for (const auto& outfitDir : children(character.path())) {
+                if (!outfitDir.is_directory(ec)) continue;
+                const auto outfit = pathToUtf8(outfitDir.path().filename());
+                const auto files = children(outfitDir.path());
+                std::unordered_set<fs::path> interrupted;
+                for (const auto& f : files) {
+                    // A legacy marker does not identify an extension or owner.
+                    if (f.path().extension() == ".rendering") interrupted.insert(f.path().stem());
                 }
-
-                // Second pass: load valid cache entries (.mp4, .mov, .webm)
-                for (const auto& videoFile : fs::directory_iterator(outfitDir.path())) {
-                    if (!videoFile.is_regular_file()) continue;
-                    auto ext = videoFile.path().extension();
-
-                    if (ext != ".mp4" && ext != ".mov" && ext != ".webm") continue;
-
-                    // Skip 0-byte files (failed pre-renders)
-                    auto fileSize = fs::file_size(videoFile.path());
-                    if (fileSize == 0) {
-                        spdlog::warn("AnimCache: skipping 0-byte file: {}",
-                                     pathToUtf8(videoFile.path()));
-                        std::error_code removeEc;
-                        fs::remove(videoFile.path(), removeEc);
-                        continue;
-                    }
-
-                    std::string animName = pathToUtf8(videoFile.path().stem());
-                    std::string key = makeKey(charName, outfit, animName);
-
-                    // If we already have an entry for this anim, prefer
-                    // .mp4 (HEVC packed-alpha) > .mov (ProRes) > .webm (VP9)
-                    if (m_entries.count(key) > 0) {
-                        auto existingExt = m_entries[key].videoPath.extension();
-                        if (existingExt == ".mp4") continue;
-                        if (existingExt == ".mov" && ext != ".mp4") continue;
-                    }
-
-                    AnimCacheEntry entry;
-                    entry.characterName = charName;
-                    entry.outfit        = outfit;
-                    entry.animationName = animName;
-                    entry.videoPath     = videoFile.path();
-                    entry.fileSizeBytes = fileSize;
-
-                    // Check skeleton modification time for staleness
-                    auto skelPaths = SpineEngine::resolvePaths(
-                        m_assetsDir, charName, outfit, CharacterStance::Default);
-                    if (skelPaths.valid) {
-                        std::error_code ec;
-                        entry.skelModTime = fs::last_write_time(skelPaths.skelPath, ec);
-                    }
-
-                    m_entries[key] = std::move(entry);
-                    ++count;
+                for (const auto& file : files) {
+                    const auto ext = file.path().extension();
+                    if (ext != ".mov" && ext != ".mp4" && ext != ".webm") continue;
+                    if (!file.is_regular_file(ec) || interrupted.contains(file.path().stem())) continue;
+                    const auto bytes = file.file_size(ec);
+                    if (ec || !bytes) continue;
+                    const auto generated = file.last_write_time(ec);
+                    if (ec) continue;
+                    const auto animation = pathToUtf8(file.path().stem());
+                    const auto key = makeKey(name, outfit, animation);
+                    auto& entry = discovered[key];
+                    const auto existing = entry.videoPath.extension();
+                    if (existing == ".mp4" || (existing == ".mov" && ext != ".mp4")) continue;
+                    entry.characterName = name;
+                    entry.outfit = outfit;
+                    entry.animationName = animation;
+                    entry.videoPath = file.path();
+                    entry.fileSizeBytes = bytes;
+                    // A legacy file has no recorded source signature. Its own
+                    // timestamp predates edits made while the project was closed.
+                    entry.skelModTime = generated;
                 }
             }
         }
     }
-
-    if (cleaned > 0)
-        spdlog::info("AnimCache: cleaned up {} interrupted render(s)", cleaned);
+    const auto count = discovered.size();
+    {
+        std::lock_guard lock(m_mutex);
+        if (revision != m_inventoryRevision) return;
+        m_entries.merge(discovered);
+    }
     spdlog::info("AnimCache: scanned {} cached animation videos", count);
 }
 
@@ -281,7 +242,7 @@ MediaHandle AnimationVideoCache::getMediaHandleLocked(const std::string& charact
         entry.mediaHandle = m_mediaPool->open(entry.videoPath);
         if (entry.mediaHandle != 0) {
             // Fill in stream info
-            const auto* info = m_mediaPool->getInfo(entry.mediaHandle);
+            const auto info = m_mediaPool->getInfo(entry.mediaHandle);
             if (info) {
                 entry.width      = info->width;
                 entry.height     = info->height;
@@ -568,30 +529,52 @@ void AnimationVideoCache::workerLoop()
             renderJob.chromaKeyG = chromaG;
             renderJob.chromaKeyB = chromaB;
 
-            // Create .rendering marker so an interrupted render is
-            // detected and cleaned up on next startup.
-            auto markerPath = renderJob.outputPath;
-            markerPath.replace_extension(".rendering");
-            {
-                std::error_code ec;
-                fs::create_directories(renderJob.outputPath.parent_path(), ec);
-                // Touch the marker file
-                std::ofstream marker(markerPath, std::ios::trunc);
-            }
-
+            // Render privately. An interruption cannot replace the previous
+            // clip or leave a marker that implicates unrelated formats.
+            const auto finalPath = renderJob.outputPath;
+            fs::create_directories(finalPath.parent_path());
+            const auto stage = finalPath.parent_path() /
+                (".rt-render-" + std::to_string(std::random_device{}()));
+            if (!fs::create_directory(stage))
+                throw std::runtime_error("Unable to create render staging directory");
+            struct Cleanup {
+                fs::path path;
+                ~Cleanup() {
+                    std::error_code ec;
+                    for (const auto* ext : {".mov", ".mp4", ".webm"}) {
+                        auto file = path;
+                        fs::remove(file.replace_extension(ext), ec);
+                    }
+                    fs::remove(path.parent_path(), ec);
+                }
+            } cleanup{stage / finalPath.filename()};
+            renderJob.outputPath = cleanup.path;
             auto result = prerenderer->render(renderJob);
-
-            // Remove the marker now that the render finished
-            // (whether success or fail — a failed render leaves no usable .webm)
-            {
-                std::error_code ec;
-                fs::remove(markerPath, ec);
-            }
 
             {
                 std::lock_guard lock(m_mutex);
                 m_pendingKeys.erase(key);
 
+                const auto deleting = m_deletingOutfits.contains(job.charName + "|" + job.outfit);
+                if (result.success && !deleting) {
+                    std::error_code ec;
+                    auto target = finalPath;
+                    target.replace_extension(result.outputPath.extension());
+                    if (result.outputPath.parent_path() != stage
+                        || !fs::is_regular_file(result.outputPath, ec) || ec
+                        || !fs::file_size(result.outputPath, ec) || ec) {
+                        result.success = false;
+                        result.error = "Missing or incomplete staged render";
+                    } else {
+                        fs::rename(result.outputPath, target, ec);
+                        if (ec) {
+                            result.success = false;
+                            result.error = "Cannot publish animation render: " + ec.message();
+                        } else {
+                            result.outputPath = target;
+                        }
+                    }
+                }
                 if (result.success) {
                     // Check if this outfit was deleted mid-render.
                     // If so, discard the rendered file and skip the entry
@@ -630,15 +613,8 @@ void AnimationVideoCache::workerLoop()
                         entry.fps           = renderJob.fps;
                         entry.fileSizeBytes = result.fileSizeBytes;
 
-                        // Record skeleton mod time
-                        auto skelPaths = SpineEngine::resolvePaths(
-                            m_assetsDir, job.charName, job.outfit,
-                            CharacterStance::Default);
-                        if (skelPaths.valid) {
-                            std::error_code ec;
-                            entry.skelModTime = fs::last_write_time(
-                                skelPaths.skelPath, ec);
-                        }
+                        std::error_code ec;
+                        entry.skelModTime = fs::last_write_time(result.outputPath, ec);
 
                         m_entries[key] = std::move(entry);
 
@@ -646,18 +622,6 @@ void AnimationVideoCache::workerLoop()
                                      job.charName, job.outfit, cacheAnimName,
                                      result.width, result.height, result.frameCount);
 
-                        // If an .mp4 was produced, clean up any old .mov for the same entry
-                        // (migration from ProRes → HEVC packed-alpha saves ~10-20× space).
-                        if (result.outputPath.extension() == ".mp4") {
-                            auto oldMov = result.outputPath;
-                            oldMov.replace_extension(".mov");
-                            std::error_code rmEc;
-                            if (fs::exists(oldMov, rmEc)) {
-                                fs::remove(oldMov, rmEc);
-                                spdlog::info("AnimCache: removed old .mov after HEVC migration: {}",
-                                             pathToUtf8(oldMov));
-                            }
-                        }
                     }
                 } else {
                     spdlog::warn("AnimCache: render failed for '{}': {}",
@@ -681,13 +645,6 @@ void AnimationVideoCache::workerLoop()
 
         } catch (const std::exception& ex) {
             spdlog::error("AnimCache: render failed for '{}': {}", key, ex.what());
-            // Clean up marker if exception thrown during render
-            {
-                auto failMarker = cachePath(job.charName, job.outfit, cacheAnimName, encoderFmt);
-                failMarker.replace_extension(".rendering");
-                std::error_code ec;
-                fs::remove(failMarker, ec);
-            }
             {
                 std::lock_guard lock(m_mutex);
                 m_pendingKeys.erase(key);
@@ -707,6 +664,7 @@ void AnimationVideoCache::workerLoop()
 void AnimationVideoCache::clear()
 {
     std::lock_guard lock(m_mutex);
+    ++m_inventoryRevision;
     if (m_mediaPool) {
         for (auto& [key, entry] : m_entries) {
             if (entry.mediaHandle != 0) {
@@ -723,6 +681,7 @@ void AnimationVideoCache::removeEntry(const std::string& characterName,
                                        const std::string& animationName)
 {
     std::lock_guard lock(m_mutex);
+    ++m_inventoryRevision;
     auto key = makeKey(characterName, outfit, animationName);
     auto it = m_entries.find(key);
     if (it == m_entries.end()) return;
@@ -743,6 +702,7 @@ void AnimationVideoCache::removeEntry(const std::string& characterName,
 void AnimationVideoCache::removeAllForCharacter(const std::string& characterName)
 {
     std::lock_guard lock(m_mutex);
+    ++m_inventoryRevision;
 
     // Collect keys to remove (only this character)
     std::vector<std::string> keysToRemove;
@@ -812,6 +772,7 @@ void AnimationVideoCache::removeAllForCharacterOutfit(const std::string& charact
                                                       const std::string& outfit)
 {
     std::lock_guard lock(m_mutex);
+    ++m_inventoryRevision;
 
     // Mark this outfit as being deleted so any in-flight worker thread
     // that completes a render AFTER this point will discard the result
@@ -892,57 +853,60 @@ void AnimationVideoCache::removeAllForCharacterOutfit(const std::string& charact
 
 void AnimationVideoCache::recheckStaleness()
 {
-    std::lock_guard lock(m_mutex);
-
-    for (auto it = m_entries.begin(); it != m_entries.end(); ) {
-        auto& entry = it->second;
-
-        auto skelPaths = SpineEngine::resolvePaths(
-            m_assetsDir, entry.characterName, entry.outfit,
-            CharacterStance::Default);
-        if (!skelPaths.valid) {
-            ++it;
-            continue;
-        }
-
+    std::unordered_map<std::string, fs::file_time_type> inputs;
+    {
+        std::lock_guard lock(m_mutex);
+        for (const auto& [key, entry] : m_entries)
+            inputs.emplace(entry.characterName + "|" + entry.outfit, fs::file_time_type::min());
+    }
+    // Resolve all pages once per outfit, outside the lock.
+    for (auto& [id, newest] : inputs) {
+        const auto split = id.find('|');
+        const auto dir = utf8ToPath(m_assetsDir) / "characters" /
+            utf8ToPath(id.substr(0, split)) / utf8ToPath(id.substr(split + 1));
         std::error_code ec;
-        auto currentModTime = fs::last_write_time(skelPaths.skelPath, ec);
-        if (ec) {
+        bool skeleton = false, atlas = false;
+        fs::directory_iterator it(dir, ec);
+        for (; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            auto ext = pathToUtf8(it->path().extension());
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".skel") skeleton = true;
+            else if (ext == ".atlas") atlas = true;
+            else if (ext != ".png") continue;
+            const auto modified = it->last_write_time(ec);
+            if (!ec) newest = std::max(newest, modified);
+        }
+        if (ec || !skeleton || !atlas) newest = fs::file_time_type::min();
+    }
+    std::lock_guard lock(m_mutex);
+    for (auto it = m_entries.begin(); it != m_entries.end();) {
+        const auto& entry = it->second;
+        const auto found = inputs.find(entry.characterName + "|" + entry.outfit);
+        if (found == inputs.end() || found->second <= entry.skelModTime
+            || !m_pendingKeys.insert(it->first).second) {
             ++it;
             continue;
         }
-
-        if (currentModTime > entry.skelModTime) {
-            spdlog::info("AnimCache: stale entry '{}' / '{}' / '{}' — re-rendering",
-                         entry.characterName, entry.outfit, entry.animationName);
-
-            // Close media handle
-            if (m_mediaPool && entry.mediaHandle != 0) {
-                m_mediaPool->release(entry.mediaHandle);
-            }
-
-            // Remove entry and queue re-render
-            std::string charName = entry.characterName;
-            std::string outfit = entry.outfit;
-            std::string animName = entry.animationName;
-            it = m_entries.erase(it);
-
-            // Queue via the job queue (will be processed by workerLoop)
-            m_pendingKeys.insert(makeKey(charName, outfit, animName));
-            m_jobQueue.push_back({charName, outfit, animName});
-
-            // Ensure worker thread pool is running (1 worker: GPU session limits)
-            if (m_workerThreads.empty())
-                addWorkerThread();
-        } else {
-            ++it;
-        }
+        auto animation = entry.animationName;
+        const bool talking = animation.size() > 5 && animation.ends_with("_talk");
+        if (talking) animation.resize(animation.size() - 5);
+        m_jobQueue.push_back({entry.characterName, entry.outfit, animation, talking});
+        if (m_mediaPool && entry.mediaHandle) m_mediaPool->release(entry.mediaHandle);
+        it = m_entries.erase(it);
+        ++m_inventoryRevision;
+    }
+    if (!m_jobQueue.empty()) {
+        if (m_workerThreads.empty()) addWorkerThread();
+        m_jobCv.notify_all();
     }
 }
 
 void AnimationVideoCache::migrateToProRes()
 {
     std::lock_guard lock(m_mutex);
+    ++m_inventoryRevision;
 
     std::vector<std::string> keysToMigrate;
 

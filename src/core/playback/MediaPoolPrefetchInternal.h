@@ -256,7 +256,7 @@ inline void retireSlotLocked(ScrubDecoderSlot& slot)
 #endif
     slot.state.decoder.reset();
     slot.state.lastDecodedFrame = -1;
-    slot.lastExactFrame.reset();
+    slot.recentExactFrames.clear();
     slot.exportGpu.reset();   // waits for its pending GPU work
 }
 

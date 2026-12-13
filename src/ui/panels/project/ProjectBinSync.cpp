@@ -6,6 +6,7 @@
  */
 
 #include "panels/project/ProjectBin.h"
+#include <QSignalBlocker>
 #include "PathUtils.h"
 #include "Theme.h"
 #include "widgets/MediaDragTreeWidget.h"
@@ -17,6 +18,7 @@
 #include "playback/MediaPool.h"
 
 #include <QLineEdit>
+#include <QItemSelectionModel>
 #include <QPainter>
 #include <QPainterPath>
 #include <QTreeWidgetItem>
@@ -103,6 +105,55 @@ void ProjectBin::fillMetadataColumns(QTreeWidgetItem* row, const ThumbnailItem& 
         row->setData(0, kFrameCountRole, QVariant::fromValue(info->frameCount));
 }
 
+// Keep the tree (and its stable bin IDs) alive across keystrokes. The
+// folder model must still see filtered children when it saves membership.
+void ProjectBin::applyListSearch()
+{
+    const QString query = m_searchField->text().trimmed();
+    const bool searching = !query.isEmpty();
+    int count = 0;
+    constexpr int expandedRole = Qt::UserRole + 124;
+    const QSignalBlocker blocker(m_listWidget);
+    bool currentHidden = false;
+    const auto visit = [&](auto&& recurse, QTreeWidgetItem* row) -> bool {
+        if (row->data(0, Qt::UserRole + 2).toBool()) {
+            bool match = false;
+            for (int i = 0; i < row->childCount(); ++i)
+                match |= recurse(recurse, row->child(i));
+            if (searching) {
+                if (!row->data(0, expandedRole).isValid())
+                    row->setData(0, expandedRole, row->isExpanded());
+                row->setExpanded(match);
+            } else if (auto saved = row->data(0, expandedRole); saved.isValid()) {
+                row->setExpanded(saved.toBool());
+                row->setData(0, expandedRole, {});
+            }
+            return match;
+        }
+        const bool show = !searching || row->data(0, Qt::UserRole + 3).toBool()
+                        || row->text(0).contains(query, Qt::CaseInsensitive);
+        if (!show) {
+            // QTreeWidget retains a hidden current index. Do not let a
+            // subsequent Delete or rename operate on an invisible item.
+            if (row == m_listWidget->currentItem()) currentHidden = true;
+            if (row->isSelected()) row->setSelected(false);
+        }
+        if (row->isHidden() == show) row->setHidden(!show);
+        if (show) ++count;
+        return show;
+    };
+    for (int i = 0; i < m_listWidget->topLevelItemCount(); ++i)
+        visit(visit, m_listWidget->topLevelItem(i));
+    if (currentHidden) {
+        // Preserve other matches in a multiselection. Never automatically
+        // select a search result the user did not select.
+        const auto remaining = m_listWidget->selectedItems();
+        m_listWidget->setCurrentItem(remaining.isEmpty() ? nullptr : remaining.front(),
+                                     0, QItemSelectionModel::NoUpdate);
+    }
+    m_statusLabel->setText(QString("%1 items").arg(count));
+}
+
 void ProjectBin::syncListView(const std::vector<BinFolderState>* savedFoldersOverride)
 {
     // Abort any in-progress inline rename before we delete every item out
@@ -115,7 +166,6 @@ void ProjectBin::syncListView(const std::vector<BinFolderState>* savedFoldersOve
 
     m_listWidget->clear();
     m_dropHighlightItem = nullptr;  // tree items destroyed by clear()
-    int count = 0;
 
     // -- Sequences (shown at top, like Premiere Pro) ---------------------
     if (m_project && (m_activeType == MediaType::Unknown)) {
@@ -186,7 +236,6 @@ void ProjectBin::syncListView(const std::vector<BinFolderState>* savedFoldersOve
             }
 
             m_listWidget->addTopLevelItem(seqItem);
-            ++count;
         }
     }
 
@@ -198,17 +247,6 @@ void ProjectBin::syncListView(const std::vector<BinFolderState>* savedFoldersOve
         // Skip folder items — they are synthetic icon-view items, not real media
         if (item.isFolder)
             continue;
-
-        // Apply search filter (don't use item.visible — icon-view navigation
-        // may have set it to false for items not at the current level).
-        const QString searchText = m_searchField->text().trimmed();
-        if (!searchText.isEmpty()) {
-            QString name = item.displayName.isEmpty()
-                ? QString::fromStdString(pathToUtf8(item.filePath.filename()))
-                : item.displayName;
-            if (!name.contains(searchText, Qt::CaseInsensitive))
-                continue;
-        }
 
         const bool isAdjustment = projectBinIsAdjustmentPath(item.filePath);
 
@@ -303,7 +341,7 @@ void ProjectBin::syncListView(const std::vector<BinFolderState>* savedFoldersOve
         // Metadata columns from MediaPool (adjustment layers have no source
         // and never get queried). Leave the metadata columns blank for them
         // — duration is sequence-driven, not item-driven.
-        const VideoStreamInfo* info = (m_pool && item.mediaHandle && !isAdjustment)
+        const auto info = (m_pool && item.mediaHandle && !isAdjustment)
             ? m_pool->getInfo(item.mediaHandle) : nullptr;
         if (isAdjustment) {
             treeItem->setText(2, "");
@@ -311,48 +349,20 @@ void ProjectBin::syncListView(const std::vector<BinFolderState>* savedFoldersOve
             treeItem->setText(4, "");
             treeItem->setText(5, "");
             m_listWidget->addTopLevelItem(treeItem);
-            ++count;
             continue;
         }
 
 
-        fillMetadataColumns(treeItem, item, info);
+        fillMetadataColumns(treeItem, item, info.get());
 
         m_listWidget->addTopLevelItem(treeItem);
-        ++count;
     }
 
     if (!savedFolders.empty())
         restoreBinFolders(savedFolders);
 
-    // Expand bins when searching: only expand bins whose subtree contains
-    // at least one visible child.  When NOT searching, leave expanded state
-    // untouched so that dropping files doesn't blow open every bin.
-    const bool searching = !m_searchField->text().trimmed().isEmpty();
-    if (searching) {
-        std::function<bool(QTreeWidgetItem*)> expandBins =
-            [&](QTreeWidgetItem* item) -> bool {
-            if (!item->data(0, Qt::UserRole + 2).toBool()) return false;
-            bool hasVisibleChild = false;
-            for (int c = 0; c < item->childCount(); ++c) {
-                auto* child = item->child(c);
-                if (child->data(0, Qt::UserRole + 2).toBool()) {
-                    if (expandBins(child))
-                        hasVisibleChild = true;
-                } else {
-                    hasVisibleChild = true;
-                }
-            }
-            item->setExpanded(hasVisibleChild);
-            return hasVisibleChild;
-        };
-        for (int i = 0; i < m_listWidget->topLevelItemCount(); ++i)
-            expandBins(m_listWidget->topLevelItem(i));
-    }
+    applyListSearch();
 
-    m_statusLabel->setText(QString("%1 items").arg(count));
-
-    // Toggle empty state
     bool empty = (m_grid->items().empty() && m_listWidget->topLevelItemCount() == 0);
     if (m_emptyLabel) m_emptyLabel->setVisible(empty && m_listView);
 
@@ -437,8 +447,6 @@ void ProjectBin::syncIconView()
         [](const ThumbnailItem& it) { return it.isFolder; }), items.end());
 
     // -- Add folder items for bins at this level (at the front) ----------
-    // Also collect sequence names so we can show them
-    std::vector<QString> seqNames;
     for (auto it = binNames.rbegin(); it != binNames.rend(); ++it) {
         ThumbnailItem fi;
         fi.isFolder = true;
@@ -449,28 +457,21 @@ void ProjectBin::syncIconView()
         items.insert(items.begin(), std::move(fi));
     }
 
-    // -- Collect sequences at this level ---------------------------------
-    for (int i = 0; i < childCount; ++i) {
-        auto* child = container ? container->child(i)
-                                : m_listWidget->topLevelItem(i);
-        if (child->data(0, Qt::UserRole + 3).toBool()) {
-            // Sequence — add as a synthetic grid item so it's visible
-            seqNames.push_back(child->text(0));
-        }
-    }
-    // Insert sequence items after folders but before media
-    int insertPos = static_cast<int>(binNames.size());
-    for (const auto& sn : seqNames) {
-        ThumbnailItem si;
-        si.isFolder = true;   // Use folder rendering (no thumbnail)
-        si.folderName = sn;
-        si.displayName = sn;
-        si.visible = true;
-        si.type = MediaType::Unknown;
-        // Mark as sequence folder so double-click doesn't navigate into it
-        si.labelColor = 0xFF6666CC;  // sequence violet
-        items.insert(items.begin() + insertPos, std::move(si));
-        ++insertPos;
+    // Synthetic icons share folder rendering. Names and label colors are
+    // editable and cannot identify a sequence for an open or menu action.
+    auto pos = items.begin() + static_cast<ptrdiff_t>(binNames.size());
+    for (int i = 0; m_project && i < childCount; ++i) {
+        auto* child = container ? container->child(i) : m_listWidget->topLevelItem(i);
+        if (!child->data(0, Qt::UserRole + 3).toBool()) continue;
+        const auto index = child->data(0, Qt::UserRole + 4).toULongLong();
+        const auto* timeline = m_project->sequence(index);
+        if (!timeline) continue;
+        ThumbnailItem icon;
+        icon.isFolder = true;
+        icon.folderName = icon.displayName = child->text(0);
+        icon.sequenceId = timeline->id();
+        icon.labelColor = 0xFF6666CC;
+        pos = items.insert(pos, std::move(icon)) + 1;
     }
 
     // -- Set visibility on media items -----------------------------------
@@ -493,18 +494,10 @@ void ProjectBin::syncIconView()
 
 void ProjectBin::refreshSequences()
 {
-    if (m_listView) {
-        syncListView();
-    } else {
-        // In icon view mode, we still need to rebuild the tree (which
-        // syncIconView reads from) so sequences appear in the grid.
-        syncListView();
-    }
-    // Always sync the icon view so sequences show up in both modes.
-    // syncListView rebuilds the tree; syncIconView then reads it to
-    // populate the grid.  This is cheap when nothing changed because
-    // the grid only rebuilds visible items.
+    // Rebuild from the whole hierarchy even when this tab shows a sub-bin.
+    rebuildFullTree();
     syncIconView();
+    if (m_listView && !m_iconBinPath.isEmpty()) focusListViewOnBin();
 }
 
 

@@ -6,7 +6,9 @@
 #include "widgets/MiniTimeline.h"
 #include "Theme.h"
 #include "UiScale.h"
+#include "WorkspaceTheme.h"
 
+#include <QEvent>
 #include <QMouseEvent>
 #include <QPainter>
 
@@ -22,7 +24,9 @@ namespace rt {
 MiniTimeline::MiniTimeline(QWidget* parent)
     : QWidget(parent)
 {
-    rt::UiScale::setScaledFixedHeight(this, kBarHeight);
+    updateBarHeight();
+    connect(UiScale::Notifier::instance(), &UiScale::Notifier::factorChanged,
+            this, &MiniTimeline::updateBarHeight);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setMouseTracking(true);
     setCursor(Qt::PointingHandCursor);
@@ -30,6 +34,20 @@ MiniTimeline::MiniTimeline(QWidget* parent)
 }
 
 MiniTimeline::~MiniTimeline() = default;
+
+void MiniTimeline::updateBarHeight()
+{
+    m_compact = WorkspaceTheme::enabled(this);
+    setFixedHeight(m_compact ? kCompactHeight : UiScale::px(kBarHeight));
+    update();
+}
+
+void MiniTimeline::changeEvent(QEvent* event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::StyleChange || event->type() == QEvent::ParentChange)
+        updateBarHeight();
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Range & playhead
@@ -136,17 +154,67 @@ int64_t MiniTimeline::clampTick(int64_t tick) const noexcept
 
 QSize MiniTimeline::sizeHint() const
 {
-    return QSize(rt::UiScale::px(400), rt::UiScale::px(kBarHeight));
+    return QSize(rt::UiScale::px(400), m_compact ? kCompactHeight : UiScale::px(kBarHeight));
 }
 
 QSize MiniTimeline::minimumSizeHint() const
 {
-    return QSize(rt::UiScale::px(100), rt::UiScale::px(kBarHeight));
+    return QSize(rt::UiScale::px(100), m_compact ? kCompactHeight : UiScale::px(kBarHeight));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Painting
 // ═════════════════════════════════════════════════════════════════════════════
+
+void MiniTimeline::paintCompact(QPainter& p) const
+{
+    const auto& colors = WorkspaceTheme::colors(true);
+    const double scale = double(std::max(1, height())) / kCompactHeight;
+    const double bw = barWidth();
+    const double left = kMarginH;
+    p.fillRect(rect(), colors.surface0);
+    p.fillRect(QRectF(left, 0, bw, 2 * scale), QColor(0x3e, 0x41, 0x46));
+
+    // Align the subdivisions to whole source frames. Keep the same horizontal
+    // mapping and use the full strip for hit testing, including the margins.
+    const double frames = m_duration * m_fps / 48000.0;
+    double spacing = 10 * scale;
+    if (frames > 0 && std::isfinite(frames))
+        spacing = std::max(1.0, std::ceil(spacing * frames / bw)) * bw / frames;
+    for (int i = 0; i * spacing <= bw; ++i) {
+        const bool major = i % 5 == 0;
+        p.fillRect(QRectF(left + std::round(i * spacing), 2 * scale, 1, (major ? 6 : 4) * scale),
+                   QColor(0x6b, 0x6c, 0x6e));
+    }
+    if (m_duration <= 0) return;
+
+    if (hasInPoint() || hasOutPoint()) {
+        const auto xIn = hasInPoint() ? tickToPosition(m_inPoint) : left;
+        const auto xOut = hasOutPoint() ? tickToPosition(m_outPoint) : left + bw;
+        if (xOut > xIn)
+            p.fillRect(QRectF(xIn, 0, xOut - xIn, 10 * scale), QColor(0x82, 0x9f, 0xc2, 0x52));
+        auto bracket = [&](double x, double dx) {
+            p.setPen(QPen(colors.accent, 1.5 * scale));
+            p.drawPolyline(QPolygonF{{x + dx, scale}, {x, scale}, {x, 11 * scale}, {x + dx, 11 * scale}});
+        };
+        if (hasInPoint()) bracket(xIn, 4 * scale);
+        if (hasOutPoint()) bracket(xOut, -4 * scale);
+    }
+
+    p.setPen(Qt::NoPen);
+    const double x = tickToPosition(m_playhead);
+    const double half = std::min(7 * scale, left);
+    p.setBrush(QColor(0x53, 0xa4, 0xff));
+    p.drawPolygon(QPolygonF{{x - half, 0}, {x + half, 0}, {x + half, 8 * scale},
+                            {x, 15 * scale}, {x - half, 8 * scale}});
+    for (const auto& marker : m_markers) {
+        const double mx = tickToPosition(marker.tick);
+        const auto rgba = marker.color;
+        p.setBrush(QColor::fromRgba((rgba >> 8) | (rgba << 24))); // RGBA to ARGB
+        p.drawPolygon(QPolygonF{{mx, 7 * scale}, {mx + 4 * scale, 11 * scale},
+                                {mx, 15 * scale}, {mx - 4 * scale, 11 * scale}});
+    }
+}
 
 void MiniTimeline::paintEvent(QPaintEvent* event)
 {
@@ -165,6 +233,10 @@ void MiniTimeline::paintEvent(QPaintEvent* event)
     }
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
+    if (m_compact) {
+        paintCompact(p);
+        return;
+    }
 
     const int w = width();
     const int h = height();

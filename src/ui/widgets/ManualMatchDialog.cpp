@@ -531,7 +531,8 @@ void ManualMatchDialog::installFullFileSource()
 
     AudioTrackSource src;
     src.trackId     = 9999;
-    src.samples     = m_fullFile.data();
+    src.sampleLease = m_fullFile.share();
+    src.samples     = src.sampleLease.get();
     src.totalFrames = static_cast<int64_t>(m_fullFile.size());
     src.startFrame  = 0;
     src.channels    = 1;

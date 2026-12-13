@@ -22,7 +22,7 @@ void SequenceClip::copyOwnStateFrom(const Clip& src, CloneMode /*mode*/)
 {
     const auto& o = static_cast<const SequenceClip&>(src);
     // SequenceClip fields
-    m_sequenceIndex = o.m_sequenceIndex;
+    setSequenceReference(o.m_sequenceIndex, o.m_sequenceId);
     m_sequenceName  = o.m_sequenceName;
 }
 

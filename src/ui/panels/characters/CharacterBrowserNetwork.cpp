@@ -1,6 +1,8 @@
 // CharacterBrowserNetwork.cpp - Network/download (extracted from CharacterBrowser.cpp).
 
 #include "panels/characters/CharacterBrowser.h"
+#include "panels/characters/CharacterDownload.h"
+#include "LibraryFiles.h"
 #include "panels/characters/CharacterThumbnailCache.h"
 #include "Theme.h"
 #include "QtHelpers.h"
@@ -13,6 +15,11 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QImageReader>
+#include <QPointer>
+#include <QSet>
+#include <QTemporaryDir>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -32,6 +39,125 @@ namespace {
 }
 
 namespace rt {
+
+namespace {
+
+bool completeOutfit(const QTemporaryDir& stage, const QStringList& files)
+{
+    QSet<QString> names;
+    QSet<QString> skeletons, atlases;
+    for (const auto& relative : files) {
+        const auto parts = relative.split('/');
+        if (parts.size() > 2 || names.contains(relative.toCaseFolded())) return false;
+        for (const auto& part : parts)
+            if (!library::validLeaf(part)) return false;
+        const auto path = stage.filePath(relative);
+        const QFileInfo info(path);
+        if (!info.isFile() || !info.size() || library::isLinked(path)
+            || library::isLinked(info.absolutePath())) return false;
+        names.insert(relative.toCaseFolded());
+        const auto folder = parts.size() == 1 ? QString() : parts.front() + '/';
+        if (relative.endsWith(".skel", Qt::CaseInsensitive)) skeletons.insert(folder);
+        if (relative.endsWith(".atlas", Qt::CaseInsensitive)) atlases.insert(folder);
+    }
+    if (skeletons.isEmpty() || skeletons != atlases) return false;
+
+    for (const auto& relative : files) {
+        if (!relative.endsWith(".atlas", Qt::CaseInsensitive)) continue;
+        const auto folder = relative.left(relative.lastIndexOf('/') + 1);
+        QFile atlas(stage.filePath(relative));
+        if (!atlas.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+        bool needPage = true, found = false;
+        while (!atlas.atEnd()) {
+            auto line = QString::fromUtf8(atlas.readLine()).trimmed();
+            if (line.isEmpty()) { needPage = true; continue; }
+            if (!needPage) continue;
+            const auto page = folder + line;
+            if (!library::validLeaf(line) || !line.endsWith(".png", Qt::CaseInsensitive)
+                || !names.contains(page.toCaseFolded())) return false;
+            QImageReader reader(stage.filePath(page));
+            if (!reader.canRead() || !reader.size().isValid()) return false;
+            found = true;
+            needPage = false;
+        }
+        if (!found || atlas.error() != QFileDevice::NoError) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool character_download::activate(QTemporaryDir& stage, const QString& outfitPath, const QStringList& files)
+{
+    if (!stage.isValid() || !completeOutfit(stage, files)) return false;
+    const QDir target(outfitPath);
+    const auto character = QFileInfo(outfitPath).absolutePath();
+    if (library::isLinked(outfitPath) || library::isLinked(character)
+        || library::isLinked(QFileInfo(character).absolutePath())) return false;
+    for (const auto& relative : files) {
+        const QFileInfo dest(target.filePath(relative));
+        if (library::isLinked(dest.filePath()) || library::isLinked(dest.absolutePath())
+            || (dest.exists() && !dest.isFile())) return false;
+    }
+    QStringList published, backedUp;
+    const auto backup = [&](const QString& name) { return stage.filePath(".previous/" + name); };
+    auto rollback = [&] {
+        bool restored = true;
+        for (const auto& name : published)
+            restored &= QFile::rename(target.filePath(name), stage.filePath(name));
+        for (const auto& name : backedUp)
+            restored &= QFile::rename(backup(name), target.filePath(name));
+        if (!restored) {
+            stage.setAutoRemove(false);
+            spdlog::warn("Character download: previous files retained at {}", stage.path().toStdString());
+        }
+        return false;
+    };
+    for (const auto& name : files) {
+        const auto path = target.filePath(name);
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return rollback();
+        if (QFileInfo::exists(path)) {
+            // Local metadata edits take precedence over repository defaults.
+            if (name.endsWith(".json", Qt::CaseInsensitive) || name.endsWith(".txt", Qt::CaseInsensitive))
+                continue;
+            if (!QDir().mkpath(QFileInfo(backup(name)).absolutePath())
+                || !QFile::rename(path, backup(name))) return rollback();
+            backedUp.append(name);
+        }
+        if (!QFile::rename(stage.filePath(name), path)) return rollback();
+        published.append(name);
+    }
+    return true;
+}
+
+void CharacterBrowser::enqueueModelRequest(const QString& url, std::function<void(QNetworkReply*)> complete)
+{
+    m_modelRequests.emplace_back(url, std::move(complete));
+    pumpModelRequests();
+}
+
+void CharacterBrowser::pumpModelRequests()
+{
+    // Bound both the listing requests and the larger image downloads across
+    // every queued character and outfit, including retries.
+    while (m_activeModelRequests < 4 && !m_modelRequests.empty()) {
+        auto request = std::move(m_modelRequests.front());
+        m_modelRequests.pop_front();
+        QNetworkRequest network{QUrl(request.first)};
+        network.setRawHeader("User-Agent", "ROUNDTABLE-NLE/2.0");
+        network.setTransferTimeout(60000);
+        ++m_activeModelRequests;
+        auto* reply = m_networkManager->get(network);
+        connect(reply, &QNetworkReply::finished, this,
+            [this, reply, complete = std::move(request.second)] {
+                QPointer<CharacterBrowser> guard(this);
+                reply->deleteLater();
+                --m_activeModelRequests;
+                complete(reply);
+                if (guard) pumpModelRequests();
+            });
+    }
+}
 
 void CharacterBrowser::fetchRemoteCharacterList()
 {
@@ -326,7 +452,10 @@ void CharacterBrowser::downloadCharacterModel(const QString& repoPath,
     while (displayName.endsWith('.') || displayName.endsWith(' '))
         displayName.chop(1);
 
-    // Models are stored in the program folder's assets/characters/.
+    if (!library::validLeaf(displayName) || !library::validLeaf(outfitName) || !library::validLeaf(repoPath)) {
+        if (onOutfitComplete) onOutfitComplete(false, displayName + ": invalid outfit path");
+        return;
+    }
     QString targetDir = QDir(rt::downloadedCharacterAssetsDir())
                             .filePath(QString("characters/%1/%2")
                                           .arg(displayName, outfitName));
@@ -334,17 +463,10 @@ void CharacterBrowser::downloadCharacterModel(const QString& repoPath,
     spdlog::info("CharacterBrowser: Fetching file list from: l2d/{}", repoPath.toStdString());
 
     // Fetch the directory listing from GitHub API
-    QString apiUrl = NIKKE_DB_API + "/" + repoPath;
-    QNetworkRequest request{QUrl(apiUrl)};
-    request.setRawHeader("User-Agent", "ROUNDTABLE-NLE/2.0");
-
-    auto* reply = m_networkManager->get(request);
-    connect(reply, &QNetworkReply::finished, this,
-        [this, reply, repoPath, displayName, outfitName, targetDir,
+    const QString apiUrl = NIKKE_DB_API + "/" + repoPath;
+    enqueueModelRequest(apiUrl, [this, repoPath, displayName, outfitName, targetDir,
          onOutfitComplete = std::move(onOutfitComplete),
-         onFileProgress = std::move(onFileProgress)]() {
-        reply->deleteLater();
-
+         onFileProgress = std::move(onFileProgress)](QNetworkReply* reply) {
         if (reply->error() != QNetworkReply::NoError) {
             auto errStr = reply->errorString();
             spdlog::error("CharacterBrowser: Failed to list files for {}: {}",
@@ -366,199 +488,115 @@ void CharacterBrowser::downloadCharacterModel(const QString& repoPath,
             return;
         }
 
-        // Collect files to download (.skel, .atlas, .png, .json)
-        static const QStringList exts = {".skel", ".atlas", ".png", ".json", ".txt"};
-        struct FileToDownload { QString name; QString downloadUrl; };
-        std::vector<FileToDownload> files;
-
-        // Also track subdirectories (aim, cover stances)
-        QStringList subDirs;
-
-        for (const auto& val : doc.array()) {
-            QJsonObject item = val.toObject();
-            QString name = item.value("name").toString();
-            QString type = item.value("type").toString();
-
-            if (type == "dir") {
-                subDirs.append(name);
-            } else if (type == "file") {
-                for (const auto& ext : exts) {
-                    if (name.endsWith(ext, Qt::CaseInsensitive)) {
-                        QString url = item.value("download_url").toString();
-                        if (url.isEmpty())
-                            url = NIKKE_DB_RAW + "/" + repoPath + "/" + name;
-                        files.push_back({name, url});
-                        break;
-                    }
-                }
-            }
+        const auto assets = rt::downloadedCharacterAssetsDir();
+        if (!QDir().mkpath(assets)) {
+            if (onOutfitComplete) onOutfitComplete(false, displayName + ": cannot create assets directory");
+            return;
         }
-
-        spdlog::info("CharacterBrowser: Found {} files and {} subdirs for {}",
-                     files.size(), subDirs.size(), repoPath.toStdString());
-
-        if (files.empty() && subDirs.isEmpty()) {
-            spdlog::warn("CharacterBrowser: No downloadable files for {}", repoPath.toStdString());
-            m_statusLabel->setText("No files found for " + displayName);
-            if (onOutfitComplete)
-                onOutfitComplete(false, QString("%1 (%2): no downloadable files at '%3'")
-                                            .arg(displayName, outfitName, repoPath));
+        struct DownloadState {
+            explicit DownloadState(const QString& root)
+                : stage(QDir(root).filePath(".roundtable-outfit-XXXXXX")) {}
+            QTemporaryDir stage;
+            QStringList files;
+            QSet<QString> names;
+            int downloaded = 0;
+            int failed = 0;
+            int pendingLists = 1;
+            bool finished = false;
+        };
+        auto state = std::make_shared<DownloadState>(assets);
+        if (!state->stage.isValid()) {
+            if (onOutfitComplete) onOutfitComplete(false, displayName + ": cannot stage outfit");
             return;
         }
 
-        // Create target directory only when we have files to download
-        QDir().mkpath(targetDir);
-
-        // Shared state for tracking all downloads (main files + subdir files)
-        struct DownloadState {
-            int totalFiles = 0;
-            int downloaded = 0;
-            int failCount = 0;
-            int subdirListingsPending = 0; // subdir API calls still in flight
-            bool completionFired = false;
-        };
-        auto state = std::make_shared<DownloadState>();
-        state->totalFiles = static_cast<int>(files.size());
-        state->subdirListingsPending = static_cast<int>(subDirs.size());
-
-        // Helper lambda to check if everything is done
         auto checkComplete = [this, displayName, outfitName, targetDir, state, onOutfitComplete]() {
-            if (state->completionFired) return;
-            if (state->downloaded < state->totalFiles) return;
-            if (state->subdirListingsPending > 0) return; // still waiting for subdir listings
-
-            state->completionFired = true;
-
-            if (state->failCount > 0) {
-                m_statusLabel->setText(QString("Downloaded %1 (%2 failed)")
-                    .arg(displayName).arg(state->failCount));
-                spdlog::warn("CharacterBrowser: {} files failed for {}",
-                             state->failCount, displayName.toStdString());
+            if (state->finished || state->pendingLists || state->downloaded != state->files.size()) return;
+            state->finished = true;
+            if (!state->failed && !character_download::activate(state->stage, targetDir, state->files))
+                ++state->failed;
+            if (state->failed) {
+                m_statusLabel->setText(QString("Downloaded %1 (%2 failed)").arg(displayName).arg(state->failed));
             } else {
-                m_statusLabel->setText(QString("Downloaded %1 (%2 files)")
-                    .arg(displayName).arg(state->totalFiles));
-                spdlog::info("CharacterBrowser: Downloaded {} ({} files)",
-                             displayName.toStdString(), state->totalFiles);
+                m_statusLabel->setText(QString("Downloaded %1 (%2 files)").arg(displayName).arg(state->files.size()));
+                renderAndCacheCharacterThumbnail(displayName.toStdString());
             }
-
-            // Generate persistent thumbnail for the downloaded character
-            renderAndCacheCharacterThumbnail(displayName.toStdString());
-
             if (onOutfitComplete)
-                onOutfitComplete(state->failCount == 0,
-                                 state->failCount == 0 ? QString()
-                                     : QString("%1 (%2): %3 file(s) failed")
-                                           .arg(displayName, outfitName).arg(state->failCount));
+                onOutfitComplete(!state->failed, !state->failed ? QString()
+                    : QString("%1 (%2): %3 file(s) failed").arg(displayName, outfitName).arg(state->failed));
         };
 
-        // Download each main file
-        for (const auto& f : files) {
-            QString localPath = targetDir + "/" + f.name;
-            spdlog::info("CharacterBrowser: Downloading {} → {}", f.downloadUrl.toStdString(), localPath.toStdString());
-            downloadFile(f.downloadUrl, localPath,
-                [state, checkComplete, onFileProgress](bool ok) {
-                    state->downloaded++;
-                    if (!ok) state->failCount++;
-                    if (onFileProgress) onFileProgress(state->downloaded, state->totalFiles);
+        auto queueFiles = [this, state, checkComplete, onFileProgress, repoPath](
+                const QJsonArray& listing, const QString& folder) {
+            static const QStringList suffixes = {"skel", "atlas", "png", "json", "txt"};
+            for (const auto& value : listing) {
+                const auto item = value.toObject();
+                if (item.value("type").toString() != "file") continue;
+                const auto name = item.value("name").toString();
+                if (!suffixes.contains(QFileInfo(name).suffix(), Qt::CaseInsensitive)) continue;
+                const auto relative = folder + name;
+                if (!library::validLeaf(name) || state->names.contains(relative.toCaseFolded())) {
+                    ++state->failed;
+                    continue;
+                }
+                auto url = item.value("download_url").toString();
+                if (url.isEmpty()) url = NIKKE_DB_RAW + "/" + repoPath + "/" + relative;
+                const auto path = state->stage.filePath(relative);
+                if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+                    ++state->failed;
+                    continue;
+                }
+                state->names.insert(relative.toCaseFolded());
+                state->files.append(relative);
+                downloadFile(url, path, [state, checkComplete, onFileProgress](bool ok) {
+                    ++state->downloaded;
+                    if (!ok) ++state->failed;
+                    if (onFileProgress) onFileProgress(state->downloaded, static_cast<int>(state->files.size()));
+                    checkComplete();
+                });
+            }
+        };
+
+        queueFiles(doc.array(), {});
+        for (const auto& value : doc.array()) {
+            const auto item = value.toObject();
+            if (item.value("type").toString() != "dir") continue;
+            const auto name = item.value("name").toString();
+            if (!library::validLeaf(name) || name.compare(".previous", Qt::CaseInsensitive) == 0
+                || state->names.contains(name.toCaseFolded())) {
+                ++state->failed;
+                continue;
+            }
+            state->names.insert(name.toCaseFolded());
+            ++state->pendingLists;
+            enqueueModelRequest(NIKKE_DB_API + "/" + repoPath + "/" + name,
+                [state, name, queueFiles, checkComplete](QNetworkReply* subReply) {
+                    const auto listing = QJsonDocument::fromJson(subReply->readAll());
+                    if (subReply->error() != QNetworkReply::NoError || !listing.isArray()) ++state->failed;
+                    else queueFiles(listing.array(), name + "/");
+                    --state->pendingLists;
                     checkComplete();
                 });
         }
-
-        // Download subdirectories (stances like aim, cover) — track them in shared state
-        for (const auto& subDir : subDirs) {
-            QString subTargetDir = targetDir + "/" + subDir;
-            QDir().mkpath(subTargetDir);
-
-            QString subApiUrl = NIKKE_DB_API + "/" + repoPath + "/" + subDir;
-            QNetworkRequest subReq{QUrl(subApiUrl)};
-            subReq.setRawHeader("User-Agent", "ROUNDTABLE-NLE/2.0");
-
-            auto* subReply = m_networkManager->get(subReq);
-            connect(subReply, &QNetworkReply::finished, this,
-                [this, subReply, repoPath, subDir, subTargetDir, state, checkComplete,
-                 onFileProgress]() {
-                    subReply->deleteLater();
-                    // Decrement pending subdir listings
-                    state->subdirListingsPending--;
-
-                    if (subReply->error() != QNetworkReply::NoError) {
-                        spdlog::warn("CharacterBrowser: Failed to list subdir {}/{}",
-                                     repoPath.toStdString(), subDir.toStdString());
-                        checkComplete();
-                        return;
-                    }
-
-                    QJsonDocument d = QJsonDocument::fromJson(subReply->readAll());
-                    if (!d.isArray()) {
-                        checkComplete();
-                        return;
-                    }
-
-                    static const QStringList exts2 = {".skel", ".atlas", ".png", ".json", ".txt"};
-                    for (const auto& val : d.array()) {
-                        QJsonObject item = val.toObject();
-                        if (item.value("type").toString() != "file") continue;
-                        QString name = item.value("name").toString();
-                        for (const auto& ext : exts2) {
-                            if (name.endsWith(ext, Qt::CaseInsensitive)) {
-                                QString url = item.value("download_url").toString();
-                                if (url.isEmpty())
-                                    url = NIKKE_DB_RAW + "/" + repoPath + "/" + subDir + "/" + name;
-                                spdlog::info("CharacterBrowser: Downloading subdir file {} → {}",
-                                             url.toStdString(), (subTargetDir + "/" + name).toStdString());
-
-                                // Add to total BEFORE starting download
-                                state->totalFiles++;
-                                downloadFile(url, subTargetDir + "/" + name,
-                                    [state, checkComplete, onFileProgress](bool ok) {
-                                        state->downloaded++;
-                                        if (!ok) state->failCount++;
-                                        if (onFileProgress)
-                                            onFileProgress(state->downloaded, state->totalFiles);
-                                        checkComplete();
-                                    });
-                                break;
-                            }
-                        }
-                    }
-
-                    // Check complete in case subdir had no files
-                    checkComplete();
-                });
-        }
+        --state->pendingLists;
+        checkComplete();
     });
 }
 
 void CharacterBrowser::downloadFile(const QString& remotePath, const QString& localPath,
                                      std::function<void(bool)> callback)
 {
-    QNetworkRequest request{QUrl(remotePath)};
-    request.setRawHeader("User-Agent", "ROUNDTABLE-NLE/2.0");
-
-    auto* reply = m_networkManager->get(request);
-    connect(reply, &QNetworkReply::finished, this,
-        [reply, localPath, cb = std::move(callback)]() {
-            reply->deleteLater();
-
-            if (reply->error() != QNetworkReply::NoError) {
-                spdlog::warn("Failed to download: {}", localPath.toStdString());
-                cb(false);
-                return;
-            }
-
-            // QSaveFile + checked write: a failed or partial write never
-            // leaves a truncated .skel/.atlas/.png that later fails to load.
-            const QByteArray data = reply->readAll();
-            QSaveFile file(localPath);
-            if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size() &&
-                file.commit()) {
-                cb(true);
-            } else {
-                spdlog::warn("Failed to write: {} ({})", localPath.toStdString(),
-                             file.errorString().toStdString());
-                cb(false);
-            }
-        });
+    enqueueModelRequest(remotePath, [localPath, cb = std::move(callback)](QNetworkReply* reply) {
+        if (reply->error() != QNetworkReply::NoError) {
+            cb(false);
+            return;
+        }
+        const auto data = reply->readAll();
+        const auto size = reply->header(QNetworkRequest::ContentLengthHeader);
+        QSaveFile file(localPath);
+        cb(!data.isEmpty() && (!size.isValid() || data.size() == size.toLongLong())
+           && file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit());
+    });
 }
 
 void CharacterBrowser::resolveCharacterName(const QString& /*charId*/) const

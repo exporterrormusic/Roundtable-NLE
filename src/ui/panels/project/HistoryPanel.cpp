@@ -11,6 +11,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidgetItem>
+#include <QPointer>
 #include <QVBoxLayout>
 
 #include <spdlog/spdlog.h>
@@ -81,8 +82,8 @@ void HistoryPanel::setCommandStack(CommandStack* stack)
 
     if (m_stack) {
         // Register callback so we refresh whenever history changes
-        m_stack->setChangeCallback([this]() {
-            refresh();
+        m_stack->setChangeCallback([panel = QPointer<HistoryPanel>(this), stack]() {
+            if (panel && panel->m_stack == stack) panel->refresh();
         });
         refresh();
     }

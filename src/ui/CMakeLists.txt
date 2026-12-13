@@ -11,6 +11,7 @@ add_library(roundtable_ui STATIC
     MainWindowUIWorkspace.cpp
     MainWindowMenus.cpp
     ProjectController.cpp
+    LibraryFiles.cpp
     ProjectControllerSet.cpp
     ProjectControllerHandlers.cpp
     ProjectControllerMisc.cpp
@@ -22,6 +23,7 @@ add_library(roundtable_ui STATIC
     ThemeStylesheetControls.cpp
     ThemeStylesheetViews.cpp
     ThemePresets.cpp
+    ToolCursors.cpp
     UiScale.cpp
     UpdateChecker.cpp
     QtHelpers.cpp
@@ -117,6 +119,7 @@ add_library(roundtable_ui STATIC
     panels/characters/ShotComposerClipboard.cpp
     panels/characters/ShotComposerEvents.cpp
     panels/audio/AudioSampleLoader.cpp
+    panels/audio/AudioSessionStore.cpp
     panels/audio/AudioSync.cpp
     panels/audio/AudioSyncPlayer.cpp
     panels/audio/AudioSyncUI.cpp
@@ -174,6 +177,7 @@ add_library(roundtable_ui STATIC
     panels/characters/PuppetLibraryPanel.cpp
     panels/characters/PuppetCreatorDialog.cpp
     panels/library/LibraryPanel.cpp
+    panels/library/LibraryImport.cpp
     panels/backgrounds/BackgroundDownloadPanel.cpp
     panels/backgrounds/BackgroundDownloadUI.cpp
     panels/project/ConversionPanel.cpp
@@ -280,6 +284,7 @@ add_library(roundtable_ui STATIC
 
 # Newly-extracted TUs — skip unity batch to avoid MSVC heap exhaustion
 set_source_files_properties(
+    ToolCursors.cpp
     panels/project/ProjectBinConfig.cpp
     panels/project/ProjectBinImport.cpp
     panels/project/ProjectBinQueries.cpp
@@ -334,6 +339,8 @@ set_source_files_properties(
     ProjectControllerSet.cpp
     ProjectControllerHandlers.cpp
     ProjectControllerMisc.cpp
+    LibraryFiles.cpp
+    panels/library/LibraryImport.cpp
     App.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )

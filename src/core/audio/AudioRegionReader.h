@@ -35,8 +35,11 @@ public:
                uint32_t targetSampleRate);
 
     /// The next up-to-`maxFrames` frames, interleaved, into `out` (resized).
-    /// Returns the frame count; 0 once the region is exhausted.
+    /// Returns the frame count, or 0 on exhaustion or failure.
     int64_t read(int64_t maxFrames, std::vector<float>& out);
+
+    /// A source read failed. Stays set until the next begin().
+    [[nodiscard]] bool failed() const noexcept;
 
     /// Channel count of the delivered frames (the file's).
     [[nodiscard]] uint16_t channels() const noexcept;

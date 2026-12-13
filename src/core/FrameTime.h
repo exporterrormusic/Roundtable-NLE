@@ -97,6 +97,15 @@ struct RationalFrameRate
     return tickToFrameIndex(tick, fps.numerator, fps.denominator);
 }
 
+/// First frame starting on or after a tick. Compare rounded frame starts
+/// instead of taking ceil(tick / fractionalFrameLength) at NTSC boundaries.
+[[nodiscard]] inline int64_t firstFrameAtOrAfter(
+    int64_t tick, RationalFrameRate fps) noexcept
+{
+    const auto frame = tickToFrameIndex(tick, fps);
+    return frame + (frameIndexToTick(frame, fps) < tick);
+}
+
 // ── Frame-grid helpers ──────────────────────────────────────────────────────
 // Use these instead of `48000 / fps`: at NTSC rates a frame is 1601.6 ticks,
 // so frame starts alternate 1601/1602 apart. Truncating to 1601 (or rounding

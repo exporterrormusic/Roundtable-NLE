@@ -309,8 +309,9 @@ int track(const MaskTrackParams& p, OpacityMask& mask, QWidget* parent)
             }
         }
         // Refine ±1 around the coarse best (search stepped by 2).
-        for (int dy = bestDy - 1; dy <= bestDy + 1; ++dy) {
-            for (int dx = bestDx - 1; dx <= bestDx + 1; ++dx) {
+        const int coarseX = bestDx, coarseY = bestDy;
+        for (int dy = coarseY - 1; dy <= coarseY + 1; ++dy) {
+            for (int dx = coarseX - 1; dx <= coarseX + 1; ++dx) {
                 float s = nccScore(tpl, frame, curX + dx, curY + dy, contentH);
                 if (s > bestScore) { bestScore = s; bestDx = dx; bestDy = dy; }
             }

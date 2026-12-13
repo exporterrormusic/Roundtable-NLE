@@ -8,12 +8,106 @@
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
+#include "timeline/SequenceClip.h"
 #include "command/CommandStack.h"
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <unordered_map>
 
 namespace rt {
+
+namespace {
+
+// Build an edit plan without touching the live clips. Keep both video and
+// audio edges, including parallel links and those on hidden/locked tracks.
+struct SequenceGraph {
+    struct Link {
+        SequenceClip* clip;
+        size_t child;
+        uint64_t childId;
+    };
+    std::vector<Link> links;
+    std::vector<std::vector<size_t>> children;
+    std::vector<size_t> incoming;
+
+    using Sequences = std::vector<std::unique_ptr<Timeline>>;
+
+    // For insertion, resolve index-only references in the original ordering.
+    // The candidate occupies the final slot until commit, regardless of where
+    // it will be inserted. Only the file writer requests snapshot overrides.
+    bool collect(const Sequences& sequences, Timeline* candidate = nullptr,
+                 Sequences* overrides = nullptr)
+    {
+        const size_t count = sequences.size() + (candidate ? 1 : 0);
+        auto at = [&](size_t i) { return i < sequences.size() ? sequences[i].get() : candidate; };
+        std::unordered_map<uint64_t, size_t> indices;
+        indices.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            if (!indices.emplace(at(i)->id(), i).second) return false;
+
+        children.resize(count);
+        incoming.resize(count);
+        for (size_t parent = 0; parent < count; ++parent) {
+            auto* timeline = at(parent);
+            for (size_t t = 0; t < timeline->trackCount(); ++t) {
+                auto* track = timeline->track(t);
+                for (size_t c = 0; c < track->clipCount(); ++c) {
+                    auto* clip = track->clip(c);
+                    if (clip->clipType() != ClipType::Sequence) continue;
+                    auto* link = static_cast<SequenceClip*>(clip);
+                    size_t child = link->sequenceIndex();
+                    if (link->sequenceId()) {
+                        const auto it = indices.find(link->sequenceId());
+                        if (it == indices.end()) return false;
+                        child = it->second;
+                    }
+                    if (child >= count || child == parent) return false;
+                    children[parent].push_back(child);
+                    ++incoming[child];
+                    links.push_back({link, child, at(child)->id()});
+
+                    // An older undo snapshot can have a valid ID with an old
+                    // index. Write the right index without changing the live
+                    // document, even when a later part of the save fails.
+                    if (overrides && child != link->sequenceIndex()) {
+                        if (overrides->empty()) overrides->resize(count);
+                        auto& copy = (*overrides)[parent];
+                        if (!copy) copy = timeline->cloneForSnapshot();
+                        auto* nested = static_cast<SequenceClip*>(copy->track(t)->clip(c));
+                        nested->setSequenceReference(child, at(child)->id());
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Topological traversal also handles very deep untrusted files without
+    // recursing on the process stack.
+    bool acyclic() const
+    {
+        auto remaining = incoming;
+        std::vector<size_t> ready;
+        ready.reserve(remaining.size());
+        for (size_t i = 0; i < remaining.size(); ++i)
+            if (!remaining[i]) ready.push_back(i);
+        for (size_t i = 0; i < ready.size(); ++i) {
+            for (size_t child : children[ready[i]])
+                if (--remaining[child] == 0) ready.push_back(child);
+        }
+        return ready.size() == remaining.size();
+    }
+
+    template<class Remap>
+    void bind(Remap remap) const
+    {
+        for (const auto& link : links)
+            link.clip->setSequenceReference(remap(link.child), link.childId);
+    }
+};
+
+} // namespace
 
 Project::Project()
     : m_assets(std::make_unique<AssetDatabase>())
@@ -21,14 +115,25 @@ Project::Project()
 {
     // Create a default sequence
     m_sequences.push_back(std::make_unique<Timeline>());
+    m_sequences.front()->setOwningProject(this);
 
-    // Mark the project dirty whenever a command is executed
-    m_commands->setChangeCallback([this]() {
-        m_modified.store(true, std::memory_order_relaxed);
-    });
+    bindCommandHistory();
 }
 
 Project::~Project() = default;
+
+void Project::bindCommandHistory()
+{
+    if (!m_commands) return;
+    // Keep dirty tracking independent of the History panel's refresh
+    // callback. A moved stack still carries its original owner's listener.
+    if (m_dirtyListenerId)
+        m_commands->removeHistoryListener(m_dirtyListenerId);
+    m_dirtyListenerId = m_commands->addHistoryListener([this](CommandStack::HistoryEvent event) {
+        if (event != CommandStack::HistoryEvent::Cleared && !m_commands->audioSessionChange())
+            setModified();
+    });
+}
 
 Project::Project(Project&& o) noexcept
     : m_name(std::move(o.m_name))
@@ -38,15 +143,22 @@ Project::Project(Project&& o) noexcept
     , m_formatVersion(o.m_formatVersion)
     , m_settings(std::move(o.m_settings))
     , m_sequences(std::move(o.m_sequences))
+    , m_sequenceRevision(o.m_sequenceRevision)
     , m_activeSequence(o.m_activeSequence)
     , m_openSequenceIndices(std::move(o.m_openSequenceIndices))
     , m_assets(std::move(o.m_assets))
+    , m_audioSessions(std::move(o.m_audioSessions))
     , m_commands(std::move(o.m_commands))
+    , m_dirtyListenerId(o.m_dirtyListenerId)
     , m_binFiles(std::move(o.m_binFiles))
     , m_binFolders(std::move(o.m_binFolders))
     , m_binItems(std::move(o.m_binItems))
     , m_sourceMarkers(std::move(o.m_sourceMarkers))
-{}
+    , m_audioSyncBlob(std::move(o.m_audioSyncBlob))
+{
+    for (auto& seq : m_sequences) seq->setOwningProject(this);
+    bindCommandHistory();
+}
 
 Project& Project::operator=(Project&& o) noexcept
 {
@@ -58,14 +170,20 @@ Project& Project::operator=(Project&& o) noexcept
         m_formatVersion   = o.m_formatVersion;
         m_settings        = std::move(o.m_settings);
         m_sequences       = std::move(o.m_sequences);
+        ++m_sequenceRevision;
+        for (auto& seq : m_sequences) seq->setOwningProject(this);
         m_activeSequence  = o.m_activeSequence;
         m_openSequenceIndices = std::move(o.m_openSequenceIndices);
         m_assets          = std::move(o.m_assets);
         m_commands        = std::move(o.m_commands);
+        m_audioSessions   = std::move(o.m_audioSessions);
+        m_dirtyListenerId = o.m_dirtyListenerId;
         m_binFiles        = std::move(o.m_binFiles);
         m_binFolders      = std::move(o.m_binFolders);
         m_binItems        = std::move(o.m_binItems);
         m_sourceMarkers   = std::move(o.m_sourceMarkers);
+        m_audioSyncBlob   = std::move(o.m_audioSyncBlob);
+        bindCommandHistory();
     }
     return *this;
 }
@@ -157,131 +275,159 @@ Settings& Project::settings() noexcept
     return m_settings;
 }
 
-Timeline* Project::addSequence(const std::string& name)
+size_t Project::resolveSequenceIndex(const SequenceClip& clip) const
 {
-    auto tl = std::make_unique<Timeline>();
-    std::string seqName = name.empty() ? nextSequenceName() : name;
-    tl->setName(seqName);
-    tl->setSettings(m_settings);  // seed from the project default template
-    tl->addVideoTrack("Video 1");
-    tl->addAudioTrack("Audio 1");
-    m_sequences.push_back(std::move(tl));
-    m_modified = true;
-    spdlog::info("Project: added sequence '{}' (total: {})", seqName, m_sequences.size());
+    const size_t cached = clip.sequenceIndex();
+    if (!clip.sequenceId()) return std::min(cached, sequenceCount());
+    if (cached < sequenceCount() && sequence(cached)->id() == clip.sequenceId())
+        return cached;
+    for (size_t i = 0; i < sequenceCount(); ++i)
+        if (sequence(i)->id() == clip.sequenceId()) return i;
+    return sequenceCount();
+}
+
+bool Project::canNestSequence(size_t parent, size_t child) const
+{
+    if (parent >= sequenceCount() || child >= sequenceCount() || parent == child)
+        return false;
+    SequenceGraph graph;
+    if (!graph.collect(m_sequences)) return false;
+    graph.children[parent].push_back(child);
+    ++graph.incoming[child];
+    return graph.acyclic();
+}
+
+bool Project::canRemoveSequence(size_t index) const
+{
+    SequenceGraph graph;
+    return index < sequenceCount() && graph.collect(m_sequences) &&
+           !graph.incoming[index] && graph.acyclic();
+}
+
+bool Project::refreshSequenceReferences()
+{
+    SequenceGraph graph;
+    if (!graph.collect(m_sequences) || !graph.acyclic()) return false;
+    graph.bind([](size_t child) { return child; });
+    for (auto& seq : m_sequences) seq->setOwningProject(this);
+    return true;
+}
+
+bool Project::prepareSequenceWrite(std::vector<std::unique_ptr<Timeline>>& overrides) const
+{
+    SequenceGraph graph;
+    return graph.collect(m_sequences, nullptr, &overrides) && graph.acyclic();
+}
+
+Timeline* Project::appendSequenceForLoad()
+{
+    auto seq = std::make_unique<Timeline>();
+    seq->setSettings(m_settings);
+    seq->setOwningProject(this);
+    m_sequences.push_back(std::move(seq));
+    ++m_sequenceRevision;
     return m_sequences.back().get();
 }
 
-Timeline* Project::addSequence(std::unique_ptr<Timeline> seq)
+Timeline* Project::addSequence(const std::string& name)
 {
-    if (!seq) return nullptr;
-    std::string seqName = seq->name();
-    m_sequences.push_back(std::move(seq));
-    m_modified = true;
-    spdlog::info("Project: added pre-built sequence '{}' (total: {})", seqName, m_sequences.size());
-    return m_sequences.back().get();
+    auto tl = std::make_unique<Timeline>();
+    tl->setName(name.empty() ? nextSequenceName() : name);
+    tl->setSettings(m_settings);
+    tl->addVideoTrack("Video 1");
+    tl->addAudioTrack("Audio 1");
+    return addSequence(std::move(tl));
+}
+
+Timeline* Project::addSequence(std::unique_ptr<Timeline>&& seq)
+{
+    return insertSequence(sequenceCount(), std::move(seq)) ? m_sequences.back().get() : nullptr;
 }
 
 Timeline* Project::duplicateSequence(size_t srcIndex)
 {
-    if (srcIndex >= m_sequences.size()) return nullptr;
-
-    const Timeline* src = m_sequences[srcIndex].get();
+    if (srcIndex >= sequenceCount()) return nullptr;
+    const auto* src = sequence(srcIndex);
     auto dup = src->clone();
     dup->setName(src->name() + " Copy");
-
-    m_sequences.push_back(std::move(dup));
-    m_modified = true;
-    spdlog::info("Project: duplicated sequence '{}' → '{}'",
-                 src->name(), m_sequences.back()->name());
-    return m_sequences.back().get();
+    return addSequence(std::move(dup));
 }
 
 bool Project::removeSequence(size_t index)
 {
-    if (m_sequences.empty() || index >= m_sequences.size())
-        return false;
+    if (sequenceCount() > 1) return extractSequence(index) != nullptr;
+    if (!canRemoveSequence(index)) return false;
 
-    // If this is the last sequence, replace it with a fresh default instead of
-    // leaving the project with zero sequences (which would break the UI).
-    if (m_sequences.size() == 1) {
-        m_sequences[0] = std::make_unique<Timeline>();
-        m_sequences[0]->setName(nextSequenceName());
-        m_activeSequence = 0;
-        m_openSequenceIndices = {0};
-        m_modified = true;
-        spdlog::info("Project: replaced last sequence with new empty sequence");
-        return true;
-    }
-
-    std::string name = m_sequences[index]->name();
-    m_sequences.erase(m_sequences.begin() + static_cast<ptrdiff_t>(index));
-
-    std::vector<size_t> adjustedOpen;
-    adjustedOpen.reserve(m_openSequenceIndices.size());
-    for (size_t openIndex : m_openSequenceIndices) {
-        if (openIndex == index) continue;
-        adjustedOpen.push_back(openIndex > index ? openIndex - 1 : openIndex);
-    }
-
-    // Adjust active index if needed
-    if (m_activeSequence >= m_sequences.size())
-        m_activeSequence = m_sequences.size() - 1;
-    else if (m_activeSequence > index)
-        --m_activeSequence;
-
-    if (adjustedOpen.empty())
-        adjustedOpen.push_back(m_activeSequence);
-    m_openSequenceIndices = std::move(adjustedOpen);
-
+    // Direct removal always leaves a usable project. Undoable deletion can
+    // insert its own placeholder first, then extract the original object.
+    auto empty = std::make_unique<Timeline>();
+    empty->setName(nextSequenceName());
+    empty->setSettings(m_settings);
+    empty->setOwningProject(this);
+    m_sequences[0]->setOwningProject(nullptr);
+    m_sequences[0] = std::move(empty);
+    ++m_sequenceRevision;
+    m_activeSequence = 0;
+    m_openSequenceIndices = {0};
     m_modified = true;
-    spdlog::info("Project: removed sequence '{}' (remaining: {})", name, m_sequences.size());
     return true;
 }
 
 std::unique_ptr<Timeline> Project::extractSequence(size_t index)
 {
-    if (m_sequences.size() <= 1 || index >= m_sequences.size())
+    if (sequenceCount() <= 1 || index >= sequenceCount()) return nullptr;
+    SequenceGraph graph;
+    if (!graph.collect(m_sequences) || graph.incoming[index] || !graph.acyclic())
         return nullptr;
+
+    std::vector<size_t> open;
+    open.reserve(m_openSequenceIndices.size());
+    for (size_t tab : m_openSequenceIndices)
+        if (tab != index) open.push_back(tab - (tab > index));
+
+    size_t active = m_activeSequence - (m_activeSequence > index);
+    if (m_activeSequence == index) {
+        if (open.empty()) {
+            active = std::min(index, sequenceCount() - 2);
+        } else {
+            const auto next = std::lower_bound(open.begin(), open.end(), index);
+            active = next != open.end() ? *next : open.back();
+        }
+    }
+    if (open.empty()) open.push_back(active);
 
     auto seq = std::move(m_sequences[index]);
     m_sequences.erase(m_sequences.begin() + static_cast<ptrdiff_t>(index));
-
-    std::vector<size_t> adjustedOpen;
-    adjustedOpen.reserve(m_openSequenceIndices.size());
-    for (size_t openIndex : m_openSequenceIndices) {
-        if (openIndex == index) continue;
-        adjustedOpen.push_back(openIndex > index ? openIndex - 1 : openIndex);
-    }
-
-    if (m_activeSequence >= m_sequences.size())
-        m_activeSequence = m_sequences.size() - 1;
-    else if (m_activeSequence > index)
-        --m_activeSequence;
-
-    if (adjustedOpen.empty())
-        adjustedOpen.push_back(m_activeSequence);
-    m_openSequenceIndices = std::move(adjustedOpen);
-
+    seq->setOwningProject(nullptr);
+    // Bind the extracted timeline's outgoing links too. Its eventual undo
+    // may follow edits that reorder the remaining sequences again.
+    graph.bind([index](size_t child) { return child - (child > index); });
+    m_activeSequence = active;
+    m_openSequenceIndices = std::move(open);
+    ++m_sequenceRevision;
     m_modified = true;
-    spdlog::info("Project: extracted sequence '{}' (remaining: {})", seq->name(), m_sequences.size());
     return seq;
 }
 
-void Project::insertSequence(size_t index, std::unique_ptr<Timeline> seq)
+bool Project::insertSequence(size_t index, std::unique_ptr<Timeline>&& seq)
 {
-    if (!seq) return;
-    if (index > m_sequences.size()) index = m_sequences.size();
-    std::string name = seq->name();
+    if (!seq) return false;
+    const size_t oldCount = sequenceCount();
+    index = std::min(index, oldCount);
+    SequenceGraph graph;
+    if (!graph.collect(m_sequences, seq.get()) || !graph.acyclic()) return false;
+
     m_sequences.insert(m_sequences.begin() + static_cast<ptrdiff_t>(index), std::move(seq));
-    for (size_t& openIndex : m_openSequenceIndices) {
-        if (openIndex >= index)
-            ++openIndex;
-    }
-    // Adjust active index if insertion is before/at it
-    if (m_activeSequence >= index && m_sequences.size() > 1)
-        ++m_activeSequence;
+    m_sequences[index]->setOwningProject(this);
+    graph.bind([index, oldCount](size_t child) {
+        return child == oldCount ? index : child + (child >= index);
+    });
+    for (auto& tab : m_openSequenceIndices)
+        if (tab >= index) ++tab;
+    if (m_activeSequence >= index && oldCount) ++m_activeSequence;
+    ++m_sequenceRevision;
     m_modified = true;
-    spdlog::info("Project: inserted sequence '{}' at index {} (total: {})", name, index, m_sequences.size());
+    return true;
 }
 
 void Project::setOpenSequenceIndices(std::vector<size_t> indices)

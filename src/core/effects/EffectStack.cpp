@@ -171,7 +171,8 @@ bool EffectStack::hasActiveEffects() const
     return false;
 }
 
-std::vector<EffectStack::EffectSnapshot> EffectStack::evaluate(int64_t time) const
+std::vector<EffectStack::EffectSnapshot> EffectStack::evaluate(int64_t time,
+                                                               int64_t clipLength) const
 {
     std::vector<EffectSnapshot> result;
     for (auto& e : m_effects) {
@@ -222,6 +223,12 @@ std::vector<EffectStack::EffectSnapshot> EffectStack::evaluate(int64_t time) con
             if (params.size() <= kGlitchTimeSlot)
                 params.resize(kGlitchTimeSlot + 1, 0.0f);
             params[kGlitchTimeSlot] = static_cast<float>(ticksToSeconds(time));
+            if (effectDef(e->effectType()).has(EffectFlag::ClipLength)) {
+                if (params.size() <= kClipLengthSlot)
+                    params.resize(kClipLengthSlot + 1, 0.0f);
+                params[kClipLengthSlot] =
+                    static_cast<float>(ticksToSeconds(std::max<int64_t>(clipLength, 0)));
+            }
             result.push_back({e->effectType(), std::move(params)});
 
         } else if (isBeatReactEffect(e->effectType())) {

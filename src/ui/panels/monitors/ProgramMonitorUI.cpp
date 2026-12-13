@@ -415,8 +415,6 @@ void ProgramMonitor::setupUI()
     buttonLayout->addWidget(m_btnExportFrame, 0, Qt::AlignVCenter);
     monitorui::finishButtonRow(buttonLayout);
 
-    // Give the mini-timeline a distinct background so it's clearly visible
-    m_miniTimeline->setMinimumHeight(rt::UiScale::px(56));
     mainLayout->addWidget(infoRow);
     mainLayout->addWidget(m_miniTimeline);
     mainLayout->addWidget(buttonRow);

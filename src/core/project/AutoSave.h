@@ -3,9 +3,8 @@
  *
  * Step 29: Auto-save & Crash Recovery
  *
- * Saves the current project to a "Roundtable Auto-Save" folder alongside
- * the project file, with timestamped filenames like:
- *   ProjectName 2025-06-15 at 14.30.00.rtp
+ * Saves the current project under a dedicated directory inside the sibling
+ * "Roundtable Auto-Save" folder. The old shared flat files remain untouched.
  *
  * Old auto-saves are pruned to keep at most maxAutoSaves copies (default 20).
  *
@@ -42,6 +41,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace rt {
 
@@ -89,7 +89,7 @@ public:
     [[nodiscard]] Duration interval() const noexcept { return m_interval; }
 
     /// Set maximum number of auto-save copies to keep. Default: 20.
-    void setMaxAutoSaves(size_t max) noexcept { m_maxAutoSaves = max; }
+    void setMaxAutoSaves(size_t max) noexcept { m_maxAutoSaves = max ? max : 1; }
     [[nodiscard]] size_t maxAutoSaves() const noexcept { return m_maxAutoSaves; }
 
     /// Enable or disable auto-save. Default: enabled.
@@ -120,18 +120,32 @@ public:
 
     // ── Auto-save folder management ────────────────────────────────────
 
-    /// Get the auto-save folder path for a given project path.
-    /// Returns parent_dir / "Roundtable Auto-Save" (or temp dir if unsaved).
+    /// Scoped to the canonical project path. An empty identity has no shared
+    /// fallback. For an unsaved session pass a persistent per-session path.
     [[nodiscard]] static std::filesystem::path autoSaveFolder(
         const std::filesystem::path& projectPath);
 
     /// Get the auto-save folder for the current project.
     [[nodiscard]] std::filesystem::path currentAutoSaveFolder() const;
 
-    /// Build a timestamped auto-save filename for the given project name.
+    /// Build a unique path. Publish with overwrite disabled as another
+    /// process could also write a snapshot in this directory.
     [[nodiscard]] static std::filesystem::path makeTimestampedPath(
         const std::filesystem::path& folder,
         const std::string& projectName);
+
+    struct Entry {
+        std::filesystem::path path;
+        std::filesystem::file_time_type time;
+        uintmax_t size;
+        bool legacy;
+    };
+
+    /// Newest first. For manual recovery only, includeLegacy also offers
+    /// flat "<exact project stem> YYYY-MM-DD at HH.MM.SS.rtp" candidates.
+    /// Their source path cannot be proven. Never auto-adopt or prune them.
+    [[nodiscard]] static std::vector<Entry> listAutoSaves(
+        const std::filesystem::path& projectPath, bool includeLegacy = false);
 
     /// Check if the auto-save folder has a file newer than the project file.
     [[nodiscard]] static bool hasRecoverableAutoSave(
@@ -141,13 +155,15 @@ public:
     [[nodiscard]] static std::filesystem::path findNewestAutoSave(
         const std::filesystem::path& projectPath);
 
-    /// Load a project from the newest auto-save in the folder.
+    /// Load the newest readable owned snapshot, skipping corrupt copies.
     [[nodiscard]] static std::unique_ptr<Project> loadLatestAutoSave(
         const std::filesystem::path& projectPath);
 
-    /// Prune old auto-saves, keeping at most maxKeep files.
+    /// Only after a verified save. Retain at least one owned snapshot and
+    /// always keep justSaved even if another file has a future timestamp.
     static void pruneAutoSaves(const std::filesystem::path& folder,
-                               size_t maxKeep);
+                               size_t maxKeep,
+                               const std::filesystem::path& justSaved = {});
 
     // ── Statistics ──────────────────────────────────────────────────────
 
@@ -164,6 +180,7 @@ private:
     bool doSave();
 
     Project*            m_project{nullptr};
+    uint64_t            m_unsavedId{0};
     ProjectSerializer*  m_serializer{nullptr};
     bool                m_enabled{true};
     Duration            m_interval{std::chrono::minutes(15)};

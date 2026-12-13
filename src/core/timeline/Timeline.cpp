@@ -4,6 +4,7 @@
  */
 
 #include "timeline/Timeline.h"
+#include "timeline/SequenceReferences.h"
 #include "timeline/Clip.h"
 
 #include <algorithm>
@@ -510,6 +511,15 @@ void Timeline::restoreFrom(const Timeline& snapshot)
     // Exact copy: clip/track ids must not change (links, transitions and
     // render caches refer to them). clone() would mint new ids.
     auto copy = snapshot.cloneForSnapshot();
+    if (m_owner) {
+        for (auto& track : copy->m_tracks) {
+            for (size_t ci = 0; ci < track->clipCount(); ++ci) {
+                auto* nested = dynamic_cast<SequenceClip*>(track->clip(ci));
+                if (nested && (!canPlaceSequence(*this, *nested) ||
+                               !bindSequenceReference(*m_owner, *nested))) return;
+            }
+        }
+    }
     m_name = std::move(copy->m_name);
     m_settings = std::move(copy->m_settings);
     m_tracks = std::move(copy->m_tracks);

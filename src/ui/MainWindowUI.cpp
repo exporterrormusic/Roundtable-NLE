@@ -25,13 +25,16 @@
 #include "panels/timeline/TimelineWorkspace.h"
 #include "panels/monitors/SourceMonitor.h"
 #include "spine/ModelManager.h"
+#include "command/CommandStack.h"
 #include "project/Project.h"
 
 #include "UiScale.h"
 #include "Settings.h"
 
+#include <QPointer>
 #include <QScreen>
 #include <QTimer>
+#include <QTemporaryDir>
 #include <QWindow>
 
 #include <algorithm>
@@ -196,26 +199,11 @@ void MainWindow::onCreateProjectFromPanel(const QString& name, uint32_t resW, ui
 {
     m_projectController->onCreateProjectFromPanel(name, resW, resH, fps, saveDir);
 }
-void MainWindow::onOpenProjectFromPanel(const QString& name)   { m_projectController->onOpenProjectFromPanel(name); }
-void MainWindow::onDeleteProjectFromPanel(const QString& name, const QString& filePath)
-{
-    m_projectController->onDeleteProjectFromPanel(name, filePath);
-}
-void MainWindow::onRenameProjectFromPanel(const QString& oldName, const QString& newName)
-{
-    m_projectController->onRenameProjectFromPanel(oldName, newName);
-}
-void MainWindow::onDuplicateProjectFromPanel(const QString& name) { m_projectController->onDuplicateProjectFromPanel(name); }
-void MainWindow::onRevealProjectInExplorer(const QString& name)   { m_projectController->onRevealProjectInExplorer(name); }
 void MainWindow::onNewProjectForMedia(const QString& filePath, int64_t atTick, size_t trackIndex)
 {
     m_projectController->onNewProjectForMedia(filePath, atTick, trackIndex);
 }
 void MainWindow::onOpenRecentProjectFromPanel(const QString& filePath) { m_projectController->onOpenRecentProjectFromPanel(filePath); }
-void MainWindow::onExportProject(const QString& name, const QString& dstPath)
-{
-    m_projectController->onExportProject(name, dstPath);
-}
 void MainWindow::onProjectsDirChanged(const QString& newDir)          { m_projectController->onProjectsDirChanged(newDir); }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -223,9 +211,29 @@ void MainWindow::onProjectsDirChanged(const QString& newDir)          { m_projec
 // ═════════════════════════════════════════════════════════════════════════════
 
 void MainWindow::setTimeline(Timeline* timeline) { m_timeline = timeline; }
-void MainWindow::adoptCurrentProject(std::unique_ptr<Project> p) { m_currentProject = std::move(p); }
+void MainWindow::adoptCurrentProject(std::unique_ptr<Project> p)
+{
+    if (m_currentProject) m_projectController->retireRecovery();
+    m_currentProject = std::move(p);
+}
 std::unique_ptr<Project> MainWindow::takeCurrentProject() { return std::move(m_currentProject); }
-void MainWindow::setCommandStack(CommandStack* stack) { m_commandStack = stack; }
+void MainWindow::setCommandStack(CommandStack* stack)
+{
+    if (stack == m_commandStack) return;
+    m_commandStack = stack;
+    if (!stack) return;
+
+    // Both opened and auto-created projects use this stack. Keep its dirty
+    // observer independent of the History panel's refresh callback. Clearing
+    // the previous project's history during a switch isn't an edit.
+    stack->addHistoryListener([window = QPointer<MainWindow>(this), stack](CommandStack::HistoryEvent event) {
+        if (!window || window->isDestroying() || window->commandStack() != stack ||
+            event == CommandStack::HistoryEvent::Cleared || stack->audioSessionChange())
+            return;
+        if (auto* project = window->currentProject())
+            project->setModified(true);
+    });
+}
 void MainWindow::setShortcutManager(ShortcutManager* mgr) { m_shortcutManager = mgr; }
 void MainWindow::setAudioEngine(AudioEngine* engine) { m_audioEngine = engine; }
 void MainWindow::setPlaybackController(PlaybackController* controller) { m_playbackController = controller; }

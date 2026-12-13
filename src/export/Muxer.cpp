@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 
 #ifdef ROUNDTABLE_HAS_FFMPEG
 extern "C" {
@@ -59,7 +60,14 @@ Muxer::~Muxer()
 
 bool Muxer::open(const MuxerConfig& config, bool deferHeader)
 {
-    if (m_isOpen) close();
+    if (m_isOpen && !close()) return false;
+    m_lastError.clear();
+    if (config.format == ContainerFormat::WebM &&
+        (config.videoCodecContext ? config.videoCodecContext->codec_id : config.videoCodecId)
+            != AV_CODEC_ID_AV1) {
+        m_lastError = "Muxer: WebM export requires AV1 video and uses Opus instead of AAC";
+        return false;
+    }
     m_config = config;
     m_videoPtsWritten = 0;
     m_audioPtsWritten = 0;
@@ -130,13 +138,21 @@ bool Muxer::open(const MuxerConfig& config, bool deferHeader)
     // Add audio stream if enabled
     if (config.hasAudio) {
         m_audioStream = avformat_new_stream(m_fmtCtx, nullptr);
-        if (m_audioStream) {
+        if (!m_audioStream) {
+            m_lastError = "Muxer: Failed to create audio stream";
+            avformat_free_context(m_fmtCtx);
+            m_fmtCtx = nullptr;
+            m_videoStream = nullptr;
+            return false;
+        }
+        {
             m_audioStream->id = 1;
             m_audioStream->time_base = {1, static_cast<int>(config.audioSampleRate)};
 
             auto* apar = m_audioStream->codecpar;
             apar->codec_type    = AVMEDIA_TYPE_AUDIO;
-            apar->codec_id      = AV_CODEC_ID_AAC;
+            apar->codec_id      = config.format == ContainerFormat::WebM
+                ? AV_CODEC_ID_OPUS : AV_CODEC_ID_AAC;
             apar->sample_rate   = static_cast<int>(config.audioSampleRate);
             apar->ch_layout.nb_channels = config.audioChannels;
             apar->bit_rate      = config.audioBitrate;
@@ -175,9 +191,7 @@ bool Muxer::writeHeader()
     if (ret < 0) {
         m_lastError = "Muxer: Failed to write header";
         spdlog::error("{}", m_lastError);
-        if (!(m_fmtCtx->oformat->flags & AVFMT_NOFILE)) avio_closep(&m_fmtCtx->pb);
-        avformat_free_context(m_fmtCtx); m_fmtCtx = nullptr;
-        m_isOpen = false;
+        close();
         return false;
     }
     m_headerWritten = true;
@@ -214,7 +228,7 @@ bool Muxer::writeVideoPacket(const EncodedPacket& packet)
     return true;
 }
 
-// ── Persistent AAC encoder for writeAudioData() ─────────────────────────────
+// ── Persistent audio encoder for writeAudioData() ─────────────────────────────
 
 struct Muxer::AudioEncoder {
     AVCodecContext* ctx{nullptr};
@@ -227,6 +241,14 @@ struct Muxer::AudioEncoder {
     // short frame only as the last one, so a short frame mid-stream (from a
     // caller's arbitrary block size) would end the stream.
     std::vector<float> fifo;
+
+    ~AudioEncoder()
+    {
+        av_packet_free(&pkt);
+        av_frame_free(&frame);
+        swr_free(&swr);
+        avcodec_free_context(&ctx);
+    }
 };
 
 namespace {
@@ -238,22 +260,25 @@ bool encodeAudioFrame(AVFormatContext* fmtCtx, AVStream* stream, AVCodecContext*
                       const float* samples, int frames)
 {
     const uint8_t* srcData[] = { reinterpret_cast<const uint8_t*>(samples) };
-    av_frame_make_writable(frame);
+    if (av_frame_make_writable(frame) < 0) return false;
     frame->nb_samples = frames;
-    swr_convert(swr, frame->data, frames, srcData, frames);
+    if (swr_convert(swr, frame->extended_data, frames, srcData, frames) != frames)
+        return false;
 
     frame->pts = pts;
     pts += frames;
 
     if (avcodec_send_frame(ctx, frame) < 0) return false;
 
-    while (avcodec_receive_packet(ctx, pkt) == 0) {
+    int status;
+    while ((status = avcodec_receive_packet(ctx, pkt)) == 0) {
         pkt->stream_index = stream->index;
         av_packet_rescale_ts(pkt, ctx->time_base, stream->time_base);
-        av_interleaved_write_frame(fmtCtx, pkt);
+        const int written = av_interleaved_write_frame(fmtCtx, pkt);
         av_packet_unref(pkt);
+        if (written < 0) return false;
     }
-    return true;
+    return status == AVERROR(EAGAIN);
 }
 #endif
 } // namespace
@@ -263,14 +288,20 @@ void Muxer::initAudioEncoder(uint32_t sampleRate, uint16_t channels)
 #ifdef ROUNDTABLE_HAS_FFMPEG
     if (m_audioEnc || !m_audioStream) return;
 
-    const AVCodec* acodec = avcodec_find_encoder(AV_CODEC_ID_AAC);
-    if (!acodec) { spdlog::error("Muxer: AAC encoder not found"); return; }
+    const bool opus = m_config.format == ContainerFormat::WebM;
+    const AVCodec* acodec = opus ? avcodec_find_encoder_by_name("libopus")
+                                 : avcodec_find_encoder(AV_CODEC_ID_AAC);
+    if (!acodec) {
+        m_lastError = opus ? "Muxer: libopus encoder unavailable for WebM"
+                           : "Muxer: AAC encoder unavailable";
+        return;
+    }
 
-    auto* enc = new AudioEncoder;
+    auto enc = std::make_unique<AudioEncoder>();
     enc->ctx = avcodec_alloc_context3(acodec);
-    if (!enc->ctx) { delete enc; return; }
+    if (!enc->ctx) return;
 
-    enc->ctx->sample_fmt  = AV_SAMPLE_FMT_FLTP;
+    enc->ctx->sample_fmt  = opus ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_FLTP;
     enc->ctx->sample_rate = static_cast<int>(sampleRate);
     enc->ctx->bit_rate    = m_config.audioBitrate > 0 ? m_config.audioBitrate : 192000;
     av_channel_layout_default(&enc->ctx->ch_layout, channels);
@@ -280,77 +311,66 @@ void Muxer::initAudioEncoder(uint32_t sampleRate, uint16_t channels)
         enc->ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
     if (avcodec_open2(enc->ctx, acodec, nullptr) < 0) {
-        avcodec_free_context(&enc->ctx);
-        delete enc;
-        spdlog::error("Muxer: Failed to open AAC encoder");
+        m_lastError = std::string("Muxer: Failed to open audio encoder ") + acodec->name;
         return;
     }
 
-    avcodec_parameters_from_context(m_audioStream->codecpar, enc->ctx);
+    if (enc->ctx->frame_size <= 0 ||
+        avcodec_parameters_from_context(m_audioStream->codecpar, enc->ctx) < 0)
+        return;
 
     // Resample interleaved float → planar float
-    AVChannelLayout srcLayout{}, dstLayout{};
-    av_channel_layout_default(&srcLayout, channels);
-    av_channel_layout_default(&dstLayout, channels);
-    swr_alloc_set_opts2(&enc->swr,
-                        &dstLayout, AV_SAMPLE_FMT_FLTP, enc->ctx->sample_rate,
-                        &srcLayout, AV_SAMPLE_FMT_FLT,  static_cast<int>(sampleRate),
-                        0, nullptr);
-    if (!enc->swr || swr_init(enc->swr) < 0) {
+    if (swr_alloc_set_opts2(&enc->swr,
+                            &enc->ctx->ch_layout, enc->ctx->sample_fmt, enc->ctx->sample_rate,
+                            &enc->ctx->ch_layout, AV_SAMPLE_FMT_FLT, static_cast<int>(sampleRate),
+                            0, nullptr) < 0 || !enc->swr || swr_init(enc->swr) < 0) {
         spdlog::error("Muxer: Failed to init SwrContext for writeAudioData");
-        avcodec_free_context(&enc->ctx);
-        if (enc->swr) swr_free(&enc->swr);
-        delete enc;
         return;
     }
 
     enc->frame = av_frame_alloc();
-    enc->frame->format      = AV_SAMPLE_FMT_FLTP;
+    if (!enc->frame) return;
+    enc->frame->format      = enc->ctx->sample_fmt;
     enc->frame->sample_rate = enc->ctx->sample_rate;
-    av_channel_layout_copy(&enc->frame->ch_layout, &enc->ctx->ch_layout);
+    if (av_channel_layout_copy(&enc->frame->ch_layout, &enc->ctx->ch_layout) < 0) return;
     enc->frame->nb_samples  = enc->ctx->frame_size;
-    av_frame_get_buffer(enc->frame, 0);
+    if (av_frame_get_buffer(enc->frame, 0) < 0) return;
 
     enc->pkt = av_packet_alloc();
+    if (!enc->pkt) return;
     enc->pts = 0;
     enc->channels = channels;
 
-    m_audioEnc = enc;
-    spdlog::info("Muxer: AAC encoder initialized ({}Hz, {}ch)", sampleRate, channels);
+    m_audioEnc = enc.release();
+    spdlog::info("Muxer: {} encoder initialized ({}Hz, {}ch)", acodec->name, sampleRate, channels);
 #endif
 }
 
-void Muxer::flushAudioEncoder()
+bool Muxer::flushAudioEncoder()
 {
-#ifdef ROUNDTABLE_HAS_FFMPEG
-    if (!m_audioEnc || !m_audioEnc->ctx) return;
+    if (!m_audioEnc || !m_audioEnc->ctx) return true;
 
     // The short last frame, then drain the encoder.
     const int tail = static_cast<int>(m_audioEnc->fifo.size() / m_audioEnc->channels);
     if (tail > 0) {
-        encodeAudioFrame(m_fmtCtx, m_audioStream, m_audioEnc->ctx, m_audioEnc->swr,
+        if (!encodeAudioFrame(m_fmtCtx, m_audioStream, m_audioEnc->ctx, m_audioEnc->swr,
                          m_audioEnc->frame, m_audioEnc->pkt, m_audioEnc->pts,
-                         m_audioEnc->fifo.data(), tail);
+                         m_audioEnc->fifo.data(), tail)) return false;
         m_audioEnc->fifo.clear();
         m_audioPtsWritten = m_audioEnc->pts;
     }
 
-    avcodec_send_frame(m_audioEnc->ctx, nullptr);
-    while (avcodec_receive_packet(m_audioEnc->ctx, m_audioEnc->pkt) == 0) {
+    if (avcodec_send_frame(m_audioEnc->ctx, nullptr) < 0) return false;
+    int status;
+    while ((status = avcodec_receive_packet(m_audioEnc->ctx, m_audioEnc->pkt)) == 0) {
         m_audioEnc->pkt->stream_index = m_audioStream->index;
         av_packet_rescale_ts(m_audioEnc->pkt, m_audioEnc->ctx->time_base,
                               m_audioStream->time_base);
-        av_interleaved_write_frame(m_fmtCtx, m_audioEnc->pkt);
+        const int written = av_interleaved_write_frame(m_fmtCtx, m_audioEnc->pkt);
         av_packet_unref(m_audioEnc->pkt);
+        if (written < 0) return false;
     }
-
-    av_packet_free(&m_audioEnc->pkt);
-    av_frame_free(&m_audioEnc->frame);
-    swr_free(&m_audioEnc->swr);
-    avcodec_free_context(&m_audioEnc->ctx);
-    delete m_audioEnc;
-    m_audioEnc = nullptr;
-#endif
+    return status == AVERROR_EOF;
 }
 
 bool Muxer::writeAudioData(const float* samples, int64_t frameCount,
@@ -360,15 +380,17 @@ bool Muxer::writeAudioData(const float* samples, int64_t frameCount,
     if (!m_isOpen || !m_audioStream || !samples || frameCount <= 0)
         return false;
 
-    // Lazily init the AAC encoder on first call
+    // Lazily init the audio encoder on first call
     if (!m_audioEnc)
         initAudioEncoder(sampleRate, channels);
-    if (!m_audioEnc)
+    if (!m_audioEnc) {
+        if (m_lastError.empty()) m_lastError = "Muxer: Failed to initialize audio encoder";
         return false;
+    }
 
     AudioEncoder& enc = *m_audioEnc;
-    if (channels != enc.channels) {
-        m_lastError = "Muxer: audio channel count changed mid-stream";
+    if (channels != enc.channels || sampleRate != static_cast<uint32_t>(enc.ctx->sample_rate)) {
+        m_lastError = "Muxer: audio format changed mid-stream";
         return false;
     }
     const size_t frameSamples = static_cast<size_t>(enc.ctx->frame_size) * channels;
@@ -379,7 +401,7 @@ bool Muxer::writeAudioData(const float* samples, int64_t frameCount,
         if (!encodeAudioFrame(m_fmtCtx, m_audioStream, enc.ctx, enc.swr, enc.frame,
                               enc.pkt, enc.pts, enc.fifo.data() + consumed,
                               enc.ctx->frame_size)) {
-            m_lastError = "Muxer: AAC encode error";
+            m_lastError = "Muxer: audio encode error";
             return false;
         }
         consumed += frameSamples;
@@ -422,16 +444,21 @@ bool Muxer::close()
     m_streamAudio = nullptr;
     if (!m_isOpen) return true;
 
-    // Flush any pending audio frames from the persistent encoder
-    flushAudioEncoder();
+    // Never retry a failed packet or encode a failed FIFO as a short tail.
+    if (m_headerWritten && m_lastError.empty() && !flushAudioEncoder())
+        m_lastError = "Muxer: Failed to flush encoded audio";
+    delete m_audioEnc;
+    m_audioEnc = nullptr;
 
     if (m_headerWritten && m_fmtCtx) {
-        av_write_trailer(m_fmtCtx);
+        if (av_write_trailer(m_fmtCtx) < 0 && m_lastError.empty())
+            m_lastError = "Muxer: Failed to write trailer";
     }
 
     if (m_fmtCtx) {
         if (!(m_fmtCtx->oformat->flags & AVFMT_NOFILE)) {
-            avio_closep(&m_fmtCtx->pb);
+            if (avio_closep(&m_fmtCtx->pb) < 0 && m_lastError.empty())
+                m_lastError = "Muxer: Failed to flush output file";
         }
         avformat_free_context(m_fmtCtx);
         m_fmtCtx = nullptr;
@@ -443,7 +470,7 @@ bool Muxer::close()
     m_headerWritten = false;
 
     spdlog::info("Muxer: Closed");
-    return true;
+    return m_lastError.empty();
 }
 
 // static
@@ -470,14 +497,22 @@ bool Muxer::muxFile(const std::filesystem::path& outputPath,
 bool Muxer::beginStream(const MuxerConfig& config, const MuxAudioSource* audio)
 {
     MuxerConfig cfg = config;
-    cfg.hasAudio = audio && audio->pull && audio->sampleRate > 0 && audio->channels > 0;
+    cfg.hasAudio = audio != nullptr;
+    if (audio) {
+        if (!audio->pull || audio->sampleRate == 0 || audio->channels == 0) {
+            m_lastError = "Muxer: Invalid audio source";
+            return false;
+        }
+        cfg.audioSampleRate = audio->sampleRate;
+        cfg.audioChannels = audio->channels;
+    }
     m_streamAudio = nullptr;
     m_streamAudioFrames = 0;
 
     // Open with deferred header so we can set up audio codec params first
     if (!open(cfg, /*deferHeader=*/cfg.hasAudio)) return false;
 
-    // ── Set up the persistent AAC encoder BEFORE writing the header ──────
+    // ── Set up the persistent audio encoder BEFORE writing the header ──────
     // initAudioEncoder() copies codec params (incl. extradata) onto the
     // audio stream, so the deferred header is written with correct params.
     // This is the same encoder that does the actual audio encoding — no
@@ -485,8 +520,9 @@ bool Muxer::beginStream(const MuxerConfig& config, const MuxAudioSource* audio)
     if (cfg.hasAudio && m_audioStream) {
         initAudioEncoder(audio->sampleRate, audio->channels);
         if (!m_audioEnc) {
-            spdlog::warn("Muxer: Could not init AAC encoder, writing video-only");
-            cfg.hasAudio = false;
+            if (m_lastError.empty()) m_lastError = "Muxer: Failed to initialize audio encoder";
+            close();
+            return false;
         }
     }
 
@@ -497,25 +533,30 @@ bool Muxer::beginStream(const MuxerConfig& config, const MuxAudioSource* audio)
     return true;
 }
 
-void Muxer::writeStreamAudioUntil(int64_t targetFrames)
+bool Muxer::writeStreamAudioUntil(int64_t targetFrames)
 {
     constexpr int64_t kMaxBlockFrames = 1 << 16;
     while (m_streamAudio && m_streamAudioFrames < targetFrames) {
         const int64_t wanted = std::min(kMaxBlockFrames, targetFrames - m_streamAudioFrames);
         m_streamAudioBlock.resize(static_cast<size_t>(wanted) * m_streamAudio->channels);
         const int64_t got = m_streamAudio->pull(m_streamAudioBlock.data(), wanted);
-        if (got <= 0) {
+        if (got < 0 || got > wanted) {
+            m_lastError = "Muxer: Audio source read failed";
+            m_streamAudio = nullptr;
+            return false;
+        }
+        if (got == 0) {
             m_streamAudio = nullptr;   // the audio is finished
             break;
         }
         if (!writeAudioData(m_streamAudioBlock.data(), got,
                             m_streamAudio->sampleRate, m_streamAudio->channels)) {
-            spdlog::warn("Muxer: Audio encoding had errors but video is intact");
             m_streamAudio = nullptr;
-            break;
+            return false;
         }
         m_streamAudioFrames += got;
     }
+    return true;
 }
 
 bool Muxer::writeStreamVideo(const EncodedPacket& packet)
@@ -525,9 +566,9 @@ bool Muxer::writeStreamVideo(const EncodedPacket& packet)
         // fpsDen/fpsNum seconds per tick), so the streams interleave.
         const int64_t ts = packet.dts != AV_NOPTS_VALUE ? packet.dts : packet.pts;
         if (ts != AV_NOPTS_VALUE && ts > 0 && m_config.videoFpsNum > 0) {
-            writeStreamAudioUntil(av_rescale(
+            if (!writeStreamAudioUntil(av_rescale(
                 ts, static_cast<int64_t>(m_config.videoFpsDen) * m_streamAudio->sampleRate,
-                m_config.videoFpsNum));
+                m_config.videoFpsNum))) return false;
         }
     }
     return writeVideoPacket(packet);
@@ -536,9 +577,9 @@ bool Muxer::writeStreamVideo(const EncodedPacket& packet)
 bool Muxer::finishStream()
 {
     // ── The rest of the audio ────────────────────────────────────────────
-    writeStreamAudioUntil(std::numeric_limits<int64_t>::max());
-    m_streamAudio = nullptr;
-    return close();
+    const bool complete = m_lastError.empty() &&
+        writeStreamAudioUntil(std::numeric_limits<int64_t>::max());
+    return close() && complete;
 }
 
 #else // !ROUNDTABLE_HAS_FFMPEG

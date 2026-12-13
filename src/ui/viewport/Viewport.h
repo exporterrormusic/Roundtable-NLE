@@ -222,8 +222,7 @@ private:
     /// OUTSIDE a corner handle (Premiere-style), else -1.
     [[nodiscard]] int hitTestRotate(const QPointF& widgetPos) const;
 
-    /// Premiere-style curved-arrow rotation cursor.
-    [[nodiscard]] static QCursor rotateCursor();
+    [[nodiscard]] QCursor transformCursor(const QPointF& pos) const;
 };
 
 } // namespace rt

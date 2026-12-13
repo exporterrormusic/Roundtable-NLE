@@ -17,6 +17,10 @@
 #include "playback/MediaPool.h"
 #include "playback/MediaSourceService.h"
 #include "audio/AudioFile.h"
+#include "panels/monitors/SourceAudioData.h"
+#include "PathUtils.h"
+#include <QTemporaryDir>
+#include <fstream>
 #include "audio/AudioEngine.h"
 #include "audio/AudioPlaybackService.h"
 #include "playback/AVSyncClock.h"
@@ -63,40 +67,80 @@ struct SourceWaveformResult {
     uint16_t channels{1};
 };
 
-struct SourceAudioResult {
-    /// `mutable` so the one subscriber can move the samples out of the
-    /// queue's shared const result instead of copying the whole file.
-    mutable std::vector<float> samples;
-    uint16_t channels{1};
-};
-
 std::string sourceTaskPath(const std::filesystem::path& path)
 {
     const auto generic = path.lexically_normal().generic_u8string();
     return std::string(reinterpret_cast<const char*>(generic.data()), generic.size());
 }
 
-bool loadResampledAudioFile(const std::filesystem::path& filePath,
-                            std::vector<float>& samples,
-                            uint16_t& channels)
+} // namespace
+
+bool loadSourceAudioSamples(const std::filesystem::path& filePath,
+                            SourceAudioResult& output, std::stop_token stop, size_t maxSamples)
 {
+    if (stop.stop_requested()) return false;
+    output.samples.reset();
+    output.scratch.reset();
     AudioFile file;
-    if (!file.open(filePath)) {
-        return false;
+    if (!file.open(filePath)) return false;
+    const auto channels = file.info().channels;
+    if (!channels) return false;
+    output.channels = channels;
+
+    // Bound resident decode buffers even when a VBR file understates its
+    // duration. The resampler and sample order are identical on both paths.
+    std::vector<float> heap;
+    std::filesystem::path path;
+    std::ofstream stream;
+    bool diskFailed = false;
+    const auto frames = file.readAllResampledStreaming(48000,
+        [&](const float* samples, int64_t count) {
+            if (stop.stop_requested()) return false;
+            const auto size = static_cast<size_t>(count) * channels;
+            if (!output.scratch && heap.size() + size <= maxSamples) {
+                heap.insert(heap.end(), samples, samples + size);
+                return true;
+            }
+            if (!output.scratch) {
+                output.scratch = std::make_unique<QTemporaryDir>();
+                if (!output.scratch->isValid()) {
+                    diskFailed = true;
+                    return false;
+                }
+                path = utf8ToPath(output.scratch->filePath("source.f32").toStdString());
+                stream.open(path, std::ios::binary);
+                if (!heap.empty()) {
+                    stream.write(reinterpret_cast<const char*>(heap.data()),
+                                 static_cast<std::streamsize>(heap.size() * sizeof(float)));
+                    std::vector<float>().swap(heap);
+                }
+            }
+            stream.write(reinterpret_cast<const char*>(samples),
+                         static_cast<std::streamsize>(size * sizeof(float)));
+            diskFailed = !stream;
+            return !diskFailed;
+        });
+    if (stop.stop_requested()) return false;
+    if (!output.scratch) {
+        if (frames <= 0 || heap.empty()) return false;
+        output.samples = SampleBuffer(std::move(heap));
+        return true;
     }
 
-    samples = file.readAllResampled(48000);
-    if (samples.empty()) {
-        return false;
-    }
-
-    channels = file.info().channels;
-    if (channels == 0) {
-        channels = 1;
+    if (stream.is_open()) stream.close();
+    if (!diskFailed && frames <= 0) return false;
+    if (!diskFailed && stream)
+        output.samples = SampleBuffer::mapFile(path, 0, static_cast<uint64_t>(frames) * channels);
+    if (output.samples.empty()) {
+        // Keep the existing heap fallback on full or read-only scratch volumes.
+        output.scratch.reset();
+        AudioFile retry;
+        if (stop.stop_requested() || !retry.open(filePath)) return false;
+        output.samples = SampleBuffer(retry.readAllResampled(48000));
+        if (output.samples.empty()) return false;
     }
     return true;
 }
-} // namespace
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Waveform loading
@@ -144,8 +188,8 @@ void SourceMonitor::loadWaveformAsync()
         },
         [self, widget, audioOnly, generation](
             MediaTaskQueue::Result<SourceWaveformResult> result) mutable {
-            if (!self || !widget || !result.succeeded()) return;
-            QMetaObject::invokeMethod(self, [self, widget, audioOnly, generation,
+            if (!result.succeeded()) return;
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [self, widget, audioOnly, generation,
                                              result = std::move(result)]() mutable {
                 if (!self || !widget ||
                     self->m_waveformLoadGeneration != generation) return;
@@ -196,7 +240,7 @@ void SourceMonitor::requestSourceAudioLoadAsync()
                 return MediaTaskQueue::Result<SourceAudioResult>::failure("canceled");
 
             SourceAudioResult output;
-            if (!loadResampledAudioFile(filePath, output.samples, output.channels))
+            if (!loadSourceAudioSamples(filePath, output, stop))
                 return MediaTaskQueue::Result<SourceAudioResult>::failure(
                     "could not decode source-monitor audio");
             if (stop.stop_requested())
@@ -204,8 +248,7 @@ void SourceMonitor::requestSourceAudioLoadAsync()
             return MediaTaskQueue::Result<SourceAudioResult>::success(std::move(output));
         },
         [self, generation](MediaTaskQueue::Result<SourceAudioResult> result) mutable {
-            if (!self) return;
-            QMetaObject::invokeMethod(self, [self, generation,
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [self, generation,
                                              result = std::move(result)]() mutable {
                 if (!self || self->m_audioLoadGeneration != generation) {
                     return;
@@ -218,8 +261,8 @@ void SourceMonitor::requestSourceAudioLoadAsync()
                     return;
                 }
 
-                self->m_audioSamples = std::make_shared<std::vector<float>>(
-                    std::move(result.value->samples));
+                self->m_audioSamples = std::shared_ptr<const SampleBuffer>(
+                    result.value, &result.value->samples);
                 self->m_audioChannels = result.value->channels;
                 self->m_audioLoadFailed = false;
 
@@ -421,6 +464,7 @@ void SourceMonitor::loadSourceAudio()
 
     AudioTrackSource src;
     src.trackId     = kSourceAudioTrackId;
+    src.sampleLease = {m_audioSamples, m_audioSamples->data()};
     src.samples     = m_audioSamples->data();
     src.totalFrames = static_cast<int64_t>(m_audioSamples->size() / m_audioChannels);
     src.startFrame  = 0;
@@ -487,10 +531,12 @@ void SourceMonitor::scrubAudioAt(int64_t tick)
 
     int64_t localFrame = frame;
     if (m_audioSamples && !m_audioSamples->empty() && m_audioChannels > 0) {
+        src.sampleLease = {m_audioSamples, m_audioSamples->data()};
         src.samples = m_audioSamples->data();
         src.totalFrames = static_cast<int64_t>(m_audioSamples->size() / m_audioChannels);
         src.channels = m_audioChannels;
     } else {
+        src.sampleBuffer = m_scrubAudioSamples;
         src.samples = m_scrubAudioSamples ? m_scrubAudioSamples->data() : nullptr;
         src.totalFrames = (m_scrubAudioSamples && m_scrubAudioChannels > 0)
             ? static_cast<int64_t>(m_scrubAudioSamples->size() / m_scrubAudioChannels)

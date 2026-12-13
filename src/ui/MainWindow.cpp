@@ -7,6 +7,8 @@
 #include "PathUtils.h"
 #include "ShortcutManager.h"
 #include "Theme.h"
+#include "UpdateChecker.h"
+#include "ProjectController.h"
 #include "widgets/DockTitleBar.h"
 #include "widgets/KeyboardFocusUtils.h"
 #include "dialogs/ProjectSettingsDialog.h"
@@ -259,14 +261,19 @@ void MainWindow::closeEvent(QCloseEvent* event)
         return;
     }
 
+    if (m_updateChecker && !m_updateChecker->launchPendingInstaller()) {
+        event->ignore();
+        return;
+    }
+
+    if (m_currentProject) m_projectController->retireRecovery();
+
     // Capture project thumbnail before closing (screenshot of current playhead)
     captureProjectThumbnail();
 
-    // Save audio sync state and active page for current project
-    if (m_currentProject && m_audioSync) {
-        m_audioSync->saveProjectState(
-            QString::fromStdString(m_currentProject->name()));
-
+    // AudioSync is persisted on successful Save. Never put discarded edits
+    // in the fallback store for projects without an embedded audio session.
+    if (m_currentProject) {
         auto settings = rt::appSettings();
         settings.setValue("Project/" + QString::fromStdString(m_currentProject->name()) + "/activePage",
                           static_cast<int>(currentPage()));
@@ -288,7 +295,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     // the latest panel arrangement.  When running from the build tree this
     // writes to assets/default_layout.bin; when installed it's silently
     // ignored (the file path won't be writable).
-    {
+    if (!dualMonitorWorkspaceActive()) {
         QString layoutFile = QCoreApplication::applicationDirPath()
             + QStringLiteral("/assets/default_layout.bin");
         // Only save if the file already exists OR we're in the dev tree
@@ -539,22 +546,14 @@ void MainWindow::switchSequence(size_t index, int64_t seekTick)
     if (!m_currentProject) return;
     if (index >= m_currentProject->sequenceCount()) return;
 
-    if (index == m_currentProject->activeSequenceIndex()) {
+    // Structural history restores the active index before consumers rebind.
+    // Only skip the handoff when the live timeline is already the right one.
+    if (index == m_currentProject->activeSequenceIndex() &&
+        m_timeline == m_currentProject->sequence(index)) {
         // Already active — honour an explicit seek (e.g. re-opening a nested
         // sequence whose clip the playhead currently sits over).
         if (seekTick >= 0 && m_playbackController)
             m_playbackController->seekTo(seekTick);
-        // Already active in the backend — but the tab may still need to be
-        // (re-)added or raised. Happens when:
-        //   - user closed the active sequence's tab: refreshSequenceTabs
-        //     silently switches the backend's active to a remaining open
-        //     sequence, then emits sequenceTabChanged → this function gets
-        //     called with index == new active and used to early-return,
-        //     leaving the timeline panel showing the old sequence.
-        //   - user double-clicks the active sequence in the bin whose tab
-        //     was closed, expecting it to re-appear.
-        // Skip the heavy timeline rebuild (it's already correct) but make
-        // sure the tab bar reflects the current active sequence.
         if (m_timelineWorkspace) {
             m_timelineWorkspace->openSequenceTab(index);
             m_timelineWorkspace->refreshSequenceTabs();
@@ -569,8 +568,8 @@ void MainWindow::switchSequence(size_t index, int64_t seekTick)
     // discard where the user was working and the sequence would always
     // re-open at tick 0.  Each Timeline stores its own playhead, so this
     // makes returning to a sequence resume from the same spot.
-    int64_t outgoingTick = 0;
     Timeline* outgoing = m_timeline;
+    int64_t outgoingTick = outgoing ? outgoing->playheadPosition() : 0;
     if (m_playbackController) {
         outgoingTick = m_playbackController->currentTick();
         m_playbackController->stop();

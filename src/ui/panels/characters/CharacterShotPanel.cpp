@@ -48,7 +48,7 @@ void CharacterShotPanel::setModelManager(ModelManager* mgr)
     if (m_characterBrowser && m_shotComposer) {
         const auto& names = m_characterBrowser->customDisplayNames();
         for (auto it = names.cbegin(); it != names.cend(); ++it)
-            m_shotComposer->setCharacterDisplayAlias(it.key(), it.value());
+            m_shotComposer->setCharacterDisplayAlias(it.key(), it.value(), false);
     }
 }
 
@@ -60,7 +60,7 @@ void CharacterShotPanel::setPresetsDirectory(const std::filesystem::path& dir)
     if (m_characterBrowser) {
         const auto& names = m_characterBrowser->customDisplayNames();
         for (auto it = names.cbegin(); it != names.cend(); ++it)
-            m_shotComposer->setCharacterDisplayAlias(it.key(), it.value());
+            m_shotComposer->setCharacterDisplayAlias(it.key(), it.value(), false);
     }
 }
 

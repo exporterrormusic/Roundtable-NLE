@@ -3,16 +3,17 @@
  */
 
 #include "spine/ShotPreset.h"
-#include "AtomicFile.h"
 
 #include "PathUtils.h"
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cmath>
 #include <fstream>
-#include <set>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 #ifdef _WIN32
@@ -141,7 +142,8 @@ struct JLexer {
                 }
                 ++p;
             }
-            if (p < end) ++p; // skip closing quote
+            if (p == end) return JTok::Error;
+            ++p;
             return JTok::String;
         }
         case 't':
@@ -158,7 +160,9 @@ struct JLexer {
                 const char* start = p - 1;
                 while (p < end && ((*p >= '0' && *p <= '9') || *p == '.' || *p == 'e' || *p == 'E' || *p == '+' || *p == '-'))
                     ++p;
-                nval = std::strtod(start, nullptr);
+                char* parsed = nullptr;
+                nval = std::strtod(start, &parsed);
+                if (parsed != p || !std::isfinite(nval)) return JTok::Error;
                 return JTok::Number;
             }
             return JTok::Error;
@@ -198,27 +202,132 @@ void skipValue(JLexer& lex) {
     // else: already consumed the single token
 }
 
-void removeStagedPreset(const std::filesystem::path& path)
+// The model reader tolerates unknown fields. Check document framing and
+// delimiters separately so a truncated sidecar never becomes a writable base.
+bool validValue(JLexer& lex, unsigned depth)
 {
-    std::error_code cleanupError;
-    std::filesystem::remove(path, cleanupError);
+    if (depth > 64) return false;
+    const auto token = lex.next();
+    if (token != JTok::LBrace && token != JTok::LBracket)
+        return token == JTok::Number || token == JTok::String || token == JTok::True ||
+               token == JTok::False || token == JTok::Null;
+    const bool object = token == JTok::LBrace;
+    const auto end = object ? JTok::RBrace : JTok::RBracket;
+    if (lex.peek() == end) { lex.next(); return true; }
+    for (;;) {
+        if (object && (lex.next() != JTok::String || lex.next() != JTok::Colon))
+            return false;
+        if (!validValue(lex, depth + 1)) return false;
+        const auto delimiter = lex.next();
+        if (delimiter == end) return true;
+        if (delimiter != JTok::Comma) return false;
+    }
 }
 
-bool promoteStagedPreset(const std::filesystem::path& stagedPath,
-                         const std::filesystem::path& destinationPath,
-                         std::error_code& error)
+bool validJson(const std::string& text)
 {
 #ifdef _WIN32
-    if (::MoveFileExW(stagedPath.c_str(), destinationPath.c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        error.clear();
-        return true;
+    if (text.size() > INT_MAX ||
+        !::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                               static_cast<int>(text.size()), nullptr, 0)) return false;
+#endif
+    JLexer lexer(text);
+    return validValue(lexer, 0) && lexer.next() == JTok::End;
+}
+
+namespace fs = std::filesystem;
+
+std::string asciiLower(std::string value)
+{
+    for (char& c : value)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    return value;
+}
+
+bool sameFilename(const std::string& a, const std::string& b)
+{
+#ifdef _WIN32
+    const auto left = rt::utf8ToPath(a);
+    const auto right = rt::utf8ToPath(b);
+    return ::CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+    return asciiLower(a) == asciiLower(b);
+#endif
+}
+
+bool validComponent(const std::string& value)
+{
+#ifdef _WIN32
+    if (value.size() > INT_MAX ||
+        !::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                               static_cast<int>(value.size()), nullptr, 0)) return false;
+#endif
+    if (value.empty() || value.front() == '_' || value.front() == ' ' ||
+        value.back() == '.' || value.back() == ' ' ||
+        value.find_first_of("/\\:*?\"<>|") != std::string::npos ||
+        std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 32; }))
+        return false;
+    auto base = asciiLower(value.substr(0, value.find('.')));
+    while (!base.empty() && base.back() == ' ') base.pop_back();
+    if (base == "con" || base == "prn" || base == "aux" || base == "nul" ||
+        base == "conin$" || base == "conout$" || base == "clock$") return false;
+    if (base.starts_with("com") || base.starts_with("lpt")) {
+        const auto suffix = base.substr(3);
+        if ((suffix.size() == 1 && suffix[0] >= '0' && suffix[0] <= '9') ||
+            suffix == "\xC2\xB9" || suffix == "\xC2\xB2" || suffix == "\xC2\xB3")
+            return false;
     }
+    return true;
+}
+
+bool safeEntry(const fs::path& path, fs::file_type type)
+{
+    std::error_code ec;
+    if (fs::symlink_status(path, ec).type() != type || ec) return false;
+#ifdef _WIN32
+    const auto attributes = ::GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return false; // junctions also redirect ownership outside this library
+#endif
+    return true;
+}
+
+bool ensureDirectory(const fs::path& path)
+{
+    if (path.empty()) return false;
+    std::error_code ec;
+    fs::create_directories(path, ec);
+    return !ec && safeEntry(path, fs::file_type::directory);
+}
+
+std::optional<std::string> readFile(const fs::path& path)
+{
+    if (!safeEntry(path.parent_path(), fs::file_type::directory) ||
+        !safeEntry(path, fs::file_type::regular)) return std::nullopt;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return std::nullopt;
+    std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    std::error_code ec;
+    if (file.bad() || fs::file_size(path, ec) != text.size() || ec) return std::nullopt;
+    return text;
+}
+
+bool promoteStagedPreset(const fs::path& source, const fs::path& destination,
+                         bool overwrite, std::error_code& error)
+{
+#ifdef _WIN32
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (overwrite ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (::MoveFileExW(source.c_str(), destination.c_str(), flags)) return true;
     error = {static_cast<int>(::GetLastError()), std::system_category()};
     return false;
 #else
-    std::filesystem::rename(stagedPath, destinationPath, error);
-    return !error;
+    if (overwrite) {
+        fs::rename(source, destination, error);
+        return !error;
+    }
+    fs::create_hard_link(source, destination, error);
+    if (error) return false;
+    return fs::remove(source, error);
 #endif
 }
 
@@ -752,228 +861,236 @@ void ShotPresetManager::splitKey(const std::string& key, std::string& show,
     else { show = key.substr(0, pos); name = key.substr(pos + 1); }
 }
 
-int ShotPresetManager::scan(const std::filesystem::path& presetsDir)
+int ShotPresetManager::scan(const fs::path& presetsDir)
 {
     m_directory = presetsDir;
+    if (!m_directory.has_filename()) m_directory = m_directory.parent_path();
+    m_lastError.clear();
     m_presets.clear();
+    m_paths.clear();
+    m_recorded.clear();
+    m_legacyPresets.clear();
     m_aliases.clear();
+    m_libraryAliases.clear();
     m_characterGroups.clear();
     m_knownShows.clear();
     m_showThumbnails.clear();
     m_showDefaults.clear();
 
-    if (!std::filesystem::exists(presetsDir)) {
-        spdlog::info("ShotPresetManager: presets directory does not exist: {}",
-                     pathToUtf8(presetsDir));
-        return 0;
-    }
-
+    if (!safeEntry(m_directory, fs::file_type::directory)) return 0;
     loadAliases();
     loadCharacterGroups();
     loadShows();
     loadShowThumbnails();
     loadShowDefaults();
+    readSidecar("_defaults.json");
 
-    int count = 0;
-    std::set<std::string> seenKeys;   // dedupe guard (exact keys)
-
-    // ── Snapshot the directory listing BEFORE any migration writes ──────
-    // Migration creates show subdirectories + files; if we iterated live we
-    // would descend into a directory we just created and load each migrated
-    // shot a second time (the "doubled shot count" bug). Collect first.
-    std::vector<std::filesystem::path> rootFiles;                       // No-Show
-    std::vector<std::pair<std::string, std::filesystem::path>> subFiles; // (show, file)
-    {
+    // The show directory is authoritative. Root files retain their original
+    // locations, including conflicts. Discovery never writes a registry.
+    std::vector<fs::path> roots, shows;
+    auto list = [&](const fs::path& dir, bool root) {
         std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(presetsDir, ec)) {
-            if (entry.is_regular_file()) {
-                auto ext = pathToUtf8(entry.path().extension());
-                if (ext != ".json" && ext != ".JSON") continue;
-                auto stem = pathToUtf8(entry.path().filename());
-                if (!stem.empty() && stem.front() == '_') continue; // config files
-                rootFiles.push_back(entry.path());
-            } else if (entry.is_directory()) {
-                const std::string dirName = pathToUtf8(entry.path().filename());
-                if (dirName == "thumbnails" ||
-                    (!dirName.empty() && dirName.front() == '_'))
-                    continue;
-                std::error_code ec2;
-                for (const auto& sub :
-                         std::filesystem::directory_iterator(entry.path(), ec2)) {
-                    if (!sub.is_regular_file()) continue;
-                    auto ext = pathToUtf8(sub.path().extension());
-                    if (ext != ".json" && ext != ".JSON") continue;
-                    subFiles.emplace_back(dirName, sub.path());
-                }
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& file = it->path();
+            const auto filename = pathToUtf8(file.filename());
+            if (filename.empty() || filename.front() == '_') continue;
+            if (root && safeEntry(file, fs::file_type::directory)) {
+                if (asciiLower(filename) != "thumbnails") shows.push_back(file);
+            } else if (asciiLower(pathToUtf8(file.extension())) == ".json" &&
+                       safeEntry(file, fs::file_type::regular)) {
+                roots.push_back(file);
             }
         }
-    }
-
-    auto parse = [](const std::filesystem::path& path) -> std::optional<ShotPreset> {
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs) return std::nullopt;
-        std::string content((std::istreambuf_iterator<char>(ifs)),
-                             std::istreambuf_iterator<char>());
-        auto preset = ShotPreset::fromJson(content);
-        if (preset && preset->name().empty())
-            preset->setName(pathToUtf8(path.stem()));
-        return preset;
+        if (ec) fail("Cannot list " + pathToUtf8(dir) + ": " + ec.message());
     };
+    list(m_directory, true);
+    std::sort(shows.begin(), shows.end());
+    for (const auto& dir : shows) list(dir, false);
+    std::sort(roots.begin(), roots.end(), [&](const auto& a, const auto& b) {
+        const bool rootA = a.parent_path() == m_directory;
+        const bool rootB = b.parent_path() == m_directory;
+        return rootA == rootB ? a < b : !rootA;
+    });
 
-    // ── 1) Show shots (subdirectories) — the location is authoritative ──
-    for (const auto& [showDir, file] : subFiles) {
-        auto preset = parse(file);
-        if (!preset) {
-            spdlog::warn("ShotPresetManager: failed to parse preset: {}", pathToUtf8(file));
-            continue;
+    for (const auto& file : roots) {
+        auto bytes = readFile(file);
+        if (!bytes || !validJson(*bytes)) continue;
+        auto preset = ShotPreset::fromJson(*bytes);
+        if (!preset) continue;
+        const bool root = file.parent_path() == m_directory;
+        if (!root) preset->setShow(pathToUtf8(file.parent_path().filename()));
+        if (preset->name().empty()) preset->setName(pathToUtf8(file.stem()));
+        const auto& show = preset->show();
+        const auto& name = preset->name();
+        if (show.find('/') != std::string::npos || name.find('/') != std::string::npos)
+            continue; // ambiguous keys are never safe to address
+        const std::string key = makeKey(show, name);
+        if (root && !show.empty()) {
+            fs::path destination;
+            if (validComponent(show) && validComponent(name) && asciiLower(show) != "thumbnails")
+                destination = pathForPreset(show, name);
+            m_legacyPresets.push_back({file, destination, key});
         }
-        preset->setShow(showDir);
-        const std::string key = makeKey(showDir, preset->name());
-        if (!seenKeys.insert(key).second) continue; // already loaded
+        m_recorded.emplace(file, std::move(*bytes));
+        if (!m_paths.emplace(key, file).second) continue;
+        if (!show.empty() && std::none_of(m_knownShows.begin(), m_knownShows.end(),
+                [&](const auto& known) { return sameFilename(show, known); }))
+            m_knownShows.push_back(show);
         m_presets.emplace_back(key, std::move(*preset));
-        ++count;
     }
+    return presetCount();
+}
 
-    // ── 2) Root files: No-Show shots, or legacy show-tagged → migrate ───
-    for (const auto& file : rootFiles) {
-        auto preset = parse(file);
-        if (!preset) {
-            spdlog::warn("ShotPresetManager: failed to parse preset: {}", pathToUtf8(file));
-            continue;
-        }
-        const std::string show = preset->show();
-        const std::string name = preset->name();
-        const std::string key  = makeKey(show, name);
+bool ShotPresetManager::fail(std::string message)
+{
+    m_lastError = std::move(message);
+    spdlog::error("ShotPresetManager: {}", m_lastError);
+    return false;
+}
 
-        if (!show.empty()) {
-            // Legacy tagged shot. If the show namespace already has this shot
-            // (from step 1), just delete the stale root copy; otherwise move it.
-            std::error_code ec;
-            if (seenKeys.count(key)) {
-                std::filesystem::remove(file, ec);
-                continue;
-            }
-            auto dst = pathForPreset(show, name);
-            std::filesystem::create_directories(dst.parent_path(), ec);
-            std::ofstream ofs(dst, std::ios::binary);
-            if (ofs) {
-                ofs << preset->toJson();
-                ofs.close();
-                std::filesystem::remove(file, ec);
-                spdlog::info("ShotPresetManager: migrated '{}' into show '{}'", name, show);
-            }
-        } else {
-            if (seenKeys.count(key)) continue; // duplicate No-Show name
-        }
-        seenKeys.insert(key);
-        m_presets.emplace_back(key, std::move(*preset));
-        ++count;
+bool ShotPresetManager::validateName(const std::string& show, const std::string& name)
+{
+    if (!validComponent(name) || (!show.empty() && !validComponent(show)) ||
+        asciiLower(show) == "thumbnails")
+        return fail("Choose a non-reserved shot and show name without path separators, "
+                    "leading underscores, trailing dots or invalid filename characters.");
+    const auto key = makeKey(show, name);
+    for (const auto& [existing, preset] : m_presets) {
+        if ((key != existing && sameFilename(key, existing)) ||
+            (show != preset.show() && sameFilename(show, preset.show())))
+            return fail("The name differs only in case from an existing shot or show.");
     }
+    return true;
+}
 
-    // ── Auto-register shows discovered on disk ──────────────────────────
-    // A show folder (or a show-tagged shot) is authoritative even when it's
-    // missing from _shows.json — otherwise the show is invisible in the UI
-    // (e.g. a "ROUNDTABLE TALK" folder that isn't listed). Heal the registry
-    // so every show with presets shows up, and persist once if anything was
-    // added.
-    {
-        auto ciEqual = [](const std::string& a, const std::string& b) {
-            if (a.size() != b.size()) return false;
-            for (size_t i = 0; i < a.size(); ++i)
-                if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                    std::tolower(static_cast<unsigned char>(b[i]))) return false;
-            return true;
-        };
-        bool showsChanged = false;
-        auto ensureShow = [&](const std::string& s) {
-            if (s.empty()) return;
-            for (const auto& k : m_knownShows)
-                if (ciEqual(k, s)) return;
-            m_knownShows.push_back(s);
-            showsChanged = true;
-        };
-        for (const auto& [showDir, file] : subFiles) ensureShow(showDir);
-        for (const auto& [key, preset] : m_presets) ensureShow(preset.show());
-        if (showsChanged)
-            saveShows();
+bool ShotPresetManager::checkOriginal(const fs::path& path)
+{
+    if (!safeEntry(m_directory, fs::file_type::directory))
+        return fail("The preset directory is no longer available.");
+    const auto original = m_recorded.find(path);
+    const auto current = readFile(path);
+    if (original == m_recorded.end() || !current || *current != original->second)
+        return fail("File changed or became inaccessible. Reload before editing " + pathToUtf8(path));
+    return true;
+}
+
+bool ShotPresetManager::writeVerified(const fs::path& path, const std::string& json,
+                                      bool preset, bool createOnly)
+{
+    if (!ensureDirectory(m_directory) || !ensureDirectory(path.parent_path()))
+        return fail("Cannot access the preset directory for " + pathToUtf8(path));
+    const bool replace = !createOnly && m_recorded.contains(path);
+    if (replace && !checkOriginal(path)) return false;
+
+    // Use the existing staging name exclusively. Interrupted writes and links
+    // are never truncated or cleaned up by a different save.
+    auto staged = path;
+    staged += ".tmp";
+    std::FILE* file = nullptr;
+#ifdef _WIN32
+    ::_wfopen_s(&file, staged.c_str(), L"wbx");
+#else
+    file = std::fopen(staged.c_str(), "wbx");
+#endif
+    if (!file) return fail("Cannot create the temporary file " + pathToUtf8(staged));
+    auto cleanup = [&] {
+        std::error_code ignored;
+        fs::remove(staged, ignored);
+    };
+    const auto written = std::fwrite(json.data(), 1, json.size(), file);
+    const auto closed = std::fclose(file);
+    if (closed != 0 || written != json.size() || readFile(staged) != json ||
+        !validJson(json) || (preset && !ShotPreset::fromJson(json))) {
+        cleanup();
+        return fail("Incomplete or invalid JSON for " + pathToUtf8(path));
     }
-
-    spdlog::info("ShotPresetManager: loaded {} presets from {}", count, pathToUtf8(presetsDir));
-    return count;
+    if (replace && !checkOriginal(path)) {
+        cleanup();
+        return false;
+    }
+    std::error_code ec;
+    if (!promoteStagedPreset(staged, path, replace, ec)) {
+        cleanup();
+        return fail("Cannot commit " + pathToUtf8(path) + ": " + ec.message());
+    }
+    if (readFile(path) != json)
+        return fail("Cannot verify the saved file " + pathToUtf8(path));
+    m_recorded[path] = json;
+    return true;
 }
 
 bool ShotPresetManager::save(const ShotPreset& preset)
 {
     m_lastError.clear();
-    auto fail = [this](const std::string& message) {
-        m_lastError = message;
-        spdlog::error("ShotPresetManager: {}", message);
+    if (!validateName(preset.show(), preset.name())) return false;
+    const auto key = makeKey(preset.show(), preset.name());
+    const auto known = m_paths.find(key);
+    const bool create = known == m_paths.end();
+    const auto path = create ? pathForPreset(preset.show(), preset.name()) : known->second;
+    if (!writeVerified(path, preset.toJson(), true, create)) return false;
+    if (create) {
+        m_paths.emplace(key, path);
+        m_presets.emplace_back(key, preset);
+    } else {
+        for (auto& [k, p] : m_presets)
+            if (k == key) { p = preset; break; }
+    }
+    return true;
+}
+
+bool ShotPresetManager::saveNew(const ShotPreset& preset)
+{
+    if (m_paths.contains(makeKey(preset.show(), preset.name())))
+        return fail("A shot with that name already exists in the selected show.");
+    return save(preset);
+}
+
+bool ShotPresetManager::saveRenamed(const std::string& oldKey, const ShotPreset& updated)
+{
+    if (oldKey == makeKey(updated.show(), updated.name())) return save(updated);
+    const auto old = m_paths.find(oldKey);
+    if (old == m_paths.end()) return fail("The original shot is unavailable.");
+    if (!checkOriginal(old->second) || !saveNew(updated)) return false;
+    // Keep both files if anything changed during the write. The original
+    // must be rechecked immediately before retiring it.
+    return remove(old->first);
+}
+
+bool ShotPresetManager::migrateLegacyPreset(const fs::path& source)
+{
+    m_lastError.clear();
+    auto it = std::find_if(m_legacyPresets.begin(), m_legacyPresets.end(),
+                          [&](const auto& item) { return item.source == source; });
+    if (it == m_legacyPresets.end()) return fail("The legacy file is no longer listed.");
+    const auto item = *it;
+    std::string show, name;
+    splitKey(item.key, show, name);
+    if (!validateName(show, name) || !checkOriginal(item.source)) return false;
+    const auto& bytes = m_recorded.at(item.source);
+    const auto current = m_paths.find(item.key);
+    if (current == m_paths.end()) return fail("Reload the preset list before migrating this shot.");
+    if (current->second != item.source &&
+        current->second != item.destination)
+        return fail("Another file already owns the shot " + item.key);
+    if (const auto existing = readFile(item.destination)) {
+        if (*existing != bytes) return fail("Different versions of " + item.key + " were kept.");
+    } else if (!writeVerified(item.destination, bytes, true, true)) {
         return false;
-    };
-
-    if (preset.name().empty())
-        return fail("cannot save a preset without a name");
-
-    auto path = pathForPreset(preset.show(), preset.name());
-    if (!m_directory.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec)
-            return fail("cannot create the preset directory: " + ec.message());
     }
 
-    const std::string json = preset.toJson();
-    auto stagedPath = path;
-    stagedPath += ".tmp";
-
-    std::ofstream ofs(stagedPath, std::ios::binary | std::ios::trunc);
-    if (!ofs)
-        return fail("cannot open the temporary preset file for writing");
-
-    ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
-    ofs.flush();
-    const bool writeSucceeded = ofs.good();
-    ofs.close();
-
-    if (!writeSucceeded || ofs.fail()) {
-        removeStagedPreset(stagedPath);
-        return fail("the temporary preset file could not be written completely");
-    }
-
-    std::error_code verifyError;
-    const auto stagedSize = std::filesystem::file_size(stagedPath, verifyError);
-    if (verifyError || stagedSize != json.size()) {
-        removeStagedPreset(stagedPath);
-        return fail(verifyError
-            ? "cannot verify the temporary preset file: " + verifyError.message()
-            : "the temporary preset file has an unexpected size");
-    }
-
-    std::ifstream verification(stagedPath, std::ios::binary);
-    std::string stagedJson((std::istreambuf_iterator<char>(verification)),
-                           std::istreambuf_iterator<char>());
-    const bool readSucceeded = verification.good() || verification.eof();
-    verification.close();
-    if (!readSucceeded || stagedJson != json ||
-        !ShotPreset::fromJson(stagedJson).has_value()) {
-        removeStagedPreset(stagedPath);
-        return fail("the temporary preset file failed validation");
-    }
-
-    std::error_code promotionError;
-    if (!promoteStagedPreset(stagedPath, path, promotionError)) {
-        removeStagedPreset(stagedPath);
-        return fail("cannot replace the saved preset: " + promotionError.message());
-    }
-
-    const std::string key = makeKey(preset.show(), preset.name());
-    for (auto& [n, p] : m_presets) {
-        if (n == key) {
-            p = preset;
-            return true;
-        }
-    }
-    m_presets.emplace_back(key, preset);
+    const auto archive = m_directory / "_legacy" / item.source.filename();
+    if (!ensureDirectory(archive.parent_path()))
+        return fail("Cannot create the archive for " + item.key);
+    if (!checkOriginal(item.source)) return false;
+    if (readFile(item.destination) != bytes)
+        return fail("The destination changed. The original is still in place.");
+    std::error_code ec;
+    if (!promoteStagedPreset(item.source, archive, false, ec))
+        return fail("Cannot archive " + pathToUtf8(item.source) + ": " + ec.message());
+    m_paths[item.key] = item.destination;
+    m_recorded[item.destination] = bytes;
+    m_recorded.erase(item.source);
+    m_legacyPresets.erase(it);
     return true;
 }
 
@@ -1010,55 +1127,19 @@ bool ShotPresetManager::remove(const std::string& show, const std::string& name)
 bool ShotPresetManager::remove(const std::string& key)
 {
     m_lastError.clear();
-
-    // Resolve the actual stored key (handle bare-name back-compat).
-    std::string actualKey = key;
-    if (!std::any_of(m_presets.begin(), m_presets.end(),
-                     [&](const auto& pr) { return pr.first == key; }) &&
-        key.find('/') == std::string::npos) {
-        for (const auto& [k, p] : m_presets)
-            if (p.name() == key) { actualKey = k; break; }
-    }
-
-    std::string show, name;
-    splitKey(actualKey, show, name);
-
-    auto it = std::find_if(m_presets.begin(), m_presets.end(),
-                           [&](const auto& pair) { return pair.first == actualKey; });
-    if (it == m_presets.end()) {
-        m_lastError = "the preset does not exist";
-        return false;
-    }
-
-    {
-        std::error_code ec;
-        std::filesystem::remove(pathForPreset(show, name), ec);
-        if (ec) {
-            m_lastError = "cannot remove the old preset file: " + ec.message();
-            spdlog::error("ShotPresetManager: {}", m_lastError);
-            return false;
-        }
-
-        // Thumbnail keyed by the sanitized full key.
-        auto thumbDir = m_directory / "thumbnails";
-        std::string sanitized;
-        sanitized.reserve(actualKey.size());
-        for (char c : actualKey) {
-            if (c == '/' || c == '\\' || c == ':' || c == '*' ||
-                c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-                sanitized += '_';
-            else
-                sanitized += c;
-        }
-        ec.clear();
-        std::filesystem::remove(thumbDir / (sanitized + ".png"), ec);
-        if (ec) {
-            spdlog::warn("ShotPresetManager: could not remove preset thumbnail: {}",
-                         ec.message());
-        }
-    }
-
-    m_presets.erase(it);
+    const auto it = m_paths.find(key);
+    if (it == m_paths.end()) return fail("The exact shot key is not registered.");
+    const auto& path = it->second;
+    if (!checkOriginal(path)) return false;
+    std::error_code ec;
+    if (!fs::remove(path, ec))
+        return fail("Cannot remove the original shot " + pathToUtf8(path) + ": " + ec.message());
+    // Sanitized thumbnail names are not unique. Never delete by guessing a
+    // thumbnail's owner from punctuation in the key.
+    std::erase_if(m_legacyPresets, [&](const auto& item) { return item.source == path; });
+    m_recorded.erase(path);
+    std::erase_if(m_presets, [&](const auto& entry) { return entry.first == it->first; });
+    m_paths.erase(it);
     return true;
 }
 
@@ -1209,46 +1290,67 @@ std::optional<ShotPreset> ShotPresetManager::resolveDefaultShot(
     return std::nullopt;
 }
 
-void ShotPresetManager::setAlias(const std::string& realName,
+std::optional<std::string> ShotPresetManager::readSidecar(const char* name)
+{
+    const auto path = m_directory / name;
+    auto text = readFile(path);
+    if (!text || !validJson(*text)) return std::nullopt;
+    JLexer lex(*text);
+    const auto expected = std::string_view(name) == "_shows.json" ? JTok::LBracket : JTok::LBrace;
+    if (lex.next() != expected) return std::nullopt;
+    m_recorded[path] = *text;
+    return text;
+}
+
+bool ShotPresetManager::setAlias(const std::string& realName,
                                   const std::string& displayName)
 {
-    if (realName.empty()) return;
+    m_lastError.clear();
+    if (realName.empty()) return fail("Missing name for Aliases.");
+    auto previous = m_aliases;
     if (displayName.empty() || displayName == realName)
         m_aliases.erase(realName);
     else
         m_aliases[realName] = displayName;
-    saveAliases();
+    if (saveAliases()) {
+        m_libraryAliases.erase(realName);
+        return true;
+    }
+    m_aliases = std::move(previous);
+    return false;
+}
+
+void ShotPresetManager::useLibraryAlias(const std::string& realName,
+                                        const std::string& displayName)
+{
+    if (!realName.empty() && !displayName.empty() && realName != displayName)
+        m_libraryAliases[realName] = displayName;
 }
 
 std::string ShotPresetManager::displayNameFor(const std::string& realName) const
 {
-    auto it = m_aliases.find(realName);
-    return (it == m_aliases.end()) ? realName : it->second;
+    if (const auto it = m_aliases.find(realName); it != m_aliases.end()) return it->second;
+    const auto library = m_libraryAliases.find(realName);
+    return library == m_libraryAliases.end() ? realName : library->second;
 }
 
 std::string ShotPresetManager::realNameFor(const std::string& displayName) const
 {
-    auto lower = [](const std::string& s) {
-        std::string r = s;
-        std::transform(r.begin(), r.end(), r.begin(), ::tolower);
-        return r;
-    };
-    const std::string needle = lower(displayName);
+    const std::string needle = asciiLower(displayName);
     for (const auto& [real, disp] : m_aliases) {
-        if (lower(disp) == needle) return real;
+        if (asciiLower(disp) == needle) return real;
+    }
+    for (const auto& [real, disp] : m_libraryAliases) {
+        if (!m_aliases.contains(real) && asciiLower(disp) == needle) return real;
     }
     return displayName;
 }
 
 void ShotPresetManager::loadAliases()
 {
-    if (m_directory.empty()) return;
-    auto path = m_directory / "_aliases.json";
-    std::ifstream f(path);
-    if (!f.is_open()) return;
-    std::string content((std::istreambuf_iterator<char>(f)),
-                         std::istreambuf_iterator<char>());
-    JLexer lex(content);
+    const auto content = readSidecar("_aliases.json");
+    if (!content) return;
+    JLexer lex(*content);
     if (lex.next() != JTok::LBrace) return;
     while (true) {
         auto t = lex.next();
@@ -1264,35 +1366,46 @@ void ShotPresetManager::loadAliases()
     }
 }
 
-void ShotPresetManager::saveAliases() const
+bool ShotPresetManager::saveAliases()
 {
-    if (m_directory.empty()) return;
-    std::error_code ec;
-    std::filesystem::create_directories(m_directory, ec);
-    auto path = m_directory / "_aliases.json";
+    return saveStringMap("_aliases.json", m_aliases);
+}
 
+bool ShotPresetManager::saveDefaults(const std::map<std::string, std::string>& defaults)
+{
+    m_lastError.clear();
+    return saveStringMap("_defaults.json", defaults);
+}
+
+bool ShotPresetManager::saveStringMap(const char* filename,
+                                      const std::map<std::string, std::string>& values)
+{
     std::ostringstream os;
     os << '{';
     bool first = true;
-    for (const auto& [real, disp] : m_aliases) {
+    for (const auto& [real, disp] : values) {
         if (!first) os << ',';
         first = false;
         os << '"' << jsonEscape(real) << "\":\"" << jsonEscape(disp) << '"';
     }
     os << '}';
 
-    writeFileAtomically(path, os.str());
+    return writeVerified(m_directory / filename, os.str(), false);
 }
 
-void ShotPresetManager::setCharacterGroup(const std::string& realName,
+bool ShotPresetManager::setCharacterGroup(const std::string& realName,
                                            CharacterGroup group)
 {
-    if (realName.empty()) return;
+    m_lastError.clear();
+    if (realName.empty()) return fail("Missing name for CharacterGroups.");
+    auto previous = m_characterGroups;
     if (group == CharacterGroup::Normal)
         m_characterGroups.erase(realName);
     else
         m_characterGroups[realName] = group;
-    saveCharacterGroups();
+    if (saveCharacterGroups()) return true;
+    m_characterGroups = std::move(previous);
+    return false;
 }
 
 ShotPresetManager::CharacterGroup
@@ -1304,12 +1417,9 @@ ShotPresetManager::characterGroup(const std::string& realName) const
 
 void ShotPresetManager::loadCharacterGroups()
 {
-    if (m_directory.empty()) return;
-    std::ifstream f(m_directory / "_character_groups.json");
-    if (!f.is_open()) return;
-    std::string content((std::istreambuf_iterator<char>(f)),
-                        std::istreambuf_iterator<char>());
-    JLexer lex(content);
+    const auto content = readSidecar("_character_groups.json");
+    if (!content) return;
+    JLexer lex(*content);
     if (lex.next() != JTok::LBrace) return;
     while (true) {
         auto t = lex.next();
@@ -1325,12 +1435,8 @@ void ShotPresetManager::loadCharacterGroups()
     }
 }
 
-void ShotPresetManager::saveCharacterGroups() const
+bool ShotPresetManager::saveCharacterGroups()
 {
-    if (m_directory.empty()) return;
-    std::error_code ec;
-    std::filesystem::create_directories(m_directory, ec);
-
     std::ostringstream os;
     os << '{';
     bool first = true;
@@ -1344,7 +1450,7 @@ void ShotPresetManager::saveCharacterGroups() const
     }
     os << '}';
 
-    writeFileAtomically(m_directory / "_character_groups.json", os.str());
+    return writeVerified(m_directory / "_character_groups.json", os.str(), false);
 }
 
 // ── Show registry ────────────────────────────────────────────────────────
@@ -1361,88 +1467,99 @@ bool iEquals(const std::string& a, const std::string& b)
 }
 } // anon
 
-void ShotPresetManager::addShow(const std::string& show)
+bool ShotPresetManager::addShow(const std::string& show)
 {
-    if (show.empty()) return;
+    m_lastError.clear();
+    if (!validComponent(show) || asciiLower(show) == "thumbnails")
+        return fail("The show name is reserved or contains invalid filename characters.");
     for (const auto& s : m_knownShows)
-        if (iEquals(s, show)) return; // already registered
+        if (sameFilename(s, show)) return true;
     m_knownShows.push_back(show);
-    saveShows();
+    if (saveShows()) return true;
+    m_knownShows.pop_back();
+    return false;
 }
 
-void ShotPresetManager::removeShow(const std::string& show)
+bool ShotPresetManager::removeShow(const std::string& show)
 {
-    auto before = m_knownShows.size();
-    m_knownShows.erase(
-        std::remove_if(m_knownShows.begin(), m_knownShows.end(),
-            [&](const std::string& s) { return iEquals(s, show); }),
-        m_knownShows.end());
-    if (m_knownShows.size() != before)
-        saveShows();
-
-    // Drop any thumbnail registered for this show.
-    std::string lower = show;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    if (m_showThumbnails.erase(lower) > 0)
-        saveShowThumbnails();
+    return updateShow(show, {});
 }
 
-void ShotPresetManager::renameShow(const std::string& oldName,
-                                    const std::string& newName)
+bool ShotPresetManager::renameShow(const std::string& oldName, const std::string& newName)
 {
-    if (newName.empty()) return;
-    bool changed = false;
-    for (auto& s : m_knownShows) {
-        if (iEquals(s, oldName)) { s = newName; changed = true; }
-    }
-    if (!changed) {
-        m_knownShows.push_back(newName);
-        changed = true;
-    }
-    if (changed) saveShows();
-
-    // Carry the thumbnail over to the new name.
-    std::string oldLower = oldName, newLower = newName;
-    std::transform(oldLower.begin(), oldLower.end(), oldLower.begin(), ::tolower);
-    std::transform(newLower.begin(), newLower.end(), newLower.begin(), ::tolower);
-    auto it = m_showThumbnails.find(oldLower);
-    if (it != m_showThumbnails.end() && oldLower != newLower) {
-        m_showThumbnails[newLower] = it->second;
-        m_showThumbnails.erase(it);
-        saveShowThumbnails();
-    }
+    if (!validComponent(newName) || asciiLower(newName) == "thumbnails")
+        return fail("The show name is reserved or contains invalid filename characters.");
+    return updateShow(oldName, newName);
 }
 
-void ShotPresetManager::setShowThumbnail(const std::string& show,
+bool ShotPresetManager::updateShow(const std::string& oldName, const std::string& newName)
+{
+    m_lastError.clear();
+    if (oldName.empty()) return fail("Missing show name.");
+    auto shows = m_knownShows;
+    auto thumbnails = m_showThumbnails;
+    auto old = std::find_if(m_knownShows.begin(), m_knownShows.end(),
+                            [&](const auto& s) { return sameFilename(oldName, s); });
+    if (!newName.empty()) {
+        for (const auto& s : m_knownShows)
+            if (!sameFilename(s, oldName) && sameFilename(s, newName))
+                return fail("A show with this name already exists.");
+        if (old == m_knownShows.end()) m_knownShows.push_back(newName);
+        else *old = newName;
+    } else if (old != m_knownShows.end()) {
+        m_knownShows.erase(old);
+    }
+    if (!saveShows()) {
+        m_knownShows = std::move(shows);
+        return false;
+    }
+    const auto from = asciiLower(oldName);
+    const auto to = asciiLower(newName);
+    const auto entry = m_showThumbnails.find(from);
+    if (from != to && entry != m_showThumbnails.end()) {
+        if (!to.empty()) m_showThumbnails[to] = entry->second;
+        m_showThumbnails.erase(entry);
+        if (!saveShowThumbnails()) {
+            m_showThumbnails = std::move(thumbnails);
+            m_knownShows = std::move(shows);
+            const auto reason = m_lastError;
+            if (!saveShows()) return fail(reason + " The show registry could not be restored. Reload it.");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ShotPresetManager::setShowThumbnail(const std::string& show,
                                           const std::string& path)
 {
-    if (show.empty()) return;
+    m_lastError.clear();
+    if (show.empty()) return fail("Missing name for ShowThumbnails.");
+    auto previous = m_showThumbnails;
     std::string lower = show;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    lower = asciiLower(lower);
     if (path.empty())
         m_showThumbnails.erase(lower);
     else
         m_showThumbnails[lower] = path;
-    saveShowThumbnails();
+    if (saveShowThumbnails()) return true;
+    m_showThumbnails = std::move(previous);
+    return false;
 }
 
 std::string ShotPresetManager::showThumbnail(const std::string& show) const
 {
     std::string lower = show;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    lower = asciiLower(lower);
     auto it = m_showThumbnails.find(lower);
     return (it == m_showThumbnails.end()) ? std::string{} : it->second;
 }
 
 void ShotPresetManager::loadShowThumbnails()
 {
-    if (m_directory.empty()) return;
-    auto path = m_directory / "_show_thumbnails.json";
-    std::ifstream f(path);
-    if (!f.is_open()) return;
-    std::string content((std::istreambuf_iterator<char>(f)),
-                         std::istreambuf_iterator<char>());
-    JLexer lex(content);
+    const auto content = readSidecar("_show_thumbnails.json");
+    if (!content) return;
+    JLexer lex(*content);
     if (lex.next() != JTok::LBrace) return;
     while (true) {
         auto t = lex.next();
@@ -1453,19 +1570,14 @@ void ShotPresetManager::loadShowThumbnails()
         if (lex.next() != JTok::Colon) break;
         if (lex.next() != JTok::String) break;
         std::string val = lex.sval;
-        std::transform(key.begin(), key.end(), key.begin(), ::tolower);
+        key = asciiLower(key);
         if (!key.empty() && !val.empty())
             m_showThumbnails[key] = val;
     }
 }
 
-void ShotPresetManager::saveShowThumbnails() const
+bool ShotPresetManager::saveShowThumbnails()
 {
-    if (m_directory.empty()) return;
-    std::error_code ec;
-    std::filesystem::create_directories(m_directory, ec);
-    auto path = m_directory / "_show_thumbnails.json";
-
     std::ostringstream os;
     os << '{';
     bool first = true;
@@ -1476,18 +1588,14 @@ void ShotPresetManager::saveShowThumbnails() const
     }
     os << '}';
 
-    writeFileAtomically(path, os.str());
+    return writeVerified(m_directory / "_show_thumbnails.json", os.str(), false);
 }
 
 void ShotPresetManager::loadShows()
 {
-    if (m_directory.empty()) return;
-    auto path = m_directory / "_shows.json";
-    std::ifstream f(path);
-    if (!f.is_open()) return;
-    std::string content((std::istreambuf_iterator<char>(f)),
-                         std::istreambuf_iterator<char>());
-    JLexer lex(content);
+    const auto content = readSidecar("_shows.json");
+    if (!content) return;
+    JLexer lex(*content);
     if (lex.next() != JTok::LBracket) return;
     while (true) {
         auto t = lex.next();
@@ -1502,13 +1610,8 @@ void ShotPresetManager::loadShows()
     }
 }
 
-void ShotPresetManager::saveShows() const
+bool ShotPresetManager::saveShows()
 {
-    if (m_directory.empty()) return;
-    std::error_code ec;
-    std::filesystem::create_directories(m_directory, ec);
-    auto path = m_directory / "_shows.json";
-
     std::ostringstream os;
     os << '[';
     for (size_t i = 0; i < m_knownShows.size(); ++i) {
@@ -1517,19 +1620,21 @@ void ShotPresetManager::saveShows() const
     }
     os << ']';
 
-    writeFileAtomically(path, os.str());
+    return writeVerified(m_directory / "_shows.json", os.str(), false);
 }
 
 // ── Per-show default shots ────────────────────────────────────────────────
 
-void ShotPresetManager::setShowDefaultShot(const std::string& show,
+bool ShotPresetManager::setShowDefaultShot(const std::string& show,
                                             const std::string& characterName,
                                             const std::string& shotName)
 {
-    if (show.empty() || characterName.empty()) return;
+    m_lastError.clear();
+    if (show.empty() || characterName.empty()) return fail("Missing name for ShowDefaults.");
+    auto previous = m_showDefaults;
     const std::string realName = realNameFor(characterName);
     std::string lowerShow = show;
-    std::transform(lowerShow.begin(), lowerShow.end(), lowerShow.begin(), ::tolower);
+    lowerShow = asciiLower(lowerShow);
 
     if (shotName.empty()) {
         auto sit = m_showDefaults.find(lowerShow);
@@ -1540,19 +1645,16 @@ void ShotPresetManager::setShowDefaultShot(const std::string& show,
     } else {
         m_showDefaults[lowerShow][realName] = shotName;
     }
-    saveShowDefaults();
+    if (saveShowDefaults()) return true;
+    m_showDefaults = std::move(previous);
+    return false;
 }
 
 void ShotPresetManager::loadShowDefaults()
 {
-    if (m_directory.empty()) return;
-    auto path = m_directory / "_show_defaults.json";
-    std::ifstream f(path);
-    if (!f.is_open()) return;
-    std::string content((std::istreambuf_iterator<char>(f)),
-                         std::istreambuf_iterator<char>());
-    // Format: { "<show>": { "<character>": "<shot>", ... }, ... }
-    JLexer lex(content);
+    const auto content = readSidecar("_show_defaults.json");
+    if (!content) return;
+    JLexer lex(*content);
     if (lex.next() != JTok::LBrace) return;
     while (true) {
         auto t = lex.next();
@@ -1560,7 +1662,7 @@ void ShotPresetManager::loadShowDefaults()
         if (t == JTok::Comma) continue;
         if (t != JTok::String) break;
         std::string show = lex.sval;
-        std::transform(show.begin(), show.end(), show.begin(), ::tolower);
+        show = asciiLower(show);
         if (lex.next() != JTok::Colon) break;
         if (lex.next() != JTok::LBrace) break;
         std::map<std::string, std::string> charMap;
@@ -1580,13 +1682,8 @@ void ShotPresetManager::loadShowDefaults()
     }
 }
 
-void ShotPresetManager::saveShowDefaults() const
+bool ShotPresetManager::saveShowDefaults()
 {
-    if (m_directory.empty()) return;
-    std::error_code ec;
-    std::filesystem::create_directories(m_directory, ec);
-    auto path = m_directory / "_show_defaults.json";
-
     std::ostringstream os;
     os << '{';
     bool firstShow = true;
@@ -1605,28 +1702,13 @@ void ShotPresetManager::saveShowDefaults() const
     }
     os << '}';
 
-    writeFileAtomically(path, os.str());
+    return writeVerified(m_directory / "_show_defaults.json", os.str(), false);
 }
 
-std::filesystem::path ShotPresetManager::pathForPreset(const std::string& show,
-                                                       const std::string& name) const
+fs::path ShotPresetManager::pathForPreset(const std::string& show, const std::string& name) const
 {
-    auto sanitize = [](const std::string& s) {
-        std::string out;
-        out.reserve(s.size());
-        for (char c : s) {
-            if (c == '/' || c == '\\' || c == ':' || c == '*' ||
-                c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-                out += '_';
-            else
-                out += c;
-        }
-        return out;
-    };
-    // No-Show shots live in the root; show shots in a per-show subdirectory.
-    std::filesystem::path base =
-        show.empty() ? m_directory : (m_directory / sanitize(show));
-    return base / (sanitize(name) + ".json");
+    const auto base = show.empty() ? m_directory : m_directory / utf8ToPath(show);
+    return base / utf8ToPath(name + ".json");
 }
 
 } // namespace rt

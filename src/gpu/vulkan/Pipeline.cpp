@@ -316,6 +316,7 @@ VkPipeline PipelineManager::createComputePipeline(const ComputePipelineConfig& c
     stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
     stage.module = config.compShader;
     stage.pName  = "main";
+    stage.pSpecializationInfo = config.specialization;
 
     VkComputePipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;

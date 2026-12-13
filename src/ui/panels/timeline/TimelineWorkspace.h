@@ -707,8 +707,15 @@ public:
     /// Restore a previously saved dock layout. Returns true on success.
     bool restoreDockLayout(QSettings& settings);
 
+    /// Arrange the two monitors above the bin and timeline. The existing
+    /// panels remain dockable and can be rearranged or saved as usual.
+    void applyDualMonitorLayout();
+    void refreshTimelineAppearance();
+    void setDualMonitorAppearance(bool active);
+
     /// Reset the dock layout to the built-in default (Premiere Pro style).
-    void resetToDefaultDockLayout();
+    void resetToDefaultDockLayout(const QStringList& visible = {}, const QString& raiseTab = {});
+    void cancelDockDrag();
 
     /// Internal: perform the actual default dock layout reset.
     /// Extracted so resetToDefaultDockLayout() can defer the work when
@@ -737,6 +744,18 @@ private:
     /// True when resetToDefaultDockLayout() was called while the widget was
     /// hidden — the actual reset is deferred until the next showEvent.
     bool m_pendingDefaultLayoutReset{false};
+    QStringList m_defaultVisiblePanels;
+    QString m_defaultRaisedTab;
+    void restoreDefaultDockPositions();
+    QTimer* m_resetMonitorTimer{nullptr};
+
+    // An off-page layout request needs real geometry before sizing the docks.
+    bool m_pendingDualMonitorLayout{false};
+    QWidget* m_workspaceOutline{nullptr};
+    int m_standardInspectorMinimum{0};
+    void clearDockMaximize();
+    void removeDockEdgeColumns();
+    void arrangeDualMonitorDocks();
 
     /// Install an EdgeColumnGuard on an edge column QMainWindow so that
     /// docks dragged out are reparented to the host and empty columns are

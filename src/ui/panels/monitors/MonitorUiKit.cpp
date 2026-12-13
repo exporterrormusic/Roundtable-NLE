@@ -8,17 +8,22 @@
 #include "ShortcutManager.h"
 #include "Theme.h"
 #include "UiScale.h"
+#include "WorkspaceTheme.h"
 #include "widgets/TransportButton.h"
 
 #include <QAction>
 #include <QComboBox>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QPainter>
 #include <QPushButton>
 #include <QRegularExpressionValidator>
 #include <QWidget>
+
+#include <algorithm>
 
 namespace rt {
 namespace monitorui {
@@ -32,10 +37,155 @@ constexpr const char* kMonitorTooltipsWatchedProperty = "rtMonitorTooltipsWatche
 
 QString monitorRowStyle(const char* objectName)
 {
-    return QStringLiteral("#%1 { background: %2; }")
+    return QStringLiteral("#%1 { background: %2; }"
+                          "QWidget[rtDarkerWorkspace=\"true\"] #%1 { background: %3; }")
         .arg(QLatin1String(objectName))
-        .arg(Theme::hex(Theme::colors().surface0));
+        .arg(Theme::hex(Theme::colors().surface0))
+        .arg(WorkspaceTheme::colors(true).surface0.name());
 }
+
+// The combo itself still owns the popup, tooltip, selected item and all input.
+// Only replace its closed face, where the application QSS arrow is a solid bar.
+class MonitorCombo final : public QComboBox
+{
+public:
+    using QComboBox::QComboBox;
+
+    QSize sizeHint() const override
+    {
+        return WorkspaceTheme::enabled(this)
+            ? QSize(minimumWidth(), 24) : QComboBox::sizeHint();
+    }
+
+    QSize minimumSizeHint() const override
+    {
+        return WorkspaceTheme::enabled(this) ? sizeHint() : QComboBox::minimumSizeHint();
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        if (!WorkspaceTheme::enabled(this)) {
+            QComboBox::paintEvent(event);
+            return;
+        }
+        const auto& c = WorkspaceTheme::colors(true);
+        QPainter p(this);
+        const bool active = isEnabled() && (underMouse() || hasFocus());
+        p.fillRect(rect(), active ? QColor(45, 45, 45) : c.surface0);
+        QFont f = font();
+        f.setPixelSize(12);
+        p.setFont(f);
+        const int inset = 4;
+        const QRect area = rect().adjusted(inset, 0, -inset - 13, 0);
+        const auto text = p.fontMetrics().elidedText(currentText(), Qt::ElideRight, area.width());
+        p.setPen(!isEnabled() ? c.textDisabled : active ? QColor(199, 199, 199) : QColor(158, 158, 158));
+        p.drawText(area, Qt::AlignLeft | Qt::AlignVCenter, text);
+        p.setRenderHint(QPainter::Antialiasing);
+        const double x = area.left() + p.fontMetrics().horizontalAdvance(text) + 8;
+        const double y = height() * 0.5, s = 3;
+        p.setPen(QPen(p.pen().color(), 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(QPolygonF{{x - s, y - s / 2}, {x, y + s / 2}, {x + s, y - s / 2}});
+    }
+};
+
+// Keep editable and read-only clocks the same width when switching modes.
+template<class Base>
+class MonitorClock final : public Base
+{
+public:
+    explicit MonitorClock(QWidget* parent) : Base(parent)
+    {
+        updateWidth();
+        QObject::connect(UiScale::Notifier::instance(), &UiScale::Notifier::factorChanged,
+                         this, &MonitorClock::updateWidth);
+    }
+
+protected:
+    void changeEvent(QEvent* event) override
+    {
+        Base::changeEvent(event);
+        if (event->type() == QEvent::StyleChange || event->type() == QEvent::ParentChange)
+            updateWidth();
+    }
+
+private:
+    void updateWidth() { this->setFixedWidth(WorkspaceTheme::enabled(this) ? 96 : UiScale::px(112)); }
+};
+
+QString clockStyle(const char* type, bool duration = false)
+{
+    return QStringLiteral(
+        "QWidget[rtDarkerWorkspace=\"true\"] %1 { font-size: 12px; font-weight: 400; color: %2; padding: 0; }")
+        .arg(QLatin1String(type)).arg(duration ? QStringLiteral("#aaaaaa") : WorkspaceTheme::colors(true).accent.name());
+}
+
+// Spread the two different sets of transport controls across a similar span.
+// Give the space back as a dock narrows, without shrinking the hit targets.
+class MonitorButtonRow final : public QWidget
+{
+public:
+    using QWidget::QWidget;
+
+    QSize minimumSizeHint() const override
+    {
+        auto hint = QWidget::minimumSizeHint();
+        if (!layout() || !WorkspaceTheme::enabled(this)) return hint;
+        // Wide monitors distribute surplus space between the buttons.
+        // Do not bake those gaps into the dock's next minimum width.
+        int visible = 0;
+        for (int i = 0; i < layout()->count(); ++i) {
+            auto* item = layout()->itemAt(i);
+            if (item->widget() && !item->isEmpty()) ++visible;
+        }
+        hint.rwidth() -= std::max(0, visible - 1) * std::max(0, layout()->spacing());
+        return hint;
+    }
+
+protected:
+    bool event(QEvent* event) override
+    {
+        const bool result = QWidget::event(event);
+        if (layout() && (event->type() == QEvent::Show || event->type() == QEvent::Resize ||
+                         event->type() == QEvent::StyleChange))
+            updateSpacing();
+        return result;
+    }
+
+private:
+    void updateSpacing()
+    {
+        auto* row = layout();
+        const bool dual = WorkspaceTheme::enabled(this);
+        const int groupGap = dual ? 6 : UiScale::px(20);
+        const int x = dual ? 8 : UiScale::px(8);
+        const int y = dual ? 4 : UiScale::px(4);
+        row->setContentsMargins(x, y, x, y);
+        int room = std::min(width() - row->contentsMargins().left() - row->contentsMargins().right(),
+                            476);
+        int buttons = 0;
+        bool changed = false;
+        for (int i = 0; i < row->count(); ++i) {
+            auto* item = row->itemAt(i);
+            if (auto* button = item->widget()) {
+                room -= button->minimumWidth();
+                ++buttons;
+            } else if (auto* gap = item->spacerItem();
+                       gap && gap->sizePolicy().horizontalPolicy() == QSizePolicy::Fixed) {
+                if (gap->sizeHint().width() != groupGap) {
+                    gap->changeSize(groupGap, 0, QSizePolicy::Fixed, QSizePolicy::Minimum);
+                    changed = true;
+                }
+                room -= groupGap;
+            }
+        }
+        const int spacing = dual && buttons > 1
+            ? std::clamp(room / (buttons - 1), 0, 18) : UiScale::px(2);
+        if (spacing != row->spacing()) row->setSpacing(spacing);
+        else if (changed) row->invalidate();
+    }
+};
+
 } // namespace
 
 QString comboStyle()
@@ -55,9 +205,8 @@ QWidget* makeViewSpacer(QWidget* parent, int heightPx)
 {
     auto* spacer = new QWidget(parent);
     rt::UiScale::setScaledFixedHeight(spacer, heightPx);
-    spacer->setStyleSheet(QStringLiteral(
-        "QWidget { background: %1; }")
-        .arg(Theme::hex(Theme::colors().surface0)));
+    spacer->setObjectName(QStringLiteral("MonitorViewSpacer"));
+    spacer->setStyleSheet(monitorRowStyle("MonitorViewSpacer"));
     return spacer;
 }
 
@@ -78,7 +227,7 @@ QWidget* makeInfoRow(QWidget* parent, QHBoxLayout** outLayout)
 
 QWidget* makeButtonRow(QWidget* parent, QHBoxLayout** outLayout)
 {
-    auto* row = new QWidget(parent);
+    auto* row = new MonitorButtonRow(parent);
     row->setObjectName(QStringLiteral("MonitorButtonRow"));
     rt::UiScale::setScaledFixedHeight(row, 34);
     row->setStyleSheet(monitorRowStyle("MonitorButtonRow"));
@@ -167,14 +316,14 @@ QLabel* makeShuttleSpeedLabel(QWidget* parent)
 
 QLabel* makeTimecodeLabel(QWidget* parent)
 {
-    auto* label = new QLabel(QStringLiteral("00:00:00:00"), parent);
+    auto* label = new MonitorClock<QLabel>(parent);
+    label->setText(QStringLiteral("00:00:00:00"));
     label->setStyleSheet(rt::UiScale::scaleStyleSheet(QStringLiteral(
         "QLabel { font-family: 'Consolas', monospace; font-size: %1px; "
         "font-weight: 600; color: %2; background: transparent; "
         "padding: 0px 6px 0px 0px; }")
         .arg(Theme::typography().sizeSmall)
-        .arg(Theme::hex(Theme::colors().accent))));
-    rt::UiScale::setScaledFixedWidth(label, 112);   // 11 monospace digits + padding
+        .arg(Theme::hex(Theme::colors().accent))) + clockStyle("QLabel"));
     label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     label->setCursor(Qt::IBeamCursor);
     label->setToolTip(QObject::tr("Click to enter timecode"));
@@ -183,7 +332,7 @@ QLabel* makeTimecodeLabel(QWidget* parent)
 
 QLineEdit* makeTimecodeEdit(QWidget* parent)
 {
-    auto* edit = new QLineEdit(parent);
+    auto* edit = new MonitorClock<QLineEdit>(parent);
     edit->setStyleSheet(rt::UiScale::scaleStyleSheet(QStringLiteral(
         "QLineEdit { font-family: 'Consolas', monospace; font-size: %2px; "
         "font-weight: 600; color: %3; background: %1; "
@@ -191,8 +340,9 @@ QLineEdit* makeTimecodeEdit(QWidget* parent)
         "padding: 0px 6px 0px 0px; }")
         .arg(Theme::hex(Theme::colors().surface2))
         .arg(Theme::typography().sizeSmall)
-        .arg(Theme::hex(Theme::colors().accent))));
-    rt::UiScale::setScaledFixedWidth(edit, 112);
+        .arg(Theme::hex(Theme::colors().accent))) + clockStyle("QLineEdit") +
+        QStringLiteral("QWidget[rtDarkerWorkspace=\"true\"] QLineEdit { background: %1; border-color: %2; }")
+            .arg(WorkspaceTheme::colors(true).inputBg.name(), WorkspaceTheme::colors(true).dockTitleActive.name()));
     edit->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     edit->setValidator(new QRegularExpressionValidator(
         QRegularExpression(QStringLiteral("\\d{0,2}:?\\d{0,2}:?\\d{0,2}:?\\d{0,2}")), edit));
@@ -203,7 +353,7 @@ QLineEdit* makeTimecodeEdit(QWidget* parent)
 
 QComboBox* makeFitModeCombo(QWidget* parent)
 {
-    auto* combo = new QComboBox(parent);
+    auto* combo = new MonitorCombo(parent);
     combo->addItem(QObject::tr("Fit"));     // 0
     combo->addItem(QObject::tr("Fill"));    // 1
     combo->addItem(QObject::tr("25%"));     // 2
@@ -223,7 +373,7 @@ QComboBox* makeFitModeCombo(QWidget* parent)
 
 QComboBox* makePlaybackResCombo(QWidget* parent, bool withAuto)
 {
-    auto* combo = new QComboBox(parent);
+    auto* combo = new MonitorCombo(parent);
     combo->addItem(QObject::tr("Full"));
     combo->addItem(QStringLiteral("1/2"));
     combo->addItem(QStringLiteral("1/4"));
@@ -255,13 +405,13 @@ QLabel* makeZoomLabel(QWidget* parent)
 
 QLabel* makeDurationLabel(QWidget* parent)
 {
-    auto* label = new QLabel(QStringLiteral("00:00:00:00"), parent);
+    auto* label = new MonitorClock<QLabel>(parent);
+    label->setText(QStringLiteral("00:00:00:00"));
     label->setStyleSheet(rt::UiScale::scaleStyleSheet(QStringLiteral(
         "QLabel { font-family: 'Consolas', monospace; font-size: %2px; "
         "color: %1; background: transparent; padding: 0px 0px 0px 6px; }")
         .arg(Theme::hex(Theme::colors().textSecondary))
-        .arg(Theme::typography().sizeSmall)));
-    rt::UiScale::setScaledFixedWidth(label, 112);   // 11 monospace digits + padding
+        .arg(Theme::typography().sizeSmall)) + clockStyle("QLabel", true));
     label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     return label;
 }

@@ -10,6 +10,13 @@
 #include <spdlog/spdlog.h>
 
 #include <QFile>
+#include <QFileInfo>
+#include <QScopedValueRollback>
+#include <QSignalBlocker>
+
+#include <climits>
+#include <cmath>
+#include <string_view>
 #include <QSettings>
 
 #include "Settings.h"
@@ -26,20 +33,20 @@ void AudioSync::splitClip(size_t clipIdx)
 {
     if (clipIdx >= session().clips.size()) return;
     // Default: split at midpoint
-    auto& clip = session().clips[clipIdx];
+    auto& clip = editSession().clips[clipIdx];
     double mid = (clip.start + clip.end) / 2.0;
     SyncClip newClip = clip;
     newClip.start = mid;
     newClip.id = static_cast<int>(session().clips.size());
     clip.end = mid;
-    session().clips.insert(session().clips.begin() + static_cast<ptrdiff_t>(clipIdx) + 1, newClip);
+    editSession().clips.insert(editSession().clips.begin() + static_cast<ptrdiff_t>(clipIdx) + 1, newClip);
     populateClipList();
 }
 
 void AudioSync::mergeClipWithNext(size_t clipIdx)
 {
     if (clipIdx + 1 >= session().clips.size()) return;
-    auto& clip = session().clips[clipIdx];
+    auto& clip = editSession().clips[clipIdx];
     const auto& next = session().clips[clipIdx + 1];
     clip.end = next.end;
     if (!next.editedText.empty()) {
@@ -52,7 +59,7 @@ void AudioSync::mergeClipWithNext(size_t clipIdx)
             clip.transcript += " ";
         clip.transcript += next.transcript;
     }
-    session().clips.erase(session().clips.begin() + static_cast<ptrdiff_t>(clipIdx) + 1);
+    editSession().clips.erase(editSession().clips.begin() + static_cast<ptrdiff_t>(clipIdx) + 1);
     populateClipList();
 }
 
@@ -119,13 +126,13 @@ void AudioSync::saveProjectState(const QString& projectName)
     QString prefix = "Project/" + projectName + "/AudioSync/";
 
     // Save active session key
-    settings.setValue(prefix + "activeSessionKey", QString::fromStdString(m_activeScriptKey));
+    settings.setValue(prefix + "activeSessionKey", QString::fromStdString(m_sessions->activeKey));
 
     // Save number of sessions
-    settings.setValue(prefix + "sessionCount", static_cast<int>(m_scriptSessions.size()));
+    settings.setValue(prefix + "sessionCount", static_cast<int>(m_sessions->sessions.size()));
 
     int sessionIdx = 0;
-    for (const auto& [key, session] : m_scriptSessions) {
+    for (const auto& [key, session] : m_sessions->sessions) {
         QString sp = prefix + "session/" + QString::number(sessionIdx) + "/";
 
         settings.setValue(sp + "key",         QString::fromStdString(key));
@@ -164,7 +171,7 @@ void AudioSync::saveProjectState(const QString& projectName)
     }
 
     spdlog::info("AudioSync::saveProjectState: saved {} sessions (active='{}')",
-                 m_scriptSessions.size(), m_activeScriptKey);
+                 m_sessions->sessions.size(), m_sessions->activeKey);
 }
 
 void AudioSync::restoreProjectState(const QString& projectName)
@@ -182,7 +189,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
     if (sessionCount > 0) {
         // Multi-session format — restore all sessions
         detachTranscriptionRun();
-        m_scriptSessions.clear();
+        m_sessions->install({});
         clearCurrentSession();
 
         QString activeKey = settings.value(prefix + "activeSessionKey").toString();
@@ -241,18 +248,18 @@ void AudioSync::restoreProjectState(const QString& projectName)
 
             // Only keep if it has a source URL or raw content
             if (!session.sourceUrl.empty() || !session.rawContent.empty())
-                m_scriptSessions[key.toStdString()] = std::move(session);
+                m_sessions->sessions[key.toStdString()] = std::move(session);
         }
 
         spdlog::info("AudioSync::restoreProjectState: restored {} sessions, active='{}'",
-                     m_scriptSessions.size(), activeKey.toStdString());
+                     m_sessions->sessions.size(), activeKey.toStdString());
 
         // Restore the active session
         std::string targetKey = activeKey.toStdString();
-        if (!m_scriptSessions.count(targetKey)) {
+        if (!m_sessions->sessions.count(targetKey)) {
             // Fall back to first available session
-            if (!m_scriptSessions.empty())
-                targetKey = m_scriptSessions.begin()->first;
+            if (!m_sessions->sessions.empty())
+                targetKey = m_sessions->sessions.begin()->first;
             else
                 targetKey.clear();
         }
@@ -281,7 +288,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
 
         // Rebuild transcription results for each session
         // Build a sourceFile→transcript map for O(clips + audioFiles) instead of O(clips × audioFiles)
-        for (auto& [key, session] : m_scriptSessions) {
+        for (auto& [key, session] : m_sessions->sessions) {
             if (session.transcriptionDone && !session.audioPaths.empty()) {
                 std::unordered_map<std::string, std::string> fileToTranscript;
                 fileToTranscript.reserve(session.audioPaths.size());
@@ -346,7 +353,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
 
         // Restore raw script content to avoid auto-fetching from URL on project open.
         QString rawContent = settings.value(prefix + "scriptRawContent").toString();
-        session().rawContent = rawContent.toStdString();
+        editSession().rawContent = rawContent.toStdString();
 
         if (!session().rawContent.empty()) {
             // Restore from saved content instead of re-fetching
@@ -359,7 +366,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
     }
 
     // Restore audio paths — batch import
-    session().audioPaths.clear();
+    editSession().audioPaths.clear();
     if (m_audioFileList) m_audioFileList->clear();
     m_fileWaveforms.clear();
     m_filePlayBtns.clear();
@@ -367,11 +374,11 @@ void AudioSync::restoreProjectState(const QString& projectName)
     QStringList audioPaths = settings.value(prefix + "audioPaths").toStringList();
     for (const auto& path : audioPaths) {
         if (!path.isEmpty() && QFile::exists(path))
-            session().audioPaths.push_back(path.toStdString());
+            editSession().audioPaths.push_back(path.toStdString());
     }
     if (!session().audioPaths.empty()) {
-        session().audioImported = true;
-        session().audioPath = session().audioPaths.back();
+        editSession().audioImported = true;
+        editSession().audioPath = editSession().audioPaths.back();
         if (m_audioPathEdit) m_audioPathEdit->setText(QString::fromStdString(session().audioPath));
         m_audioStatus->setText(QString("%1 file(s) imported").arg(session().audioPaths.size()));
         loadAudioSamples();
@@ -384,18 +391,18 @@ void AudioSync::restoreProjectState(const QString& projectName)
     // Restore clips
     int clipCount = settings.value(prefix + "clipCount", 0).toInt();
     if (clipCount > 0) {
-        session().clips.clear();
-        session().clips.reserve(static_cast<size_t>(clipCount));
+        editSession().clips.clear();
+        editSession().clips.reserve(static_cast<size_t>(clipCount));
         for (int i = 0; i < clipCount; ++i)
-            session().clips.push_back(loadClipFromSettings(settings, prefix, i));
+            editSession().clips.push_back(loadClipFromSettings(settings, prefix, i));
         spdlog::info("AudioSync: Restored {} clips from legacy project state", session().clips.size());
     }
 
     // Restore workflow state flags
-    session().scriptLoaded      = settings.value(prefix + "scriptLoaded",     session().scriptLoaded).toBool();
-    session().audioImported     = settings.value(prefix + "audioImported",    session().audioImported).toBool();
-    session().transcriptionDone = settings.value(prefix + "transcriptionDone", session().transcriptionDone).toBool();
-    session().syncDone          = settings.value(prefix + "syncDone",         session().syncDone).toBool();
+    editSession().scriptLoaded      = settings.value(prefix + "scriptLoaded",     editSession().scriptLoaded).toBool();
+    editSession().audioImported     = settings.value(prefix + "audioImported",    editSession().audioImported).toBool();
+    editSession().transcriptionDone = settings.value(prefix + "transcriptionDone", editSession().transcriptionDone).toBool();
+    editSession().syncDone          = settings.value(prefix + "syncDone",         editSession().syncDone).toBool();
 
     // Rebuild transcription results from clips
     // Build a sourceFile→transcript map for O(clips + audioFiles) instead of O(clips × audioFiles)
@@ -409,7 +416,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
                 t += c.transcript;
             }
         }
-        session().allTranscriptionResults.resize(session().audioPaths.size());
+        editSession().allTranscriptionResults.resize(editSession().audioPaths.size());
         for (size_t i = 0; i < session().audioPaths.size(); ++i) {
             if (!session().allTranscriptionResults[i].segments.empty())
                 continue;
@@ -417,7 +424,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
             if (it != fileToTranscript.end() && !it->second.empty()) {
                 TranscriptionSegment seg;
                 seg.text = it->second;
-                session().allTranscriptionResults[i].segments.push_back(std::move(seg));
+                editSession().allTranscriptionResults[i].segments.push_back(std::move(seg));
             }
         }
     }
@@ -455,15 +462,15 @@ void AudioSync::restoreAudioPaths(const QString& projectName)
     QStringList audioPaths = settings.value(prefix + "audioPaths").toStringList();
     if (audioPaths.isEmpty()) return;
 
-    session().audioPaths.clear();
+    editSession().audioPaths.clear();
     if (m_audioFileList) m_audioFileList->clear();
     for (const auto& path : audioPaths) {
         if (!path.isEmpty() && QFile::exists(path))
-            session().audioPaths.push_back(path.toStdString());
+            editSession().audioPaths.push_back(path.toStdString());
     }
     if (!session().audioPaths.empty()) {
-        session().audioImported = true;
-        session().audioPath = session().audioPaths.back();
+        editSession().audioImported = true;
+        editSession().audioPath = editSession().audioPaths.back();
         if (m_audioPathEdit) m_audioPathEdit->setText(QString::fromStdString(session().audioPath));
         m_audioStatus->setText(QString("%1 file(s) imported").arg(session().audioPaths.size()));
         loadAudioSamples();
@@ -560,22 +567,30 @@ static void writeSessionData(BinaryWriter& w,
     }
 }
 
+// The v8 envelope can carry a recording before a script exists. Give it a
+// reserved identity so older readers can still see its files and clips.
+static constexpr auto kRecordingKey = "roundtable://recording-before-script";
+
 std::vector<uint8_t> AudioSync::serializeToBlob() const
 {
+    return m_sessions->serializeToBlob();
+}
+
+std::vector<uint8_t> AudioSessionStore::serializeToBlob() const
+{
     BinaryWriter w;
-    w.writeU32(AUDIO_SYNC_BLOB_VERSION);  // v4
+    w.writeU32(AUDIO_SYNC_BLOB_VERSION);
+    const bool recording = !(scratch == AudioSessionFields{}) || scratch.pipeline != ShowPipelineState{};
+    std::string recordingKey = kRecordingKey;
+    while (sessions.contains(recordingKey)) recordingKey += "~";
+    w.writeU32(static_cast<uint32_t>(sessions.size()) + (recording ? 1u : 0u));
+    w.writeString(recording && !sessions.contains(activeKey) ? recordingKey : activeKey);
 
-    //── Write all sessions ──────────────────────────────────────────────
-    // Every session, the open one included, holds its own data.
-
-    w.writeU32(static_cast<uint32_t>(m_scriptSessions.size()));
-    w.writeString(m_activeScriptKey);
-
-    for (const auto& [key, session] : m_scriptSessions) {
-        // Session identity
-        w.writeString(key);                // session key (source URL / identifier)
-        w.writeString(session.displayName);
-        w.writeString(session.sourceUrl);
+    auto writeSession = [&](const std::string& key, const ScriptSession& session) {
+        w.writeString(key);
+        const bool preScript = &session == &scratch;
+        w.writeString(preScript ? "Imported audio" : session.displayName);
+        w.writeString(preScript ? kRecordingKey : session.sourceUrl);
         w.writeString(session.rawContent);
 
         writeSessionData(w, session.clips, session.audioPaths, session.audioPath,
@@ -598,441 +613,353 @@ std::vector<uint8_t> AudioSync::serializeToBlob() const
             w.writeU32(static_cast<uint32_t>(block.data().size()));
             w.writeBytes(block.data().data(), block.data().size());
         }
-    }
-
-    spdlog::info("AudioSync::serializeToBlob (v4): {} sessions, {} bytes",
-                 m_scriptSessions.size(), w.data().size());
+    };
+    for (const auto& [key, session] : sessions) writeSession(key, session);
+    if (recording) writeSession(recordingKey, scratch);
     return w.data();
 }
 
-/// Read a single session's clip/audio data from the reader (v4 per-session layout).
-static void readSessionData(BinaryReader& r,
-                            std::vector<SyncClip>& outClips,
-                            std::vector<std::string>& outAudioPaths,
-                            std::string& outAudioPath,
-                            bool& outScriptLoaded, bool& outAudioImported,
-                            bool& outTranscriptionDone, bool& outSyncDone,
-                            std::unordered_map<int, std::string>& outLineAudioFile,
-                            std::vector<TranscriptionResult>& outTranscriptionResults,
-                            uint32_t version)
+namespace {
+
+// Bound the combined cost of all sessions, including the self-versioned
+// pipeline blocks. The file's section limit alone cannot bound decoded size.
+constexpr size_t kDecodeBudget = 256u * 1024u * 1024u;
+constexpr size_t kNodeOverhead = 4 * sizeof(void*);
+constexpr uint32_t kMaxSessions = 4096;
+constexpr uint32_t kMaxFiles = 16384;
+
+bool validRange(double start, double end)
 {
-    // Audio paths
-    uint32_t pathCount = r.readU32();
-    outAudioPaths.clear();
-    outAudioPaths.reserve(pathCount);
-    for (uint32_t i = 0; i < pathCount; ++i) {
-        std::string p = r.readString();
-        if (!p.empty())
-            outAudioPaths.push_back(std::move(p));
-    }
-
-    // Workflow flags
-    outScriptLoaded      = (r.readU8() != 0);
-    outAudioImported     = (r.readU8() != 0);
-    outTranscriptionDone = (r.readU8() != 0);
-    outSyncDone          = (r.readU8() != 0);
-
-    // Currently-transcribing audio path
-    outAudioPath = r.readString();
-
-    // Clips
-    uint32_t clipCount = r.readU32();
-    outClips.clear();
-    outClips.reserve(clipCount);
-    for (uint32_t i = 0; i < clipCount; ++i) {
-        SyncClip c;
-        c.id              = static_cast<int>(r.readU32());
-        c.sourceFile      = r.readString();
-        c.character       = r.readString();
-        c.start           = r.readF64();
-        c.end             = r.readF64();
-        c.transcript      = r.readString();
-        c.editedText      = r.readString();
-        c.matchState      = static_cast<int>(r.readU32());
-        c.confidence      = r.readF32();
-        c.scriptLineNumber = static_cast<int>(r.readU32());
-        c.scriptSegment   = r.readString();
-
-        uint32_t delCount = r.readU32();
-        c.deletedRegions.reserve(delCount);
-        for (uint32_t d = 0; d < delCount; ++d) {
-            double rs = r.readF64();
-            double re = r.readF64();
-            c.deletedRegions.emplace_back(rs, re);
-        }
-        outClips.push_back(std::move(c));
-    }
-
-    // lineAudioFile per-line mapping
-    uint32_t lafCount = r.readU32();
-    outLineAudioFile.clear();
-    for (uint32_t i = 0; i < lafCount; ++i) {
-        int64_t lineNum = r.readI64();
-        std::string audioFile = r.readString();
-        outLineAudioFile[static_cast<int>(lineNum)] = std::move(audioFile);
-    }
-
-    // Per-file word timestamps (v5+).  Restored into one synthetic segment per
-    // file so auto-sync's boundary trim has the word start/end times again
-    // (whisper is not re-run on reload).  Parallel to audioPaths.
-    outTranscriptionResults.clear();
-    if (version >= 5) {
-        uint32_t fileCount = r.readU32();
-        outTranscriptionResults.resize(fileCount);
-        for (uint32_t fi = 0; fi < fileCount; ++fi) {
-            uint32_t nWords = r.readU32();
-            if (nWords == 0) continue;
-            TranscriptionSegment seg;
-            seg.words.reserve(nWords);
-            for (uint32_t wi = 0; wi < nWords; ++wi) {
-                WordSegment wd;
-                wd.start = r.readF64();
-                wd.end   = r.readF64();
-                if (version >= 6) wd.word = r.readString();   // v6: word text
-                seg.words.push_back(std::move(wd));
-            }
-            seg.start = seg.words.front().start;
-            seg.end   = seg.words.back().end;
-            outTranscriptionResults[fi].segments.push_back(std::move(seg));
-        }
-    }
+    // Zero-length words and overlapping takes are valid. These times are
+    // converted to integral sample positions and 48 kHz timeline ticks.
+    return std::isfinite(start) && std::isfinite(end) && start >= 0.0 &&
+           start <= end && end < static_cast<double>(INT64_MAX) / 1'000'000.0;
 }
 
-void AudioSync::deserializeFromBlob(const std::vector<uint8_t>& blob)
+bool readClips(BinaryReader& r, size_t& budget, ScriptSession& session)
 {
-    if (blob.empty()) {
-        spdlog::warn("AudioSync::deserializeFromBlob: blob is EMPTY");
-        return;
-    }
-    spdlog::info("AudioSync::deserializeFromBlob: blob size={}", blob.size());
-
-    BinaryReader r(blob.data(), blob.size());
-
-    uint32_t version = r.readU32();
-    if (version > AUDIO_SYNC_BLOB_VERSION) {
-        spdlog::warn("AudioSync::deserializeFromBlob: version {} > supported {}",
-                     version, AUDIO_SYNC_BLOB_VERSION);
-        return;
-    }
-
-    m_restoring = true;
-
-    // ═══════════════════════════════════════════════════════════════════
-    //  v4+ Multi-session format
-    // ═══════════════════════════════════════════════════════════════════
-    if (version >= 4) {
-        uint32_t sessionCount = r.readU32();
-        std::string activeKey = r.readString();
-
-        spdlog::info("AudioSync::deserializeFromBlob (v4): {} sessions, active='{}'",
-                     sessionCount, activeKey);
-
-        // Clear existing sessions before restoring
-        detachTranscriptionRun();
-        m_scriptSessions.clear();
-        clearCurrentSession();
-
-        std::string firstActiveKey;  // track first valid session to activate
-
-        for (uint32_t si = 0; si < sessionCount; ++si) {
-            std::string key       = r.readString();
-            std::string dispName  = r.readString();
-            std::string sourceUrl = r.readString();
-            std::string rawContent = r.readString();
-
-            ScriptSession session;
-            session.displayName = dispName;
-            session.sourceUrl   = sourceUrl;
-            session.rawContent  = rawContent;
-
-            readSessionData(r, session.clips, session.audioPaths, session.audioPath,
-                            session.scriptLoaded, session.audioImported,
-                            session.transcriptionDone, session.syncDone,
-                            session.lineAudioFile,
-                            session.allTranscriptionResults, version);
-
-            if (version >= 7) {
-                const uint32_t overrideCount = r.readU32();
-                for (uint32_t oi = 0; oi < overrideCount; ++oi) {
-                    std::string lineKey = r.readString();
-                    session.shotOverrides[std::move(lineKey)] = r.readString();
-                }
-            }
-            if (version >= 8) {
-                const uint32_t blockSize = r.readU32();
-                BinaryReader block = r.readSubReader(blockSize);
-                try {
-                    session.pipeline.read(block);
-                } catch (const std::exception& e) {
-                    spdlog::warn("  session[{}]: unreadable COMFYUI pipeline block: {}", si, e.what());
-                    session.pipeline = ShowPipelineState{};
-                }
-            }
-
-            // Parse the script from raw content so the Script object is available
-            if (!rawContent.empty()) {
-                try {
-                    auto parsed = Script::load(rawContent);
-                    if (!parsed.isEmpty()) {
-                        session.script = std::make_unique<Script>(std::move(parsed));
-                    }
-                } catch (const std::exception& e) {
-                    spdlog::warn("  session[{}]: failed to parse script: {}", si, e.what());
-                }
-            }
-
-            // Only keep sessions where the source file still exists (for local files)
-            // or that have a URL or raw content (can be re-fetched/re-parsed).
-            bool keep = true;
-            if (!sourceUrl.empty() && !rawContent.empty()) {
-                keep = true;  // have raw content, can restore offline
-            } else if (sourceUrl.empty()) {
-                keep = false; // no source at all
-            }
-
-            if (keep) {
-                m_scriptSessions[key] = std::move(session);
-                spdlog::info("  session[{}]: '{}' ({} clips, {} audio files, script={})",
-                             si, dispName,
-                             m_scriptSessions[key].clips.size(),
-                             m_scriptSessions[key].audioPaths.size(),
-                             m_scriptSessions[key].script ? "loaded" : "null");
-
-                // Remember the first valid key to activate if activeKey doesn't match
-                if (firstActiveKey.empty())
-                    firstActiveKey = key;
-            } else {
-                spdlog::warn("  session[{}]: SKIPPED (no source URL or raw content)", si);
-            }
-        }
-
-        // Restore the active session
-        std::string targetKey;
-        if (m_scriptSessions.count(activeKey))
-            targetKey = activeKey;
-        else if (!firstActiveKey.empty())
-            targetKey = firstActiveKey;
-
-        if (!targetKey.empty()) {
-            restoreSession(targetKey);
-
-            // Load audio samples FIRST so waveforms appear in the list items
-            if (!session().audioPaths.empty()) {
-                loadAudioSamples();
-                session().audioImported = true;
-            }
-
-            // Build audio file list UI for restored paths
-            if (m_audioFileList) {
-                m_audioFileList->blockSignals(true);
-                m_audioFileList->clear();
-                for (const auto& ap : session().audioPaths) {
-                    if (QFile::exists(QString::fromStdString(ap)))
-                        addAudioFileListItem(QString::fromStdString(ap));
-                }
-                m_audioFileList->blockSignals(false);
-            }
-            if (m_audioStatus)
-                m_audioStatus->setText(session().audioPaths.empty() ? "No files imported"
-                    : QString("%1 file(s)").arg(session().audioPaths.size()));
-        }
-
-        // Rebuild transcription results from clips for each session
-        // Build a sourceFile→transcript map for O(clips + audioFiles) instead of O(clips × audioFiles)
-        for (auto& [key, session] : m_scriptSessions) {
-            if (session.transcriptionDone && !session.audioPaths.empty()) {
-                std::unordered_map<std::string, std::string> fileToTranscript;
-                fileToTranscript.reserve(session.audioPaths.size());
-                for (const auto& c : session.clips) {
-                    if (!c.transcript.empty()) {
-                        auto& t = fileToTranscript[c.sourceFile];
-                        if (!t.empty()) t += ' ';
-                        t += c.transcript;
-                    }
-                }
-                session.allTranscriptionResults.resize(session.audioPaths.size());
-                for (size_t fi = 0; fi < session.audioPaths.size(); ++fi) {
-                    // Don't clobber/duplicate a restored word segment (v5/v6) with a
-                    // wordless text-only one — only fill files that have no words.
-                    if (!session.allTranscriptionResults[fi].segments.empty())
-                        continue;
-                    auto it = fileToTranscript.find(session.audioPaths[fi]);
-                    if (it != fileToTranscript.end() && !it->second.empty()) {
-                        TranscriptionSegment seg;
-                        seg.text = it->second;
-                        session.allTranscriptionResults[fi].segments.push_back(std::move(seg));
-                    }
-                }
-            }
-        }
-
-        m_restoring = false;
-
-        spdlog::info("AudioSync::deserializeFromBlob (v4): restored {} sessions, active='{}'",
-                     m_scriptSessions.size(), m_activeScriptKey);
-
-        // Refresh UI — populateCards() calls populateLeftList() internally
-        populateScriptSessionList();
-        updateWorkflowState();
-        if (session().script) {
-            // Rebuild the Match-tab character filter list; restoreSession()
-            // does not, so the Match tab would otherwise show no characters.
-            populateScriptFilter();
-            if (isVisible())
-                populateCards();
-            else
-                m_cardsDirty = true;
-        }
-        if (!session().clips.empty() && session().syncDone) showAudioSidePanel(3);
-        emit voiceContextChanged();
-
-        return;
-    }
-
-    // ═══════════════════════════════════════════════════════════════════
-    //  Legacy v1-v3 single-session format (backward compat)
-    // ═══════════════════════════════════════════════════════════════════
-
-    // Clear sessions so the restored single session is the only one
-    detachTranscriptionRun();
-    m_scriptSessions.clear();
-    clearCurrentSession();
-
-    // Script source
-    std::string scriptSource = r.readString();
-
-    // Script display name (v2+)
-    if (version >= 2 && r.remaining() > 0) {
-        std::string savedName = r.readString();
-        if (!savedName.empty())
-            m_pendingSessionName = savedName;
-    }
-
-    // Script raw content (v3+)
-    if (version >= 3 && r.remaining() > 0) {
-        session().rawContent = r.readString();
-    }
-
-    if (!scriptSource.empty()) {
-        m_lastScriptSource = QString::fromStdString(scriptSource);
-        if (!session().rawContent.empty()) {
-            loadScript(session().rawContent, scriptSource);
-        } else if (m_lastScriptSource.startsWith("http://") || m_lastScriptSource.startsWith("https://")) {
-            fetchScriptFromUrl(m_lastScriptSource);
-        } else {
-            loadScript(scriptSource);
-        }
-    }
-
-    // Audio paths
-    uint32_t pathCount = r.readU32();
-    spdlog::info("AudioSync::deserializeFromBlob (v{}): reading {} audio paths",
-                 version, pathCount);
-    session().audioPaths.clear();
-    if (m_audioFileList) m_audioFileList->clear();
-    m_fileWaveforms.clear();
-    m_filePlayBtns.clear();
-    m_fileTimeLabels.clear();
-    for (uint32_t i = 0; i < pathCount; ++i) {
-        std::string p = r.readString();
-        bool exists = QFile::exists(QString::fromStdString(p));
-        spdlog::info("  audio[{}]: exists={} path={}", i, exists, p);
-        if (!p.empty() && exists)
-            session().audioPaths.push_back(std::move(p));
-    }
-    spdlog::info("AudioSync::deserializeFromBlob: kept {} audio paths", session().audioPaths.size());
-    if (!session().audioPaths.empty()) {
-        session().audioImported = true;
-        session().audioPath = session().audioPaths.back();
-        if (m_audioPathEdit)
-            m_audioPathEdit->setText(QString::fromStdString(session().audioPath));
-        m_audioStatus->setText(QString("%1 file(s) imported").arg(session().audioPaths.size()));
-        loadAudioSamples();
-        if (m_audioFileList) {
-            for (const auto& ap : session().audioPaths)
-                addAudioFileListItem(QString::fromStdString(ap));
-        }
-    }
-
-    // Workflow flags
-    session().scriptLoaded      = (r.readU8() != 0);
-    session().audioImported     = (r.readU8() != 0);
-    session().transcriptionDone = (r.readU8() != 0);
-    session().syncDone          = (r.readU8() != 0);
-
-    // Clips
-    uint32_t clipCount = r.readU32();
-    session().clips.clear();
-    session().clips.reserve(clipCount);
-    for (uint32_t i = 0; i < clipCount; ++i) {
+    const auto count = r.readBudgetedCount(budget, sizeof(SyncClip), 56);
+    session.clips.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
         SyncClip c;
-        c.id              = static_cast<int>(r.readU32());
-        c.sourceFile      = r.readString();
-        c.character       = r.readString();
-        c.start           = r.readF64();
-        c.end             = r.readF64();
-        c.transcript      = r.readString();
-        c.editedText      = r.readString();
-        c.matchState      = static_cast<int>(r.readU32());
-        c.confidence      = r.readF32();
+        c.id = static_cast<int>(r.readU32());
+        c.sourceFile = r.readString(budget);
+        c.character = r.readString(budget);
+        c.start = r.readF64();
+        c.end = r.readF64();
+        c.transcript = r.readString(budget);
+        c.editedText = r.readString(budget);
+        c.matchState = static_cast<int>(r.readU32());
+        c.confidence = r.readF32();
         c.scriptLineNumber = static_cast<int>(r.readU32());
-        c.scriptSegment   = r.readString();
+        c.scriptSegment = r.readString(budget);
+        if (!r.ok() || !validRange(c.start, c.end) ||
+            c.matchState < 0 || c.matchState > static_cast<int>(MatchState::Confirmed) ||
+            !std::isfinite(c.confidence) || c.confidence < 0 || c.confidence > 1 ||
+            c.scriptLineNumber < -1) return false;
 
-        uint32_t delCount = r.readU32();
-        c.deletedRegions.reserve(delCount);
-        for (uint32_t d = 0; d < delCount; ++d) {
-            double rs = r.readF64();
-            double re = r.readF64();
-            c.deletedRegions.emplace_back(rs, re);
+        const auto regions = r.readBudgetedCount(budget, sizeof(std::pair<double, double>), 16);
+        if (!r.ok()) return false;
+        c.deletedRegions.reserve(regions);
+        for (uint32_t j = 0; j < regions; ++j) {
+            const double start = r.readF64();
+            const double end = r.readF64();
+            if (!r.ok() || !validRange(start, end)) return false;
+            c.deletedRegions.emplace_back(start, end);
         }
-        session().clips.push_back(std::move(c));
+        session.clips.push_back(std::move(c));
+    }
+    return r.ok();
+}
+
+bool readSessionData(BinaryReader& r, size_t& budget, uint32_t version, ScriptSession& s)
+{
+    const auto paths = r.readBudgetedCount(budget, sizeof(std::string), 4, kMaxFiles);
+    s.audioPaths.reserve(paths);
+    for (uint32_t i = 0; i < paths; ++i) {
+        auto path = r.readString(budget);
+        if (!r.ok() || path.empty()) return false;
+        s.audioPaths.push_back(std::move(path)); // Keep offline files at their original indices.
     }
 
-    // Rebuild transcription results from clips
-    // Build a sourceFile→transcript map for O(clips + audioFiles) instead of O(clips × audioFiles)
-    if (session().transcriptionDone && !session().audioPaths.empty()) {
-        std::unordered_map<std::string, std::string> fileToTranscript;
-        fileToTranscript.reserve(session().audioPaths.size());
-        for (const auto& c : session().clips) {
-            if (!c.transcript.empty()) {
-                auto& t = fileToTranscript[c.sourceFile];
-                if (!t.empty()) t += ' ';
-                t += c.transcript;
-            }
-        }
-        session().allTranscriptionResults.resize(session().audioPaths.size());
-        for (size_t fi = 0; fi < session().audioPaths.size(); ++fi) {
-            if (!session().allTranscriptionResults[fi].segments.empty())
-                continue;
-            auto it = fileToTranscript.find(session().audioPaths[fi]);
-            if (it != fileToTranscript.end() && !it->second.empty()) {
-                TranscriptionSegment seg;
-                seg.text = it->second;
-                session().allTranscriptionResults[fi].segments.push_back(std::move(seg));
-            }
+    for (auto* flag : {&s.scriptLoaded, &s.audioImported, &s.transcriptionDone, &s.syncDone}) {
+        const auto value = r.readU8();
+        if (!r.ok() || value > 1) return false;
+        *flag = value != 0;
+    }
+    if (version >= 4) s.audioPath = r.readString(budget);
+    else if (!s.audioPaths.empty()) s.audioPath = s.audioPaths.back();
+    if (!readClips(r, budget, s)) return false;
+
+    if (version >= 4) {
+        const auto mappings = r.readBudgetedCount(budget,
+            sizeof(decltype(s.lineAudioFile)::value_type) + kNodeOverhead, 12);
+        for (uint32_t i = 0; i < mappings; ++i) {
+            const auto line = r.readI64();
+            auto path = r.readString(budget);
+            if (!r.ok() || line < INT_MIN || line > INT_MAX ||
+                !s.lineAudioFile.emplace(static_cast<int>(line), std::move(path)).second)
+                return false;
         }
     }
 
-    // Save the restored single session into the sessions map so that
-    // subsequent session-switching works correctly.
-    saveCurrentSession();
+    if (version >= 5) {
+        const auto files = r.readBudgetedCount(budget, sizeof(TranscriptionResult), 4, kMaxFiles);
+        if (!r.ok() || files != paths) return false;
+        s.allTranscriptionResults.resize(files);
+        for (uint32_t i = 0; i < files; ++i) {
+            const auto words = r.readBudgetedCount(budget, sizeof(WordSegment), version >= 6 ? 20 : 16);
+            if (!r.ok()) return false;
+            if (!words) continue;
+            if (budget < sizeof(TranscriptionSegment)) return false;
+            budget -= sizeof(TranscriptionSegment);
+            TranscriptionSegment seg;
+            seg.words.reserve(words);
+            for (uint32_t j = 0; j < words; ++j) {
+                WordSegment word;
+                word.start = r.readF64();
+                word.end = r.readF64();
+                if (version >= 6) word.word = r.readString(budget);
+                if (!r.ok() || !validRange(word.start, word.end)) return false;
+                seg.words.push_back(std::move(word));
+            }
+            seg.start = seg.words.front().start;
+            seg.end = seg.words.back().end;
+            s.allTranscriptionResults[i].segments.push_back(std::move(seg));
+        }
+    }
 
-    m_restoring = false;
+    if (version >= 7) {
+        const auto overrides = r.readBudgetedCount(budget,
+            sizeof(decltype(s.shotOverrides)::value_type) + kNodeOverhead, 8);
+        for (uint32_t i = 0; i < overrides; ++i) {
+            auto key = r.readString(budget);
+            auto shot = r.readString(budget);
+            if (!r.ok() || !s.shotOverrides.emplace(std::move(key), std::move(shot)).second)
+                return false;
+        }
+    }
 
-    spdlog::info("AudioSync::deserializeFromBlob (v{}): restored {} clips, {} audio paths",
-                 version, session().clips.size(), session().audioPaths.size());
+    if (version >= 8) {
+        const auto length = r.readU32();
+        auto block = r.readSubReader(length);
+        if (!r.ok() || !s.pipeline.read(block, budget) || !block.ok() || block.remaining())
+            return false;
+    }
+    return r.ok();
+}
 
-    // Refresh session list so restored display names appear
+// Reconstruct legacy text-only transcriptions without replacing saved word
+// timing. Charge each copy, including duplicate paths sharing a long text.
+bool rebuildTranscripts(ScriptSession& s, size_t& budget)
+{
+    if (!s.transcriptionDone || s.audioPaths.empty()) return true;
+    if (s.allTranscriptionResults.empty()) {
+        const auto bytes = s.audioPaths.size() * sizeof(TranscriptionResult);
+        if (bytes > budget) return false;
+        budget -= bytes;
+        s.allTranscriptionResults.resize(s.audioPaths.size());
+    }
+
+    std::unordered_map<std::string_view, std::string> transcripts;
+    for (const auto& c : s.clips) {
+        if (c.transcript.empty()) continue;
+        const auto bytes = sizeof(decltype(transcripts)::value_type) + kNodeOverhead + c.transcript.size() + 1;
+        if (bytes > budget) return false;
+        budget -= bytes;
+        auto& text = transcripts[c.sourceFile];
+        if (!text.empty()) text += ' ';
+        text += c.transcript;
+    }
+    for (size_t i = 0; i < s.audioPaths.size(); ++i) {
+        auto& segments = s.allTranscriptionResults[i].segments;
+        if (!segments.empty()) continue;
+        const auto it = transcripts.find(s.audioPaths[i]);
+        if (it == transcripts.end()) continue;
+        const auto bytes = sizeof(TranscriptionSegment) + it->second.size();
+        if (bytes > budget) return false;
+        budget -= bytes;
+        segments.emplace_back().text = it->second;
+    }
+    return true;
+}
+
+bool readSessions(BinaryReader& r, DecodedAudioSync& decoded, size_t& budget)
+{
+    const auto version = r.readU32();
+    if (!r.ok() || version == 0 || version > AUDIO_SYNC_BLOB_VERSION) return false;
+
+    if (version < 4) {
+        ScriptSession s;
+        s.sourceUrl = r.readString(budget);
+        if (version >= 2) s.displayName = r.readString(budget);
+        if (version >= 3) s.rawContent = r.readString(budget);
+        if (!r.ok() || !readSessionData(r, budget, version, s)) return false;
+        decoded.activeKey = s.sourceUrl.empty() ? "legacy-session" : s.sourceUrl;
+        decoded.sessions.emplace(decoded.activeKey, std::move(s));
+    } else {
+        const auto count = r.readBudgetedCount(budget,
+            sizeof(decltype(decoded.sessions)::value_type) + kNodeOverhead, 36, kMaxSessions);
+        decoded.activeKey = r.readString(budget);
+        if (!r.ok()) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            auto key = r.readString(budget);
+            if (!r.ok() || key.empty() || decoded.sessions.contains(key)) return false;
+            ScriptSession s;
+            s.displayName = r.readString(budget);
+            s.sourceUrl = r.readString(budget);
+            s.rawContent = r.readString(budget);
+            if (!r.ok() || !readSessionData(r, budget, version, s)) return false;
+            if (i == 0 && decoded.activeKey.empty()) decoded.activeKey = key;
+            decoded.sessions.emplace(std::move(key), std::move(s));
+        }
+        if (!decoded.activeKey.empty() && !decoded.sessions.contains(decoded.activeKey))
+            return false;
+    }
+    if (!r.ok() || r.remaining()) return false;
+    for (auto& [key, s] : decoded.sessions)
+        if (!rebuildTranscripts(s, budget)) return false;
+    return true;
+}
+
+// Old sessions can point at a local script instead of embedding text.
+// Missing files and URL-only sessions retain their clips and source for
+// relinking. An open must never start a later download into another session.
+bool prepareScript(ScriptSession& s, size_t& budget)
+{
+    const auto& source = s.rawContent.empty() ? s.sourceUrl : s.rawContent;
+    if (source.empty()) return true;
+    std::string localContent;
+    const std::string* content = &source;
+    if (source.size() < 500 && source.find('\n') == std::string::npos &&
+        (s.rawContent.empty() || s.sourceUrl == s.rawContent)) {
+        if (source.find("://") != std::string::npos) return true;
+        const QFileInfo info(QString::fromStdString(source));
+        if (info.isFile()) {
+            QFile file(info.filePath());
+            if (!file.open(QIODevice::ReadOnly)) return true;
+            const auto bytes = file.size();
+            if (bytes < 0 || bytes > BinaryReader::kMaxStringBytes ||
+                static_cast<size_t>(bytes) > budget) return false;
+            budget -= static_cast<size_t>(bytes);
+            const auto data = file.read(bytes);
+            if (data.size() != bytes) return true;
+            localContent = data.toStdString();
+            content = &localContent;
+        } else if (s.rawContent.empty() || info.isAbsolute()) {
+            return true;
+        }
+    }
+
+    auto parsed = Script::fromContent(*content);
+    if (!parsed.isEmpty())
+        s.script = std::make_unique<Script>(std::move(parsed));
+    return true;
+}
+
+std::unique_ptr<DecodedAudioSync> decodeSessions(const std::vector<uint8_t>& blob,
+                                                 bool prepareScripts)
+try {
+    auto decoded = std::make_unique<DecodedAudioSync>();
+    if (blob.empty()) return decoded;
+    if (blob.size() > kDecodeBudget) return {};
+    size_t budget = kDecodeBudget;
+    BinaryReader r(blob.data(), blob.size());
+    if (!readSessions(r, *decoded, budget)) return {};
+    for (auto it = decoded->sessions.begin(); it != decoded->sessions.end(); ++it) {
+        auto& entry = it->second;
+        if (it->first.starts_with(kRecordingKey) && entry.sourceUrl == kRecordingKey &&
+            !entry.scriptLoaded && entry.rawContent.empty()) {
+            decoded->scratch = std::move(entry);
+            decoded->scratch.sourceUrl.clear();
+            decoded->scratch.displayName.clear();
+            if (decoded->activeKey == it->first) decoded->activeKey.clear();
+            decoded->sessions.erase(it);
+            break;
+        }
+    }
+    if (prepareScripts) {
+        for (auto& [key, s] : decoded->sessions)
+            if (!prepareScript(s, budget)) return {};
+    }
+    return decoded;
+} catch (const std::exception& e) {
+    spdlog::warn("Could not prepare AudioSync sessions: {}", e.what());
+    return {};
+}
+
+} // namespace
+
+bool AudioSync::validateBlob(const std::vector<uint8_t>& blob)
+{
+    return decodeSessions(blob, false) != nullptr;
+}
+
+std::unique_ptr<DecodedAudioSync> AudioSync::decodeBlob(const std::vector<uint8_t>& blob)
+{
+    auto decoded = decodeSessions(blob, true);
+    if (decoded) {
+        for (auto& [key, s] : decoded->sessions) {
+            if (s.displayName.empty())
+                s.displayName = displayNameForScriptUrl(QString::fromStdString(key)).toStdString();
+        }
+    }
+    return decoded;
+}
+
+bool AudioSync::deserializeFromBlob(const std::vector<uint8_t>& blob)
+{
+    if (blob.empty()) return true;
+    auto decoded = decodeBlob(blob);
+    if (!decoded) return false;
+    installDecodedBlob(std::move(decoded));
+    return true;
+}
+
+void AudioSync::installDecodedBlob(std::unique_ptr<DecodedAudioSync> decoded)
+{
+    if (!decoded) return;
+    detachTranscriptionRun();
+    clearCurrentSession();
+    m_pendingSessionName.clear();
+    m_sessions->install(std::move(*decoded));
+    refreshBoundSession();
+}
+
+void AudioSync::refreshBoundSession()
+{
+    {
+        QScopedValueRollback<bool> restoring(m_restoring, true);
+        const auto& current = session();
+        m_lastScriptSource = QString::fromStdString(current.sourceUrl);
+        if (m_audioPathEdit)
+            m_audioPathEdit->setText(QString::fromStdString(current.audioPath));
+        if (!current.audioPaths.empty()) loadAudioSamples();
+        if (m_audioFileList) {
+            const QSignalBlocker blocker(m_audioFileList);
+            for (const auto& path : current.audioPaths)
+                addAudioFileListItem(QString::fromStdString(path));
+        }
+        if (m_audioStatus)
+            m_audioStatus->setText(current.audioPaths.empty() ? tr("No files imported")
+                : tr("%1 file(s)").arg(current.audioPaths.size()));
+    }
+
     populateScriptSessionList();
     updateWorkflowState();
+    populateScriptFilter();
     if (session().script) {
-        // Rebuild the Match-tab character filter list (see v4 path above).
-        populateScriptFilter();
+        if (m_scriptStatus)
+            m_scriptStatus->setText(tr("%1 lines, %2 characters")
+                .arg(session().script->lineCount()).arg(session().script->characters.size()));
         if (isVisible())
             populateCards();
         else
             m_cardsDirty = true;
+    } else {
+        populateLeftList();
     }
+    refreshTranscribeFileList();
     if (!session().clips.empty() && session().syncDone) showAudioSidePanel(3);
     emit voiceContextChanged();
 }

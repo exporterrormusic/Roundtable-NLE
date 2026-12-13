@@ -2,7 +2,7 @@
  * OmniShotDetector — AI-powered scene cut detection via OmniShotCut.
  *
  * Launches a Python subprocess to run OmniShotCut inference.
- * Uses a WorkerThread + std::system for the subprocess bridge
+ * Uses a WorkerThread and a Win32 job for the subprocess bridge
  * (no Qt dependency — safe to compile into roundtable_core).
  *
  * This is the sole scene-cut detector (it superseded the old SceneDetector).
@@ -66,12 +66,9 @@ public:
     [[nodiscard]] static bool isAvailable();
 
 private:
-    void workerFunc(std::filesystem::path mediaPath,
-                    int64_t startFrame, int64_t endFrame,
-                    float threshold,
-                    SceneDetectProgressFn onProgress,
-                    SceneDetectCompleteFn onComplete,
-                    SceneDetectErrorFn onError);
+    std::vector<DetectedCut> workerFunc(const std::filesystem::path& mediaPath,
+                                        int64_t startFrame, int64_t endFrame,
+                                        float threshold, const SceneDetectProgressFn& onProgress);
 
     WorkerThread      m_worker;
     std::atomic<bool> m_cancelled{false};

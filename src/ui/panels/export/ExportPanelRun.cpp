@@ -164,7 +164,7 @@ ExportJobConfig ExportPanel::buildJobConfig() const
 {
     ExportJobConfig cfg;
 
-    cfg.outputPath  = m_outputPath->text().toStdString();
+    cfg.outputPath  = utf8ToPath(m_outputPath->text().toStdString());
     cfg.outputWidth  = m_widthSpin->value();
     cfg.outputHeight = m_heightSpin->value();
     cfg.preserveAlpha = exportAlphaRequested();
@@ -221,6 +221,19 @@ ExportJobConfig ExportPanel::buildJobConfig() const
     const bool videoOn = videoEnabled();
     const bool audioOn = audioEnabled();
     cfg.includeAudio = audioOn;
+    if (videoOn && cfg.encoderConfig.codec == EncoderCodec::ImageSequence &&
+        !cfg.outputPath.empty()) {
+        // The existing file chooser supplies a video suffix. A sequence owns
+        // a new sibling folder and must never merge with earlier work.
+        auto name = QString::fromStdString(pathToUtf8(cfg.outputPath.filename()));
+        const QString ext = QFileInfo(name).suffix().toLower();
+        if (ext == "mp4" || ext == "mov" || ext == "mkv" || ext == "webm" ||
+            ext == "avi" || ext == "png")
+            name.chop(ext.size() + 1);
+        if (!name.endsWith(QStringLiteral("_frames"), Qt::CaseInsensitive))
+            name += QStringLiteral("_frames");
+        cfg.outputPath.replace_filename(utf8ToPath(name.toStdString()));
+    }
     if (!videoOn) {
         cfg.audioOnly = true;
         cfg.includeAudio = true;
@@ -259,8 +272,9 @@ ExportJobConfig ExportPanel::buildJobConfig() const
             cfg.audioConfig.startTime = 0.0;
         }
 
-        // Use out-point if set and > in-point, otherwise use full duration
-        if (outPt > 0 && outPt > inPt) {
+        // Leave a reversed or empty explicit range intact for the queue to
+        // reject. Only an unset out point means the end of the timeline.
+        if (outPt > 0) {
             double outSec = ticksToSeconds(outPt);
             cfg.endFrame = tickToEndFrameIndex(outPt, fpsNum, fpsDen);
             cfg.audioConfig.endTime = outSec;
@@ -328,14 +342,21 @@ bool ExportPanel::confirmExportOverwrite(const ExportJobConfig* additional)
 #ifdef Q_OS_WIN
         key = key.toCaseFolded();
 #endif
-        if (file.exists() || destinations.contains(key))
+        const bool sequence = !config.audioOnly &&
+            config.encoderConfig.codec == EncoderCodec::ImageSequence;
+        // Directories are never replaced. Let the queue report the collision
+        // through its normal job error path without asking to overwrite one.
+        if (!sequence && !file.isDir() && (file.exists() || destinations.contains(key)))
             conflicts.append(QDir::toNativeSeparators(path));
         destinations.insert(key);
     };
-    for (const auto& job : m_renderQueue->jobs())
-        if (job && job->status.load() == JobStatus::Queued)
-            check(job->config);
-    if (additional) check(*additional);
+    if (additional) {
+        check(*additional);
+    } else {
+        for (const auto& job : m_renderQueue->jobs())
+            if (job && job->status.load() == JobStatus::Queued)
+                check(job->config);
+    }
     conflicts.removeDuplicates();
     if (conflicts.isEmpty()) return true;
 
@@ -442,7 +463,7 @@ void ExportPanel::onStartExport()
 
     setJobRowState(jobId, JobRowState::Queued);
 
-    armQueueAndRun();
+    armQueueAndRun(jobId);
     emit exportStarted(jobId);
 }
 
@@ -492,7 +513,7 @@ bool ExportPanel::prepareExportRenderSession()
     return static_cast<bool>(m_exportRenderSession);
 }
 
-void ExportPanel::armQueueAndRun()
+void ExportPanel::armQueueAndRun(uint32_t onlyJobId)
 {
     ExportPreflightCallback preflightCallback = m_exportPreflightCallback;
     ExportResultCallback renderCallback = m_exportFrameCallback;
@@ -559,8 +580,7 @@ void ExportPanel::armQueueAndRun()
                 // only drop out of the running state when nothing is left.
                 // (The poll timer is the fallback finalizer for the race
                 // where the worker clears its running flag after this fires.)
-                const bool moreWork = m_renderQueue->pendingCount() > 0
-                                   || m_renderQueue->isRunning();
+                const bool moreWork = m_renderQueue->isRunning();
                 if (!moreWork) {
                     m_pollTimer->stop();
                     setRunningUiState(false);
@@ -569,7 +589,7 @@ void ExportPanel::armQueueAndRun()
                     for (const auto& j2 : m_renderQueue->jobs()) {
                         if (!j2) continue;
                         const auto st = j2->status.load();
-                        if (st == JobStatus::Running || st == JobStatus::Queued) {
+                        if (st == JobStatus::Running) {
                             m_activeJobId = j2->id;
                             break;
                         }
@@ -668,7 +688,7 @@ void ExportPanel::armQueueAndRun()
     // Production jobs are self-contained. Do not retain/pass the live timeline
     // as a fallback: it may be destroyed by a project switch while this queue
     // runs, and a missing snapshot must fail rather than read current state.
-    m_renderQueue->start(nullptr, m_compositor);
+    m_renderQueue->start(nullptr, m_compositor, onlyJobId);
 
     setRunningUiState(true);
     m_jobList->setVisible(true);

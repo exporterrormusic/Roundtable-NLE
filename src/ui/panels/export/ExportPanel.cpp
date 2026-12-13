@@ -5,6 +5,7 @@
 #include "ExportPanel.h"
 #include "ExportMiniTimeline.h"
 #include "PathUtils.h"
+#include "FrameTime.h"
 
 #include "Theme.h"
 #include "NotificationCenter.h"
@@ -133,12 +134,15 @@ void ExportPanel::setTimeline(Timeline* timeline)
     if (m_timeline)
         m_timeline->removeObserver(this);
 
+    if (timeline != m_timeline) m_rangeIn = m_rangeOut = -2;
     m_timeline = timeline;
 
     // Register as observer on new timeline so in/out point changes from
     // other panels (main timeline, Program Monitor) are reflected here.
-    if (m_timeline)
+    if (m_timeline) {
         m_timeline->addObserver(this);
+        onInOutChanged();
+    }
 
     spdlog::info("ExportPanel::setTimeline called, deferring refreshPreview");
 
@@ -166,10 +170,7 @@ void ExportPanel::setTimeline(Timeline* timeline)
     // Calling compositeFrame synchronously during setCurrentProject can
     // crash because GPU resources (VMA allocator / readback buffer) may
     // not be fully initialised when the timeline is wired to panels.
-    QTimer::singleShot(0, this, [this]() {
-        if (m_destroying.load(std::memory_order_acquire)) return;
-        refreshPreview();
-    });
+    schedulePreviewRefresh();
 }
 
 void ExportPanel::setPlaybackController(PlaybackController* controller)
@@ -212,7 +213,8 @@ void ExportPanel::setProject(Project* project)
                 // Fall back to a path inside the project's directory
                 std::filesystem::path projDir = project->filePath().parent_path();
                 if (!projDir.empty()) {
-                    QString defaultPath = QString::fromStdString(pathToUtf8(projDir / (seqName + ".mp4").toStdString()));
+                    QString defaultPath = QString::fromStdString(pathToUtf8(
+                        projDir / utf8ToPath((seqName + QStringLiteral(".mp4")).toStdString())));
                     m_outputPath->setText(defaultPath);
                 } else {
                     // No project path yet — just show a placeholder hint
@@ -315,12 +317,8 @@ void ExportPanel::applyInOutPointEdit(const std::string& description,
         } else {
             // setInPoint/setOutPoint accept -1 as "not set", so this also
             // covers the "only one of them is set" case.
-            if (in >= 0)
-                m_timeline->setInPoint(in);
-            else
-                m_timeline->clearInOutPoints();
-            if (out >= 0)
-                m_timeline->setOutPoint(out);
+            m_timeline->setInPoint(in);
+            m_timeline->setOutPoint(out);
         }
         if (m_rangeCombo)
             m_rangeCombo->setCurrentIndex(rangeIdx);
@@ -369,10 +367,7 @@ void ExportPanel::showEvent(QShowEvent* event)
     // Defer refreshPreview to the next event-loop iteration to avoid
     // triggering GPU composition + widget state changes synchronously
     // during a show event (which can happen during QDialog::exec event loops).
-    QTimer::singleShot(0, this, [this]() {
-        if (m_destroying.load(std::memory_order_acquire)) return;
-        refreshPreview();
-    });
+    schedulePreviewRefresh();
     // Grab keyboard focus so Space/Left/Right/I/O work immediately
     // without requiring the user to click in the panel first.
     setFocus(Qt::OtherFocusReason);
@@ -459,8 +454,19 @@ void ExportPanel::keyPressEvent(QKeyEvent* event)
     QWidget::keyPressEvent(event);
 }
 
+void ExportPanel::schedulePreviewRefresh()
+{
+    if (m_refreshPending) return;
+    m_refreshPending = true;
+    QTimer::singleShot(0, this, [this]() {
+        if (m_refreshPending && !m_destroying.load(std::memory_order_acquire))
+            refreshPreview();
+    });
+}
+
 void ExportPanel::refreshPreview()
 {
+    m_refreshPending = false;
     // Re-entrancy guard: prevent recursive paint cycles when refreshPreview
     // is triggered during paint event processing (e.g. during QDialog::exec).
     if (m_refreshing) {
@@ -485,23 +491,7 @@ void ExportPanel::refreshPreview()
     if (m_miniTimeline) {
         m_miniTimeline->setDuration(m_timeline->duration());
 
-            // Auto-select "In to Out" range when AT LEAST ONE in/out point is set,
-        // unless the user explicitly changed the range combo.
-        bool hasEitherInOut = (m_timeline->inPoint() >= 0 || m_timeline->outPoint() > 0);
-        if (hasEitherInOut && m_rangeCombo && m_rangeCombo->currentIndex() == 0) {
-            m_rangeCombo->setCurrentIndex(1); // "In to Out"
-        } else if (!hasEitherInOut && m_rangeCombo && m_rangeCombo->currentIndex() == 1) {
-            m_rangeCombo->setCurrentIndex(0); // "Entire Sequence"
-        }
-
-        // Always show in/out markers on the mini timeline bar,
-        // regardless of range combo — matching TIMELINE tab behaviour.
-        // Only clear markers when neither point is set.
-        if (hasEitherInOut) {
-            m_miniTimeline->setInOutRange(m_timeline->inPoint(), m_timeline->outPoint());
-        } else {
-            m_miniTimeline->setInOutRange(-1, -1);
-        }
+        onInOutChanged();
     }
 
     // Update info label text
@@ -509,7 +499,9 @@ void ExportPanel::refreshPreview()
         double durSec = ticksToSeconds(m_timeline->duration());
         int mins = static_cast<int>(durSec) / 60;
         int secs = static_cast<int>(durSec) % 60;
-        int frames = static_cast<int>((durSec - static_cast<int>(durSec)) * 30);
+        const auto grid = canonicalFrameRate(m_fpsCombo ? m_fpsCombo->currentData().toDouble() : 30.0);
+        const auto fraction = m_timeline->duration() % kTicksPerSecond;
+        const int frames = static_cast<int>(tickToFrameIndex(fraction, grid));
         QString infoText = QString("%1x%2  |  %3:%4:%5")
             .arg(m_widthSpin ? m_widthSpin->value() : 1920)
             .arg(m_heightSpin ? m_heightSpin->value() : 1080)
@@ -537,6 +529,10 @@ void ExportPanel::refreshPreview()
         m_previewInfoLabel->setText(infoText);
     }
 
+    if (!isVisible()) {
+        m_refreshing = false;
+        return;
+    }
     if (!m_previewCallback) {
         m_previewImageLabel->setText("No preview available");
         m_refreshing = false;
@@ -561,28 +557,8 @@ void ExportPanel::refreshPreview()
         m_miniTimeline->setPlayhead(previewTick);
     }
 
-    // Render at the actual output resolution for a crisp preview
-    uint32_t renderW = m_widthSpin  ? static_cast<uint32_t>(m_widthSpin->value())  : 1920;
-    uint32_t renderH = m_heightSpin ? static_cast<uint32_t>(m_heightSpin->value()) : 1080;
-
-    spdlog::info("ExportPanel::refreshPreview calling compositeFrame at tick={} res={}x{}",
-                 previewTick, renderW, renderH);
-    auto t0 = std::chrono::steady_clock::now();
-    auto frame = m_previewCallback(previewTick, renderW, renderH, true);
-    auto t1 = std::chrono::steady_clock::now();
-    auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-    spdlog::info("ExportPanel::compositeFrame took {} ms, frame={}", dt, (bool)frame);
-    if (frame && frame->ensurePixels() && frame->width > 0 && frame->height > 0) {
-        uint32_t stride = frame->stride > 0 ? frame->stride : frame->width * 4;
-        QImage img(frame->pixels.data(), static_cast<int>(frame->width),
-                   static_cast<int>(frame->height), static_cast<int>(stride),
-                   QImage::Format_ARGB32);
-        QPixmap pix = QPixmap::fromImage(img).scaled(
-            m_previewImageLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        m_previewImageLabel->setPixmap(pix);
-    } else {
+    if (!renderPreviewFrame(previewTick))
         m_previewImageLabel->setText("No clips at playhead");
-    }
 
     m_refreshing = false;
 }

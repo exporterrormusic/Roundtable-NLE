@@ -212,7 +212,7 @@ void CompositeService::doPrewarmPlaybackResources(int64_t tick, uint32_t outW, u
                 if (handle == 0)
                     continue;
 
-                const auto* mediaInfo = m_mediaPool->getInfo(handle);
+                const auto mediaInfo = m_mediaPool->getInfo(handle);
                 if (!mediaInfo)
                     continue;
 
@@ -220,7 +220,7 @@ void CompositeService::doPrewarmPlaybackResources(int64_t tick, uint32_t outW, u
                 // (VideoFrameMapping.h) — must agree exactly with the
                 // render path so the warmed frame is the rendered frame.
                 const auto mapped =
-                    mapTickToSourceFrame(*videoClip, tick, mediaInfo);
+                    mapTickToSourceFrame(*videoClip, tick, mediaInfo.get());
                 bool temporal =
                     videoClip->timeInterpolation() !=
                         TimeInterpolation::FrameSampling &&
@@ -233,7 +233,7 @@ void CompositeService::doPrewarmPlaybackResources(int64_t tick, uint32_t outW, u
                 // fast — no render has noted this clip yet).
                 if (const auto k = noteVideoClipRate(
                         *m_mediaPool, handle, *videoClip, tick, mapped,
-                        frameNum, temporal, mediaInfo)) {
+                        frameNum, temporal, mediaInfo.get())) {
                     frameNum = *k;
                     temporal = false;
                 }
@@ -568,11 +568,12 @@ void CompositeService::prewarmUpcomingShots(
                 continue;
             }
 
-            if (!m_mediaPool->isPathOpen(mp)) {
+            const auto file = utf8ToPath(mp);
+            if (!m_mediaPool->isPathOpen(file)) {
                 // This scan also runs on FrameProducer. Never synchronously
                 // open here: a cold decoder can consume several display frames.
                 // Retry the prefetch pass after the background open completes.
-                m_mediaPool->openAsync(mp);
+                m_mediaPool->openAsync(file);
                 ++openedThisScan;
                 m_prewarmedClipIds.erase(clip->id());
                 m_headWarmedClipIds.erase(clip->id());
@@ -586,29 +587,16 @@ void CompositeService::prewarmUpcomingShots(
                 if (it != m_openMediaHandles.end()) {
                     handle = it->second;
                 } else {
-                    handle = m_mediaPool->open(mp); // fast: already open
+                    handle = m_mediaPool->open(file); // fast: already open
                     if (handle != 0) m_openMediaHandles[mp] = handle;
                 }
             }
-            if (handle == 0) continue;
-
-            const auto* info = m_mediaPool->getInfo(handle);
-            if (!info) continue;
-
-            double fps = (info->fps > 0.0) ? info->fps : 24.0;
-            if (auto* vc = dynamic_cast<VideoClip*>(clip)) {
-                if (vc->sourceFps() > 0.0) fps = vc->sourceFps();
-            }
-
-            const double srcSecs = static_cast<double>(clip->sourceIn()) / static_cast<double>(kTicksPerSecond);
-            int64_t srcFrame = std::llround(srcSecs * fps);
-            if (info->frameCount > 1) {
-                if (isCharacter)
-                    srcFrame = ((srcFrame % info->frameCount) + info->frameCount) % info->frameCount;
-                else
-                    srcFrame = std::clamp(srcFrame, int64_t(0), info->frameCount - 1);
-            } else {
-                srcFrame = 0;
+            const auto info = handle ? m_mediaPool->getInfo(handle) : nullptr;
+            if (!info) {
+                // An async open or a live replacement can race this scan.
+                m_prewarmedClipIds.erase(clip->id());
+                m_headWarmedClipIds.erase(clip->id());
+                continue;
             }
 
             // Match the live composite path (CompositeServiceLayerBuild.cpp
@@ -627,13 +615,17 @@ void CompositeService::prewarmUpcomingShots(
             // Same rate hint the render path gives (CompositeServiceLayerBuild),
             // so the head of a sped-up clip prefetches only frames it shows
             // (and, very fast, is shown as a keyframe).
-            if (auto* vc = dynamic_cast<VideoClip*>(clip);
-                vc && !isCharacter && info->frameCount > 1) {
-                const auto m = mapTickToSourceFrame(*vc, clipIn, info);
-                if (const auto k = noteVideoClipRate(
-                        *m_mediaPool, handle, *vc, clipIn, m, srcFrame,
-                        /*temporal=*/false, info))
-                    srcFrame = *k;
+            int64_t srcFrame = 0;
+            if (auto* vc = dynamic_cast<VideoClip*>(clip); vc && info->frameCount > 1) {
+                const auto m = mapTickToSourceFrame(*vc, clipIn, info.get());
+                const bool temporal = vc->timeInterpolation() != TimeInterpolation::FrameSampling &&
+                    m.blendPhase > 0.000001 && m.lowerFrame != m.upperFrame;
+                srcFrame = temporal ? m.lowerFrame : m.frame;
+                if (!isCharacter) {
+                    if (const auto k = noteVideoClipRate(
+                            *m_mediaPool, handle, *vc, clipIn, m, srcFrame, temporal, info.get()))
+                        srcFrame = *k;
+                }
             }
             m_mediaPool->schedulePrefetch(handle, srcFrame,
                                           /*count=*/30, /*urgent=*/true, warmTier);

@@ -4,14 +4,17 @@
 
 #include "panels/timeline/TimelinePanel.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 #include "timeline/Track.h"
 #include "panels/timeline/TimelinePanelInternal.h"
 
 #include "spdlog/spdlog.h"
 
 #include <QPainter>
+#include <QPainterPath>
 #include <QMouseEvent>
 #include <QContextMenuEvent>
+#include <QCursor>
 #include <QMenu>
 #include <QInputDialog>
 #include <QLineEdit>
@@ -24,6 +27,98 @@
 
 namespace rt {
 
+namespace {
+
+// Keep the controls in the same rectangles used by click and tooltip handling.
+void paintCompactControls(QPainter& p, const Track& track, QRect target,
+                          QRect lock, QRect mute, QRect solo, QRect sync)
+{
+    const auto& c = WorkspaceTheme::colors(true);
+    const bool targeted = track.isTargeted();
+    const auto iconColor = QColor::fromRgb(0xc9c9c9);
+    // Leave a quiet hit cue for the edge target, omitting a second blue bar.
+    const auto patch = track.color() ? QColor::fromRgba(track.color()) : QColor::fromRgb(0x363636);
+    p.fillRect(target.adjusted(3, 7, -4, -7), patch);
+
+    // The name remains the drag/rename surface. Keep user-entered track
+    // names, including labels other than the usual V1, A1, etc.
+    QFont font(QStringLiteral("Segoe UI"));
+    font.setPixelSize(12);
+    font.setWeight(QFont::Normal);
+    p.setFont(font);
+    const QRect nameSpace(lock.right() + 2, lock.top(),
+                          sync.left() - lock.right() - 3, lock.height());
+    if (nameSpace.width() > 8) {
+        const auto name = QString::fromStdString(track.name());
+        const auto label = p.fontMetrics().elidedText(name, Qt::ElideRight, nameSpace.width() - 6);
+        QRect chip(0, 0, qMin(nameSpace.width(), qMax(28, p.fontMetrics().horizontalAdvance(label) + 8)),
+                   qMin(21, nameSpace.height()));
+        chip.moveCenter(nameSpace.center());
+        p.setPen(Qt::NoPen);
+        p.setBrush(targeted ? QColor::fromRgb(0x0060bd) : QColor::fromRgb(0x303030));
+        p.drawRoundedRect(chip, 1, 1);
+        p.setPen(targeted ? c.textBright : c.text);
+        p.drawText(chip, Qt::AlignCenter, label);
+    }
+
+    auto beginIcon = [&](QRect button, QColor ink, QColor fill = {}) {
+        p.save();
+        if (fill.isValid()) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(fill);
+            p.drawRoundedRect(button.adjusted(1, 1, -1, -1), 3, 3);
+        }
+        p.translate(QRectF(button).center());
+        p.setPen(QPen(ink, 1.15, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+    };
+
+    beginIcon(lock, track.isLocked() ? c.textBright : iconColor,
+              track.isLocked() ? QColor::fromRgb(0x983d40) : QColor{});
+    p.drawRoundedRect(QRectF(-4.5, -1, 9, 7), 1, 1);
+    QPainterPath shackle;
+    shackle.moveTo(-3, -1);
+    shackle.lineTo(-3, -3);
+    shackle.cubicTo(-3, -7.5, 3, -7.5, 3, -3);
+    if (track.isLocked()) shackle.lineTo(3, -1);
+    p.drawPath(shackle);
+    p.drawLine(QPointF(0, 1.5), QPointF(0, 3));
+    p.restore();
+
+    beginIcon(sync, track.isSyncLocked() ? iconColor : c.textSecondary);
+    for (int i = 0; i < 2; ++i) {
+        p.drawLine(QPointF(-5, -3), QPointF(5, -3));
+        p.drawLine(QPointF(2.5, -5.5), QPointF(5, -3));
+        p.drawLine(QPointF(2.5, -0.5), QPointF(5, -3));
+        p.rotate(180);
+    }
+    if (!track.isSyncLocked()) p.drawLine(QPointF(-6, 6), QPointF(6, -6));
+    p.restore();
+
+    const bool video = track.type() == TrackType::Video;
+    beginIcon(mute, track.isMuted() ? c.textBright : iconColor,
+              track.isMuted() ? QColor::fromRgb(0x99581a) : QColor{});
+    const QRect centered(-10, -10, 20, 20);
+    if (video) {
+        QPainterPath eye;
+        eye.moveTo(-7, 0);
+        eye.cubicTo(-3, -6, 3, -6, 7, 0);
+        eye.cubicTo(3, 6, -3, 6, -7, 0);
+        p.drawPath(eye);
+        p.drawEllipse(QPointF(0, 0), 2, 2);
+        if (track.isMuted()) p.drawLine(QPointF(-6, 6), QPointF(6, -6));
+    } else {
+        p.drawText(centered, Qt::AlignCenter, QStringLiteral("M"));
+    }
+    p.restore();
+    beginIcon(solo, track.isSoloed() ? c.textBright : iconColor,
+              track.isSoloed() ? QColor::fromRgb(0x26704a) : QColor{});
+    p.drawText(centered, Qt::AlignCenter, QStringLiteral("S"));
+    p.restore();
+}
+
+} // namespace
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  TrackHeader
 // ═════════════════════════════════════════════════════════════════════════════
@@ -31,6 +126,7 @@ namespace rt {
 TrackHeader::TrackHeader(QWidget* parent)
     : QWidget(parent)
 {
+    setCursor(Qt::ArrowCursor);
 }
 
 TrackHeader::~TrackHeader()
@@ -76,7 +172,8 @@ void TrackHeader::paintEvent(QPaintEvent* event)
     int w = width();
     int h = height();
 
-    const auto& tc = Theme::colors();
+    const bool dual = WorkspaceTheme::enabled(this);
+    const auto& tc = WorkspaceTheme::colors(dual);
 
     // ── Divider: flat near-black bar, no label ────────────────────────
     // Dividers are pure visual separators — no labels, ever. Even if a
@@ -102,6 +199,7 @@ void TrackHeader::paintEvent(QPaintEvent* event)
     // Background
     QColor bg = (m_track->type() == TrackType::Video)
                     ? tc.trackBg : tc.trackBgAlt;
+    if (dual) bg = QColor::fromRgb(0x1e1e1e);
     if (m_track->isCaptionTrack()) {
         const QColor a = tc.accent;  // match the content-area caption tint
         bg = QColor((bg.red()   * 65 + a.red()   * 35) / 100,
@@ -111,7 +209,7 @@ void TrackHeader::paintEvent(QPaintEvent* event)
     painter.fillRect(rect(), bg);
 
     // Right border
-    painter.setPen(tc.trackDivider);
+    painter.setPen(dual ? QColor::fromRgb(0x303030) : tc.trackDivider);
     painter.drawLine(w - 1, 0, w - 1, h);
 
     // Bottom border — thick accent under the caption track to set it apart.
@@ -119,6 +217,13 @@ void TrackHeader::paintEvent(QPaintEvent* event)
         painter.setPen(QPen(tc.accent, 2));
     painter.drawLine(0, h - 1, w, h - 1);
     painter.setPen(tc.trackDivider);
+
+    if (dual) {
+        paintCompactControls(painter, *m_track, targetButtonRect(), lockButtonRect(),
+                             muteButtonRect(), soloButtonRect(), syncLockButtonRect());
+        --s_paintDepth;
+        return;
+    }
 
     // Targeting indicator (left edge patch)
     {
@@ -184,6 +289,34 @@ void TrackHeader::paintEvent(QPaintEvent* event)
 
 bool TrackHeader::event(QEvent* e)
 {
+    // Keep the grip/reorder cursor throughout a grab, including when it
+    // leaves the row. Re-evaluate the release point before a reorder can
+    // replace this header. Hit priority matches mousePressEvent below.
+    const bool released = e->type() == QEvent::MouseButtonRelease &&
+                          static_cast<QMouseEvent*>(e)->button() == Qt::LeftButton;
+    const bool hovering = !m_resizeDragging && !m_reorderActive;
+    if (released || (hovering && (e->type() == QEvent::Enter || e->type() == QEvent::MouseMove ||
+                                  e->type() == QEvent::MouseButtonPress))) {
+        const auto pos = static_cast<QSinglePointEvent*>(e)->position().toPoint();
+        auto shape = Qt::ArrowCursor;
+        if (m_track && rect().contains(pos)) {
+            if (m_track->isDivider()) {
+                if (!m_track->isPermanentDivider()) shape = Qt::OpenHandCursor;
+            } else if (pos.y() >= height() - kResizeGripHeight) {
+                shape = Qt::SplitVCursor;
+            } else if (targetButtonRect().contains(pos) || lockButtonRect().contains(pos) ||
+                       muteButtonRect().contains(pos) || soloButtonRect().contains(pos) ||
+                       syncLockButtonRect().contains(pos)) {
+                shape = Qt::PointingHandCursor;
+            } else if (!m_track->isCaptionTrack()) {
+                shape = Qt::OpenHandCursor;
+            }
+        }
+        if (cursor().shape() != shape) setCursor(shape);
+    } else if (hovering && e->type() == QEvent::Leave) {
+        setCursor(Qt::ArrowCursor);
+    }
+
     if (e->type() == QEvent::ToolTip && m_track) {
         auto* he = static_cast<QHelpEvent*>(e);
         QPoint pos = he->pos();
@@ -315,25 +448,12 @@ void TrackHeader::mouseMoveEvent(QMouseEvent* event)
             return;
         }
     }
-
-    // Show resize cursor when hovering near bottom edge
-    QPoint pos = event->pos();
-    if (!m_track || !m_track->isDivider()) {
-        if (pos.y() >= height() - kResizeGripHeight) {
-            setCursor(Qt::SplitVCursor);
-        } else {
-            setCursor(Qt::ArrowCursor);
-        }
-    } else {
-        setCursor(Qt::OpenHandCursor);
-    }
 }
 
 void TrackHeader::mouseReleaseEvent(QMouseEvent* event)
 {
     if (m_resizeDragging && event->button() == Qt::LeftButton) {
         m_resizeDragging = false;
-        setCursor(Qt::ArrowCursor);
         event->accept();
         return;
     }
@@ -343,7 +463,6 @@ void TrackHeader::mouseReleaseEvent(QMouseEvent* event)
         QPoint gp = event->globalPosition().toPoint();
         m_reorderPressed = false;
         m_reorderActive = false;
-        setCursor(Qt::ArrowCursor);
         if (wasActive) {
             emit reorderDragFinished(m_trackIndex, gp, true);
             event->accept();
@@ -514,6 +633,16 @@ int TrackHeader::contentYOffset() const
 // When track is short, buttons sit beside the label instead of below.
 QRect TrackHeader::buttonRect(int index) const
 {
+    if (WorkspaceTheme::enabled(this)) {
+        // Lock | track name | sync lock | mute/visibility | solo.
+        // Leave the existing edge patch and lower resize grip unobstructed.
+        const int side = width() >= 180 ? 25 : 22;
+        const int bh = qBound(1, height() - kResizeGripHeight, 25);
+        const int x[] = {11, width() - 2 * side - 3, width() - side - 3,
+                         width() - 3 * side - 3};
+        const int y = qMax(0, qMin((height() - bh) / 2, height() - kResizeGripHeight - bh));
+        return QRect(x[index], y, side, bh);
+    }
     static constexpr int bw = 26;
     static constexpr int bh = 20;
     static constexpr int gapX = 3;

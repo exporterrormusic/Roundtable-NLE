@@ -166,6 +166,7 @@ void AudioSync::populateCards()
         }
         populateLeftList();
         updateSmartBar();
+        if (m_rightScrollContent) m_rightScrollContent->setUpdatesEnabled(true);
         if (rightSB) rightSB->blockSignals(false);
         return;
     }
@@ -441,7 +442,7 @@ int AudioSync::builtCardCount() const noexcept
 
 void AudioSync::setClipsForTesting(std::vector<SyncClip> clips)
 {
-    session().clips = std::move(clips);
+    editSession().clips = std::move(clips);
     populateCards();
 }
 
@@ -674,10 +675,10 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                     m_preTrimMatchState = session().clips[clipIdx].matchState;
                     m_trimDebounceClipIdx = clipIdx;
                 }
-                session().clips[clipIdx].start = inPt;
-                session().clips[clipIdx].end   = outPt;
+                editSession().clips[clipIdx].start = inPt;
+                editSession().clips[clipIdx].end   = outPt;
                 if (session().clips[clipIdx].matchState == 2)
-                    session().clips[clipIdx].matchState = 1;
+                    editSession().clips[clipIdx].matchState = 1;
                 if (waveform->isPlayheadVisible()) {
                     double ph = waveform->playhead();
                     if (ph < inPt) waveform->setPlayhead(inPt);
@@ -752,18 +753,18 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                 } else {
                     oldStart = session().clips[clipIdx].start;
                     oldMS    = session().clips[clipIdx].matchState;
-                    session().clips[clipIdx].start = t;
+                    editSession().clips[clipIdx].start = t;
                     if (session().clips[clipIdx].matchState == 2)
-                        session().clips[clipIdx].matchState = 1;
+                        editSession().clips[clipIdx].matchState = 1;
                 }
                 int newMS = session().clips[clipIdx].matchState;
                 if (m_commandStack) {
-                    m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
+                    m_commandStack->pushWithoutExecute(clipCommand(
                         "Set in point",
                         [this, clipIdx, t, newMS]() {
                             if (clipIdx < session().clips.size()) {
-                                session().clips[clipIdx].start = t;
-                                session().clips[clipIdx].matchState = newMS;
+                                editSession().clips[clipIdx].start = t;
+                                editSession().clips[clipIdx].matchState = newMS;
                                 if (auto* wf = waveformForClip(static_cast<int>(clipIdx)))
                                     wf->setTrimRange(t, session().clips[clipIdx].end);
                                 refreshLeftListStates();
@@ -773,8 +774,8 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                         },
                         [this, clipIdx, oldStart, oldMS]() {
                             if (clipIdx < session().clips.size()) {
-                                session().clips[clipIdx].start = oldStart;
-                                session().clips[clipIdx].matchState = oldMS;
+                                editSession().clips[clipIdx].start = oldStart;
+                                editSession().clips[clipIdx].matchState = oldMS;
                                 if (auto* wf = waveformForClip(static_cast<int>(clipIdx)))
                                     wf->setTrimRange(oldStart, session().clips[clipIdx].end);
                                 refreshLeftListStates();
@@ -808,18 +809,18 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                 } else {
                     oldEnd = session().clips[clipIdx].end;
                     oldMS  = session().clips[clipIdx].matchState;
-                    session().clips[clipIdx].end = t;
+                    editSession().clips[clipIdx].end = t;
                     if (session().clips[clipIdx].matchState == 2)
-                        session().clips[clipIdx].matchState = 1;
+                        editSession().clips[clipIdx].matchState = 1;
                 }
                 int newMS = session().clips[clipIdx].matchState;
                 if (m_commandStack) {
-                    m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
+                    m_commandStack->pushWithoutExecute(clipCommand(
                         "Set out point",
                         [this, clipIdx, t, newMS]() {
                             if (clipIdx < session().clips.size()) {
-                                session().clips[clipIdx].end = t;
-                                session().clips[clipIdx].matchState = newMS;
+                                editSession().clips[clipIdx].end = t;
+                                editSession().clips[clipIdx].matchState = newMS;
                                 if (auto* wf = waveformForClip(static_cast<int>(clipIdx)))
                                     wf->setTrimRange(session().clips[clipIdx].start, t);
                                 refreshLeftListStates();
@@ -829,8 +830,8 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                         },
                         [this, clipIdx, oldEnd, oldMS]() {
                             if (clipIdx < session().clips.size()) {
-                                session().clips[clipIdx].end = oldEnd;
-                                session().clips[clipIdx].matchState = oldMS;
+                                editSession().clips[clipIdx].end = oldEnd;
+                                editSession().clips[clipIdx].matchState = oldMS;
                                 if (auto* wf = waveformForClip(static_cast<int>(clipIdx)))
                                     wf->setTrimRange(session().clips[clipIdx].start, oldEnd);
                                 refreshLeftListStates();
@@ -853,17 +854,17 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                 this, [this, clipIdx](double s, double e) {
             if (clipIdx < session().clips.size()) {
                 int oldMS = session().clips[clipIdx].matchState;
-                session().clips[clipIdx].deletedRegions.emplace_back(s, e);
+                editSession().clips[clipIdx].deletedRegions.emplace_back(s, e);
                 if (session().clips[clipIdx].matchState == 2)
-                    session().clips[clipIdx].matchState = 1;
+                    editSession().clips[clipIdx].matchState = 1;
                 int newMS = session().clips[clipIdx].matchState;
                 if (m_commandStack) {
-                    m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
+                    m_commandStack->pushWithoutExecute(clipCommand(
                         "Delete audio region",
                         [this, clipIdx, s, e, newMS]() {
                             if (clipIdx < session().clips.size()) {
-                                session().clips[clipIdx].deletedRegions.emplace_back(s, e);
-                                session().clips[clipIdx].matchState = newMS;
+                                editSession().clips[clipIdx].deletedRegions.emplace_back(s, e);
+                                editSession().clips[clipIdx].matchState = newMS;
                                 if (auto* wf = waveformForClip(static_cast<int>(clipIdx)))
                                     wf->setDeletedRegions(session().clips[clipIdx].deletedRegions);
                                 refreshLeftListStates();
@@ -873,8 +874,8 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                         },
                         [this, clipIdx, oldMS]() {
                             if (clipIdx < session().clips.size() && !session().clips[clipIdx].deletedRegions.empty()) {
-                                session().clips[clipIdx].deletedRegions.pop_back();
-                                session().clips[clipIdx].matchState = oldMS;
+                                editSession().clips[clipIdx].deletedRegions.pop_back();
+                                editSession().clips[clipIdx].matchState = oldMS;
                                 if (auto* wf = waveformForClip(static_cast<int>(clipIdx)))
                                     wf->setDeletedRegions(session().clips[clipIdx].deletedRegions);
                                 refreshLeftListStates();
@@ -891,9 +892,9 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
             if (clipIdx < session().clips.size()) {
                 auto oldRegions = session().clips[clipIdx].deletedRegions;
                 int oldMS = session().clips[clipIdx].matchState;
-                session().clips[clipIdx].deletedRegions = waveform->deletedRegions();
+                editSession().clips[clipIdx].deletedRegions = waveform->deletedRegions();
                 if (session().clips[clipIdx].matchState == 2)
-                    session().clips[clipIdx].matchState = 1;
+                    editSession().clips[clipIdx].matchState = 1;
                 int newMS = session().clips[clipIdx].matchState;
                 if (m_playingClipIdx == static_cast<int>(clipIdx))
                     playClip(clipIdx);
@@ -902,12 +903,12 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                 updateSmartBar();
                 if (m_commandStack) {
                     auto newRegions = session().clips[clipIdx].deletedRegions;
-                    m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
+                    m_commandStack->pushWithoutExecute(clipCommand(
                         "Edit deleted regions",
                         [this, clipIdx, newRegions, newMS]() {
                             if (clipIdx < session().clips.size()) {
-                                session().clips[clipIdx].deletedRegions = newRegions;
-                                session().clips[clipIdx].matchState = newMS;
+                                editSession().clips[clipIdx].deletedRegions = newRegions;
+                                editSession().clips[clipIdx].matchState = newMS;
                                 if (auto* wf = waveformForClip(static_cast<int>(clipIdx)))
                                     wf->setDeletedRegions(newRegions);
                                 refreshLeftListStates();
@@ -917,8 +918,8 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                         },
                         [this, clipIdx, oldRegions, oldMS]() {
                             if (clipIdx < session().clips.size()) {
-                                session().clips[clipIdx].deletedRegions = oldRegions;
-                                session().clips[clipIdx].matchState = oldMS;
+                                editSession().clips[clipIdx].deletedRegions = oldRegions;
+                                editSession().clips[clipIdx].matchState = oldMS;
                                 if (auto* wf = waveformForClip(static_cast<int>(clipIdx)))
                                     wf->setDeletedRegions(oldRegions);
                                 refreshLeftListStates();
@@ -1037,16 +1038,16 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                 auto apply = [this, clipIdx, demoted](int ms) {
                     if (m_destroying.load(std::memory_order_acquire)) return;
                     if (clipIdx >= session().clips.size()) return;
-                    session().clips[clipIdx].matchState = ms;
+                    editSession().clips[clipIdx].matchState = ms;
                     for (size_t d : demoted)
-                        if (d < session().clips.size()) session().clips[d].matchState = (ms == 2) ? 1 : 2;
+                        if (d < editSession().clips.size()) editSession().clips[d].matchState = (ms == 2) ? 1 : 2;
                     updateCardMatchStyle(clipIdx);
                     refreshLeftListStates();
                     updateWorkflowState();
                     emit voiceContextChanged();
                 };
                 if (m_commandStack) {
-                    m_commandStack->execute(std::make_unique<LambdaCommand>(
+                    m_commandStack->execute(clipCommand(
                         newMS == 2 ? "Confirm audio match"
                                    : "Unconfirm audio match",
                         [apply, newMS]() { apply(newMS); },
@@ -1116,16 +1117,16 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
             auto apply = [this, clipIdx, rejectLine](const Snap& s) {
                 if (m_destroying.load(std::memory_order_acquire)) return;
                 if (clipIdx >= session().clips.size()) return;
-                session().clips[clipIdx].matchState       = s.matchState;
-                session().clips[clipIdx].scriptLineNumber = s.scriptLineNumber;
-                session().clips[clipIdx].scriptSegment    = s.scriptSegment;
-                session().clips[clipIdx].confidence       = s.confidence;
+                editSession().clips[clipIdx].matchState       = s.matchState;
+                editSession().clips[clipIdx].scriptLineNumber = s.scriptLineNumber;
+                editSession().clips[clipIdx].scriptSegment    = s.scriptSegment;
+                editSession().clips[clipIdx].confidence       = s.confidence;
                 // Only that line's card changes. Deferred so the clicked
                 // widget isn't deleted during its own signal.
                 scheduleCardRebuild({rejectLine});
             };
             if (m_commandStack) {
-                m_commandStack->execute(std::make_unique<LambdaCommand>(
+                m_commandStack->execute(clipCommand(
                     "Reject audio match",
                     [apply, newSnap]() { apply(newSnap); },
                     [apply, oldSnap]() { apply(oldSnap); }));
@@ -1217,17 +1218,17 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                 if (m_destroying.load(std::memory_order_acquire)) return;
                 for (const auto& s : snaps) {
                     if (s.idx >= session().clips.size()) continue;
-                    session().clips[s.idx].matchState       = s.matchState;
-                    session().clips[s.idx].scriptLineNumber = s.scriptLineNumber;
-                    session().clips[s.idx].character        = s.character;
-                    session().clips[s.idx].scriptSegment    = s.scriptSegment;
-                    session().clips[s.idx].confidence       = s.confidence;
+                    editSession().clips[s.idx].matchState       = s.matchState;
+                    editSession().clips[s.idx].scriptLineNumber = s.scriptLineNumber;
+                    editSession().clips[s.idx].character        = s.character;
+                    editSession().clips[s.idx].scriptSegment    = s.scriptSegment;
+                    editSession().clips[s.idx].confidence       = s.confidence;
                 }
                 // Deferred so the combo isn't deleted during its own signal
                 scheduleCardRebuild(affectedLines);
             };
             if (m_commandStack) {
-                m_commandStack->execute(std::make_unique<LambdaCommand>(
+                m_commandStack->execute(clipCommand(
                     "Reassign audio match",
                     [applySnaps, after]() { applySnaps(after); },
                     [applySnaps, before]() { applySnaps(before); }));
@@ -1287,11 +1288,11 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
             connect(audioFileCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
                     this, [this, lineNum](int idx) {
                 if (idx <= 0) {
-                    session().lineAudioFile.erase(lineNum);
+                    editSession().lineAudioFile.erase(lineNum);
                 } else {
                     auto* combo = qobject_cast<QComboBox*>(sender());
                     if (combo) {
-                        session().lineAudioFile[lineNum] = combo->itemData(idx).toString().toStdString();
+                        editSession().lineAudioFile[lineNum] = combo->itemData(idx).toString().toStdString();
                     }
                 }
             });
@@ -1399,17 +1400,17 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                 if (m_destroying.load(std::memory_order_acquire)) return;
                 for (const auto& s : snaps) {
                     if (s.idx >= session().clips.size()) continue;
-                    session().clips[s.idx].matchState       = s.matchState;
-                    session().clips[s.idx].scriptLineNumber = s.scriptLineNumber;
-                    session().clips[s.idx].character        = s.character;
-                    session().clips[s.idx].scriptSegment    = s.scriptSegment;
-                    session().clips[s.idx].confidence       = s.confidence;
+                    editSession().clips[s.idx].matchState       = s.matchState;
+                    editSession().clips[s.idx].scriptLineNumber = s.scriptLineNumber;
+                    editSession().clips[s.idx].character        = s.character;
+                    editSession().clips[s.idx].scriptSegment    = s.scriptSegment;
+                    editSession().clips[s.idx].confidence       = s.confidence;
                 }
                 // Deferred so the combo isn't deleted during its own signal
                 scheduleCardRebuild(affectedLines);
             };
             if (m_commandStack) {
-                m_commandStack->execute(std::make_unique<LambdaCommand>(
+                m_commandStack->execute(clipCommand(
                     "Assign audio clip to script line",
                     [applySnaps, after]() { applySnaps(after); },
                     [applySnaps, before]() { applySnaps(before); }));

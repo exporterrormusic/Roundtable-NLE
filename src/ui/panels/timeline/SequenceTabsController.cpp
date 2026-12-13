@@ -159,6 +159,8 @@ void SequenceTabsController::open(size_t index)
 {
     Project* project = m_cfg.project();
     if (!project || index >= project->sequenceCount()) return;
+    const auto& saved = project->openSequenceIndices();
+    m_openSequenceTabs = std::set<size_t>(saved.begin(), saved.end());
     m_openSequenceTabs.insert(index);
     syncToProject();
 }
@@ -177,22 +179,16 @@ void SequenceTabsController::refresh()
     if (!m_tabBar || !project) return;
     m_cfg.sequencesChanged();
 
-    // Drop stale entries — indices that no longer exist because their
-    // sequence was removed. Without this, the next sequence created at
-    // a freed index inherits the "open" flag from its predecessor and
-    // gets a tab automatically (user-reported bug after delete+duplicate).
-    for (auto it = m_openSequenceTabs.begin(); it != m_openSequenceTabs.end(); ) {
-        if (*it >= project->sequenceCount())
-            it = m_openSequenceTabs.erase(it);
-        else
-            ++it;
-    }
-
-    // Defensive fallback for a new/legacy project with no usable saved state.
+    // Project already remapped the old indices. Pruning the old set would
+    // reopen the wrong sibling and overwrite the tab state restored by undo.
+    const auto& saved = project->openSequenceIndices();
+    m_openSequenceTabs = std::set<size_t>(saved.begin(), saved.end());
     if (m_openSequenceTabs.empty()) {
         for (size_t i = 0; i < project->sequenceCount(); ++i)
             m_openSequenceTabs.insert(i);
     }
+    if (project->activeSequenceIndex() < project->sequenceCount())
+        m_openSequenceTabs.insert(project->activeSequenceIndex());
 
     // Compute the desired tab→sequence list from the open set.
     std::vector<size_t> desired;
@@ -207,14 +203,7 @@ void SequenceTabsController::refresh()
     if (shownSorted == desired)
         desired = m_tabToSeq;
 
-    // Resolve the active sequence (may have been closed → fall back to first open).
-    size_t activeIdx = project->activeSequenceIndex();
-    if (m_openSequenceTabs.find(activeIdx) == m_openSequenceTabs.end()) {
-        if (!m_openSequenceTabs.empty()) {
-            activeIdx = *m_openSequenceTabs.begin();
-            project->setActiveSequence(activeIdx);
-        }
-    }
+    const size_t activeIdx = project->activeSequenceIndex();
 
     // Keep the model in sync with tab open/close actions. ProjectSerializer
     // persists this state, and Project marks a genuine change dirty so a

@@ -180,22 +180,17 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
     const double endPaddingSec   = std::max(0.0, endPadSec);
 
     // Require word timestamps on at least one file (else nothing to align with).
-    size_t totalWords = 0, validTimed = 0, emptyText = 0;
-    std::string sample;
-    for (const auto& res : transcriptions)
-        for (const auto& seg : res.segments)
+    bool hasTimedWord = false;
+    for (const auto& res : transcriptions) {
+        for (const auto& seg : res.segments) {
             for (const auto& wd : seg.words) {
-                ++totalWords;
-                if (wd.end > wd.start) ++validTimed;
-                if (wd.word.empty())   ++emptyText;
-                if (sample.empty() && !wd.word.empty())
-                    sample = "'" + wd.word + "' [" + std::to_string(wd.start)
-                           + "," + std::to_string(wd.end) + "]";
+                if (wd.end > wd.start) { hasTimedWord = true; break; }
             }
-    spdlog::warn("[ALIGN] {} result(s), {} words (validTimed={}, emptyText={}), sample={}, {} clips, {} paths",
-                 transcriptions.size(), totalWords, validTimed, emptyText,
-                 sample, clips.size(), audioPaths.size());
-    if (validTimed == 0) {
+            if (hasTimedWord) break;
+        }
+        if (hasTimedWord) break;
+    }
+    if (!hasTimedWord) {
         spdlog::warn("[ALIGN] no VALID word timestamps → cannot align, falling back");
         return false;
     }
@@ -244,11 +239,6 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
             vec.push_back({ std::move(w), line.lineNumber });
     }
 
-    {
-        std::string chars;
-        for (const auto& [k, v] : scriptByChar) chars += k + "(" + std::to_string(v.size()) + "w) ";
-        spdlog::warn("[ALIGN] script characters: {}", chars);
-    }
 
     std::unordered_set<std::string> alignedFiles;
 
@@ -270,8 +260,6 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
         const std::string charName = extractCharacterName(file);
         auto sit = scriptByChar.find(normChar(charName));
         const bool charMatched = (sit != scriptByChar.end() && !sit->second.empty());
-        spdlog::warn("[ALIGN] file#{} char='{}' (norm='{}') fileWords={} scriptMatch={}",
-                     fi, charName, normChar(charName), W.size(), charMatched);
         if (!charMatched) continue;
         const std::vector<SWord>& S = sit->second;
 
@@ -280,22 +268,25 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
         if (static_cast<long long>(n) * m > 6'000'000LL) continue;   // guard pathological sizes
 
         // Needleman-Wunsch (match +2 / mismatch -1 / gap -1).  Full traceback
-        // byte matrix; two rolling score rows.  dir: 0=diag, 1=up (W-only word),
+        // packed two-bit matrix and two rolling score rows.  dir: 0=diag, 1=up (W-only word),
         // 2=left (script-only word).
-        std::vector<uint8_t> tb(static_cast<size_t>(n + 1) * (m + 1), 0);
+        const size_t cells = static_cast<size_t>(n) * m;
+        std::vector<uint8_t> tb((cells + 3) / 4, 0);
+        auto cell = [m](int i, int j) {
+            return static_cast<size_t>(i - 1) * m + j - 1;
+        };
         std::vector<int> prev(m + 1), cur(m + 1);
-        for (int j = 0; j <= m; ++j) { prev[j] = -j; tb[static_cast<size_t>(j)] = 2; }
-        tb[0] = 0;
+        for (int j = 0; j <= m; ++j) prev[j] = -j;
         for (int i = 1; i <= n; ++i) {
             cur[0] = -i;
-            tb[static_cast<size_t>(i) * (m + 1)] = 1;
             for (int j = 1; j <= m; ++j) {
                 const int ms = (W[i - 1].w == S[j - 1].w) ? 2 : -1;
                 int best = prev[j - 1] + ms;  uint8_t dir = 0;
                 const int up = prev[j]   - 1;   if (up > best) { best = up; dir = 1; }
                 const int lf = cur[j - 1] - 1;  if (lf > best) { best = lf; dir = 2; }
                 cur[j] = best;
-                tb[static_cast<size_t>(i) * (m + 1) + j] = dir;
+                const size_t k = cell(i, j);
+                tb[k / 4] |= static_cast<uint8_t>(dir << (2 * (k % 4)));
             }
             std::swap(prev, cur);
         }
@@ -307,7 +298,8 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
         std::vector<char> wordHit(n, 0);     // aligned AND text-equal
         std::vector<char> wordAligned(n, 0); // aligned to a script word (match OR mismatch)
         for (int i = n, j = m; i > 0 && j > 0; ) {
-            const uint8_t dir = tb[static_cast<size_t>(i) * (m + 1) + j];
+            const size_t k = cell(i, j);
+            const uint8_t dir = (tb[k / 4] >> (2 * (k % 4))) & 3u;
             if (dir == 0) {
                 wordLine[i - 1]    = S[j - 1].line;
                 wordAligned[i - 1] = 1;
@@ -357,7 +349,6 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
 
         // One clip per (line, file), bounded by the adjacent groups.
         bool madeClip = false;
-        std::vector<int> fileLines;   // diag: lines this file produced clips on
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const Group& g = groups[gi];
             if (confirmedLines.count(g.ln)) continue;
@@ -369,7 +360,6 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
             const float conf = std::min(1.0f, static_cast<float>(g.hits) / static_cast<float>(std::max(1, lwc)));
             if (conf < 0.15f) continue;   // need to cover enough of the line
 
-            fileLines.push_back(g.ln);
             const ScriptLine* sl = lineByNum.count(g.ln) ? lineByNum[g.ln] : nullptr;
             SyncClip clip;
             clip.sourceFile       = file;
@@ -440,20 +430,11 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
             clip.scriptSegment    = sl ? (sl->character + ": " + sl->dialogue) : std::string();
             clip.matchState       = 1;      // tentative — user reviews/confirms
             clip.confidence       = conf;
-            if (charName == "Trony" || charName == "Kilo")
-                spdlog::warn("[ALIGN-CLIP] {} line={} nw={} aligned=[{},{}] span=[{:.2f},{:.2f}] "
-                             "final=[{:.2f},{:.2f}] conf={:.2f} '{}'..'{}'",
-                             charName, g.ln, g.j - g.i, g.la - g.fa + 1, g.hits, wSpanS, wSpanE,
-                             clip.start, clip.end, conf, W[g.fa].w, W[g.la].w);
             result.push_back(std::move(clip));
             madeClip = true;
         }
         if (madeClip) {
             alignedFiles.insert(file);
-            std::string ls;
-            for (int l : fileLines) ls += std::to_string(l) + " ";
-            spdlog::warn("[ALIGN] file#{} '{}' → {} clips on lines: {}",
-                         fi, charName, fileLines.size(), ls);
         }
     }
 
@@ -463,7 +444,6 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
     {
         std::unordered_map<std::string, size_t> bestIdx;   // char#line → index of best clip
         std::vector<char> drop(result.size(), 0);
-        std::string dups;
         for (size_t k = 0; k < result.size(); ++k) {
             const auto& c = result[k];
             if (c.matchState != 1 || c.scriptLineNumber < 0) continue;
@@ -471,7 +451,6 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
             auto it = bestIdx.find(key);
             if (it == bestIdx.end()) { bestIdx[key] = k; continue; }
             const size_t prev = it->second;
-            dups += std::to_string(c.scriptLineNumber) + " ";
             if (c.confidence > result[prev].confidence) { drop[prev] = 1; bestIdx[key] = k; }
             else                                         { drop[k]    = 1; }
         }
@@ -484,7 +463,7 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
         }
         result = std::move(kept);
         if (dropped)
-            spdlog::warn("[ALIGN] dedup: dropped {} duplicate clip(s) on lines: {}", dropped, dups);
+            spdlog::debug("[ALIGN] dedup dropped {} duplicate clip(s)", dropped);
     }
 
     // Safety: keep ORIGINAL (non-confirmed) clips for any file we couldn't align
@@ -501,7 +480,7 @@ bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
 
     clips = std::move(result);
     for (size_t k = 0; k < clips.size(); ++k) clips[k].id = static_cast<int>(k);
-    spdlog::warn("[ALIGN] USED — word-aligned across {} file(s) → {} clips",
+    spdlog::debug("[ALIGN] USED — word-aligned across {} file(s) → {} clips",
                  alignedFiles.size(), clips.size());
     return true;
 }

@@ -8,6 +8,7 @@
  */
 
 #include "project/ProjectSerializer.h"
+#include "project/ProjectSaveState.h"
 #include "project/ProjectSerializerInternal.h"
 #include "project/BinaryIO.h"
 #include "project/Project.h"
@@ -470,14 +471,18 @@ const Schema<Timeline>& sequenceSchema()
     return s;
 }
 
-const Schema<Project>& projectMetaSchema()
+struct ProjectMetaRecord
 {
-    using P = Project;
+    std::string name;
+    std::string show;
+};
+
+const Schema<ProjectMetaRecord>& projectMetaSchema()
+{
+    using P = ProjectMetaRecord;
     static const Schema<P> s("ProjectMeta", {
-        field<P>(1, "name", [](const P& p) { return p.name(); },
-            [](P& p, std::string v) { p.setName(v); }),
-        field<P>(2, "show", [](const P& p) { return p.show(); },
-            [](P& p, std::string v) { p.setShow(v); }),
+        member<P>(1, "name", [](P& p) -> auto& { return p.name; }),
+        member<P>(2, "show", [](P& p) -> auto& { return p.show; }),
     });
     return s;
 }
@@ -512,6 +517,16 @@ std::vector<uint8_t> ProjectSerializer::serialize(const Project& project) const
 std::vector<uint8_t> ProjectSerializer::serialize(const Project& project,
                                                   record::FieldLog* log) const
 {
+    return serializeImpl(project, nullptr, log);
+}
+
+std::vector<uint8_t> ProjectSerializer::serializeImpl(const Project& project,
+                                                      const ProjectSaveState* state,
+                                                      record::FieldLog* log) const
+{
+    std::vector<std::unique_ptr<Timeline>> overrides;
+    if (!project.prepareSequenceWrite(overrides))
+        throw std::invalid_argument("Nested sequence references are missing or cyclic.");
     BinaryWriter out;
     out.writeBytes(MAGIC, 8);
     out.writeU32(FORMAT_VERSION);
@@ -533,7 +548,7 @@ std::vector<uint8_t> ProjectSerializer::serialize(const Project& project,
     }
     {
         RecordWriter w(log);
-        projectMetaSchema().write(w, project);
+        projectMetaSchema().write(w, {state ? state->name : project.name(), project.show()});
         section(Section_ProjectMeta, w.data());
     }
     {
@@ -542,7 +557,9 @@ std::vector<uint8_t> ProjectSerializer::serialize(const Project& project,
         RecordWriter list = w.nested();
         for (size_t i = 0; i < project.sequenceCount(); ++i) {
             RecordWriter n = list.nested();
-            sequenceSchema().write(n, *project.sequence(i));
+            const auto* sequence = !overrides.empty() && overrides[i]
+                ? overrides[i].get() : project.sequence(i);
+            sequenceSchema().write(n, *sequence);
             list.writeRecord(kListElement, n);
         }
         w.writeRecord(kSequencesList, list);
@@ -563,23 +580,24 @@ std::vector<uint8_t> ProjectSerializer::serialize(const Project& project,
         // Rich bin items; a project that never filled them derives them from
         // its bin files, as the positional writer did.
         BinStateRecord bin;
-        bin.items = project.binItems();
+        bin.items = state ? state->binItems : project.binItems();
         if (bin.items.empty()) {
             uint64_t synthId = 1;
-            for (const auto& f : project.binFiles())
+            for (const auto& f : (state ? state->binFiles : project.binFiles()))
                 bin.items.push_back({synthId++, f, std::string{}, 0xFF888888u});
         }
-        bin.folders = project.binFolders();
+        bin.folders = state ? state->binFolders : project.binFolders();
         bin.sourceMarkers = project.sourceMarkers();
         RecordWriter w(log);
         binStateSchema().write(w, bin);
         section(Section_BinState, w.data());
     }
-    if (!project.audioSyncBlob().empty())
-        section(Section_AudioSync, project.audioSyncBlob());
+    const auto& blob = state ? state->audioSyncBlob : project.audioSyncBlob();
+    if (!blob.empty())
+        section(Section_AudioSync, blob);
     {
-        std::vector<uint64_t> open(project.openSequenceIndices().begin(),
-                                   project.openSequenceIndices().end());
+        const auto& indices = state ? state->openSequenceIndices : project.openSequenceIndices();
+        std::vector<uint64_t> open(indices.begin(), indices.end());
         RecordWriter w(log);
         record::writeValue(w, kWorkspaceOpenSequences, open);
         section(Section_WorkspaceState, w.data());
@@ -617,8 +635,13 @@ std::unique_ptr<Project> ProjectSerializer::deserialize(const std::vector<uint8_
     // A damaged file must fail to load, not throw: corrupt strings can make
     // path conversion or filesystem calls throw deep inside the readers.
     try {
-        return version <= LAST_POSITIONAL_VERSION ? deserializeLegacy(data)
-                                                  : deserializeRecords(data);
+        auto project = version <= LAST_POSITIONAL_VERSION ? deserializeLegacy(data)
+                                                          : deserializeRecords(data);
+        if (project && !project->refreshSequenceReferences()) {
+            spdlog::error("ProjectSerializer: missing or cyclic nested sequence (v{})", version);
+            return nullptr;
+        }
+        return project;
     } catch (const std::exception& e) {
         spdlog::error("ProjectSerializer: corrupt project (v{}): {}", version, e.what());
         return nullptr;
@@ -637,6 +660,7 @@ std::unique_ptr<Project> ProjectSerializer::deserializeRecords(const std::vector
     }
 
     auto project = std::make_unique<Project>();
+    bool hasSequenceList = false;
     bool hasWorkspaceState = false;
     std::vector<size_t> openSequences;
 
@@ -662,9 +686,13 @@ std::unique_ptr<Project> ProjectSerializer::deserializeRecords(const std::vector
             ok = SchemaOf<Settings>::get().read(rec, project->defaultSettings());
             break;
 
-        case Section_ProjectMeta:
-            ok = projectMetaSchema().read(rec, *project);
+        case Section_ProjectMeta: {
+            ProjectMetaRecord meta{project->name(), project->show()};
+            ok = projectMetaSchema().read(rec, meta);
+            project->setName(meta.name);
+            project->setShow(meta.show);
             break;
+        }
 
         case Section_Sequences: {
             uint64_t active = 0;
@@ -672,14 +700,14 @@ std::unique_ptr<Project> ProjectSerializer::deserializeRecords(const std::vector
                 if (rec.id() == kSequencesActive) {
                     (void)rec.readVarint(active);
                 } else if (rec.id() == kSequencesList) {
-                    while (project->sequenceCount() > 1)
-                        project->removeSequence(project->sequenceCount() - 1);
+                    if (hasSequenceList) return nullptr;
+                    hasSequenceList = true;
                     size_t index = 0;
                     forEachListRecord(rec, [&](RecordReader& item) {
                         // The first sequence reuses the constructor's;
                         // either way start without default tracks.
                         Timeline* tl = index++ == 0 ? project->sequence(0)
-                                                    : project->addSequence("");
+                                                    : project->appendSequenceForLoad();
                         while (tl->trackCount() > 0) tl->removeTrack(0);
                         return sequenceSchema().read(item, *tl);
                     });

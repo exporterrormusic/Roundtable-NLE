@@ -8,6 +8,7 @@
  */
 
 #include "ProjectController.h"
+#include "PathUtils.h"
 #include "MainWindow.h"
 
 #include "panels/audio/AudioSync.h"
@@ -47,7 +48,74 @@
 
 namespace rt {
 
-void ProjectController::setCurrentProject(std::unique_ptr<Project> project)
+Project* ProjectController::ensureAudioProject()
+{
+    if (auto* project = m_mw->currentProject()) return project;
+    auto* audio = m_mw->audioSync();
+    if (!audio || !audio->hasUnsavedChanges()) return nullptr;
+
+    // This is the same editing session. A full project switch would discard
+    // the standalone store, history and imported bin items before capture.
+    auto owned = Project::createNew();
+    owned->setAudioSessions(audio->audioSessions());
+    if (auto* timeline = m_mw->timeline()) {
+        owned->addSequence(timeline->cloneForSnapshot());
+        owned->removeSequence(0);
+        owned->setModified(false);
+    }
+    auto* project = owned.get();
+    m_mw->adoptCurrentProject(std::move(owned));
+    // Device loss already shut the compositor down. Rebinding the workspace
+    // can request a fresh frame, and the application is about to exit.
+    if (m_gpuRecovery) return project;
+    m_mw->setTimeline(project->timeline());
+    if (auto* bin = m_mw->projectBin()) bin->setProject(project);
+    if (auto* workspace = m_mw->timelineWorkspace()) {
+        workspace->setTimeline(project->timeline());
+        workspace->setProject(project);
+    }
+    if (auto* playback = m_mw->playbackController()) playback->setTimeline(project->timeline());
+    if (auto* panel = m_mw->exportPanel()) {
+        panel->setTimeline(project->timeline());
+        panel->setProject(project);
+    }
+    refreshProjectIdentity();
+    return project;
+}
+
+// Renaming the same live document must not run project-switch teardown.
+void ProjectController::refreshProjectIdentity()
+{
+    const QString name = QString::fromStdString(m_mw->currentProject()->name());
+    if (m_mw->projectPanel())
+        m_mw->projectPanel()->setCurrentProjectName(
+            name, QString::fromStdString(pathToUtf8(m_mw->currentProject()->filePath())));
+    if (auto* bin = m_mw->projectBin())
+        bin->setProjectName(name);
+    m_mw->setWindowTitle(QString("ROUNDTABLE NLE %1 \u2014 %2").arg(ROUNDTABLE_VERSION).arg(name));
+}
+
+bool ProjectController::setCurrentProject(std::unique_ptr<Project> project,
+                                          const QString& legacySettingsName)
+{
+    // A failed read must leave the outgoing transport, project, history,
+    // transcription and recovery bookmark intact.
+    std::unique_ptr<DecodedAudioSync> audio;
+    if (project && !project->audioSessions() && !project->audioSyncBlob().empty()) {
+        audio = AudioSync::decodeBlob(project->audioSyncBlob());
+        if (!audio) {
+            m_mw->disengageLoadingOverlay();
+            offerAudioSyncCopy(project->filePath());
+            return false;
+        }
+    }
+    installProject(std::move(project), std::move(audio), legacySettingsName);
+    return true;
+}
+
+void ProjectController::installProject(std::unique_ptr<Project> project,
+                                       std::unique_ptr<DecodedAudioSync> audio,
+                                       const QString& legacySettingsName)
 {
     // ── Pre-move cleanup: stop all background operations BEFORE destroying
     // the old project.  The old project's timeline is about to be destroyed
@@ -96,14 +164,18 @@ void ProjectController::setCurrentProject(std::unique_ptr<Project> project)
 
     // Now safe to destroy the old project and set up the new one
     m_mw->adoptCurrentProject(std::move(project));
-    m_lastSavedAudioSyncBlob = m_mw->currentProject() ? m_mw->currentProject()->audioSyncBlob()
-                                               : std::vector<uint8_t>{};
-
     if (m_mw->currentProject()) {
+        auto sessions = m_mw->currentProject()->audioSessions();
+        const bool firstBind = !sessions;
+        if (firstBind) {
+            sessions = std::make_shared<AudioSessionStore>();
+            if (audio) sessions->install(std::move(*audio));
+            m_mw->currentProject()->setAudioSessions(sessions);
+        }
         // Reset per-project panels so old state doesn't leak into the new project.
         // Scripts, audio, clips, and sessions from the previous project are cleared.
         if (m_mw->audioSync()) {
-            m_mw->audioSync()->resetForNewProject();
+            m_mw->audioSync()->bindAudioSessions(sessions);
             // Per-show default shots: tell AudioSync which show this project
             // belongs to so resolveDefaultShot() picks show-specific defaults.
             m_mw->audioSync()->setCurrentShow(m_mw->currentProject()->show());
@@ -119,12 +191,7 @@ void ProjectController::setCurrentProject(std::unique_ptr<Project> project)
         if (m_mw->commandStack())
             m_mw->commandStack()->clear();
 
-        QString name = QString::fromStdString(m_mw->currentProject()->name());
-        if (m_mw->projectPanel())
-            m_mw->projectPanel()->setCurrentProjectName(name);
-        if (auto* bin = m_mw->projectBin())
-            bin->setProjectName(name);
-        m_mw->setWindowTitle(QString("ROUNDTABLE NLE %1 \u2014 %2").arg(ROUNDTABLE_VERSION).arg(name));
+        refreshProjectIdentity();
 
         // Wire the project's timeline to ALL consumers so every subsystem
         // reads/writes the same timeline.  Without this, export writes to
@@ -295,17 +362,12 @@ void ProjectController::setCurrentProject(std::unique_ptr<Project> project)
             }
         }
 
-        // Wire the App-level CommandStack to mark the project modified
-        // whenever any command is executed/undone/redone.  The Project has
-        // its own CommandStack with a change callback, but UI panels use
-        // the App-level one — so without this, isModified() stays false
-        // and auto-save never triggers.
-        if (m_mw->commandStack()) {
-            m_mw->commandStack()->setChangeCallback([this]() {
-                if (m_mw->isDestroying()) return;
-                if (m_mw->currentProject())
-                    m_mw->currentProject()->setModified(true);
-            });
+        // Only normal opens of a project without embedded audio may consult
+        // old per-name settings. Recovery and new documents start isolated.
+        if (firstBind && m_mw->audioSync() && !legacySettingsName.isEmpty() &&
+            m_mw->currentProject()->audioSyncBlob().empty()) {
+            m_mw->audioSync()->restoreProjectState(legacySettingsName);
+            sessions->markSaved();
         }
 
         // Restart the auto-save countdown so a freshly-opened project gets a
@@ -315,6 +377,7 @@ void ProjectController::setCurrentProject(std::unique_ptr<Project> project)
         // prompt on the next launch even for a quick "open to test" session.
         m_mw->resetAutoSaveTimer();
     } else {
+        if (m_mw->audioSync()) m_mw->audioSync()->resetForNewProject();
         if (m_mw->projectPanel())
             m_mw->projectPanel()->setCurrentProjectName({});
         if (auto* bin = m_mw->projectBin())

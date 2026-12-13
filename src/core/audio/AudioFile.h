@@ -132,7 +132,7 @@ public:
 
     /// Read a region of sample frames [startFrame, startFrame + numFrames).
     /// Output: interleaved float samples (numFrames * channels).
-    /// Returns number of frames actually read.
+    /// Returns number of frames actually read, or -1 for an I/O failure.
     int64_t readRegion(int64_t startFrame, int64_t numFrames,
                        std::vector<float>& outSamples);
 

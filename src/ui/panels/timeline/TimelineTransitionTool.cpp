@@ -4,6 +4,7 @@
 
 #include "panels/timeline/TimelineTransitionTool.h"
 #include "panels/timeline/TimelinePanel.h"
+#include "ToolCursors.h"
 #include "widgets/TimelineTrackWidget.h"
 
 #include "command/Command.h"
@@ -222,7 +223,9 @@ void TimelineTransitionTool::dragHandle(QPointF pos)
     }
     m_panel.m_dragMode = TimelinePanel::DragMode::TransitionTrim;
     m_handlePending = false;
-    m_panel.setCursor(Qt::SizeHorCursor);
+    const auto kind = m_handleEdge == ClipEdge::Head
+        ? ToolCursors::Kind::TransitionOut : ToolCursors::Kind::TransitionIn;
+    m_panel.setCursor(ToolCursors::get(kind, m_panel.devicePixelRatioF()));
     emit m_panel.selectionChanged();
     dragEdge(pos);
 }

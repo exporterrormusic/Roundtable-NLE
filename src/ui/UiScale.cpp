@@ -3,6 +3,7 @@
  */
 
 #include "UiScale.h"
+#include "WorkspaceTheme.h"
 
 #include <QApplication>
 #include <QPointer>
@@ -51,7 +52,9 @@ inline int roundScaled(double v) noexcept
 
 Notifier* Notifier::instance()
 {
-    static Notifier* inst = nullptr;
+    // The application owns this notifier. A later application instance
+    // must not reconnect controls to a notifier deleted with the old one.
+    static QPointer<Notifier> inst;
     if (!inst) inst = new Notifier(qApp);
     return inst;
 }
@@ -126,18 +129,23 @@ void rescaleAllRegisteredWidgets()
     for (auto& p : v) {
         QWidget* w = p.data();
         if (!w) continue;
+        // Compact workspace dimensions are already Qt logical pixels, like
+        // the timeline and inspector. A second physical-DPI multiplier would
+        // push monitor clocks and transport actions outside the dock.
+        const bool logical = WorkspaceTheme::enabled(w);
+        const auto dimension = [logical](int value) { return logical ? value : px(value); };
         const QVariant fh = w->property(kBaseFixedHeight);
         const QVariant fw = w->property(kBaseFixedWidth);
         const QVariant mw = w->property(kBaseMinWidth);
         if (fh.isValid() && fw.isValid()) {
-            w->setFixedSize(px(fw.toInt()), px(fh.toInt()));
+            w->setFixedSize(dimension(fw.toInt()), dimension(fh.toInt()));
         } else if (fh.isValid()) {
-            w->setFixedHeight(px(fh.toInt()));
+            w->setFixedHeight(dimension(fh.toInt()));
         } else if (fw.isValid()) {
-            w->setFixedWidth(px(fw.toInt()));
+            w->setFixedWidth(dimension(fw.toInt()));
         }
         if (mw.isValid()) {
-            w->setMinimumWidth(px(mw.toInt()));
+            w->setMinimumWidth(dimension(mw.toInt()));
         }
     }
     v.erase(std::remove_if(v.begin(), v.end(),

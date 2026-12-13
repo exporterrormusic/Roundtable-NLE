@@ -8,6 +8,7 @@
 #include "panels/project/ProjectBin.h"
 #include "PathUtils.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 #include "widgets/MediaDragTreeWidget.h"
 #include "widgets/ThumbnailGrid.h"
 #include "project/Project.h"
@@ -25,14 +26,17 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QProcess>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QStyledItemDelegate>
 #include <QTreeWidgetItem>
@@ -84,18 +88,131 @@ void ProjectBin::requestDeleteItemById(uint64_t itemId)
 }
 
 // -----------------------------------------------------------------------------
-//  Custom delegate — Premiere Pro label color bar on left edge
+//  Project list presentation. The model and its drag icons stay unchanged.
 // -----------------------------------------------------------------------------
+
+namespace {
+class ProjectBinTree final : public MediaDragTreeWidget
+{
+public:
+    explicit ProjectBinTree(QWidget* parent) : MediaDragTreeWidget(parent)
+    {
+        // Remember custom widths even if the user then hides the column.
+        connect(header(), &QHeaderView::sectionResized, this, [this](int column, int, int width) {
+            if (!m_compact || !width) return;
+            if (column == 1 && width != kCompactTypeWidth) m_typeAdjusted = false;
+            if (column == 2 && width != kCompactDurationWidth) m_durationAdjusted = false;
+        });
+    }
+
+    bool compact() const { return m_compact; }
+
+    void setCompact(bool active)
+    {
+        m_compact = active;
+        setAlternatingRowColors(!active);
+        // Widen the default Type and Duration columns only. A custom width
+        // (including a resize made in Dual Monitors) belongs to the user.
+        auto adjustDefault = [this, active](int column, int standard, int dual, bool& changed) {
+            if (active) {
+                changed = columnWidth(column) == standard;
+                if (changed) setColumnWidth(column, dual);
+            } else if (changed && (columnWidth(column) == dual || isColumnHidden(column))) {
+                setColumnWidth(column, standard);
+            }
+        };
+        adjustDefault(1, 60, kCompactTypeWidth, m_typeAdjusted);
+        adjustDefault(2, 70, kCompactDurationWidth, m_durationAdjusted);
+    }
+
+protected:
+    void drawRow(QPainter* p, const QStyleOptionViewItem& opt, const QModelIndex& idx) const override
+    {
+        MediaDragTreeWidget::drawRow(p, opt, idx);
+        if (m_compact)
+            p->fillRect(0, opt.rect.bottom(), viewport()->width(), 1, QColor(16, 16, 16));
+    }
+
+private:
+    static constexpr int kCompactTypeWidth = 62;
+    static constexpr int kCompactDurationWidth = 82;
+    bool m_compact{false};
+    bool m_typeAdjusted{false};
+    bool m_durationAdjusted{false};
+};
 
 class BinItemDelegate : public QStyledItemDelegate
 {
 public:
-    explicit BinItemDelegate(QTreeWidget* tree, QTreeWidgetItem** dropTarget, QObject* parent = nullptr)
+    explicit BinItemDelegate(ProjectBinTree* tree, QTreeWidgetItem** dropTarget, QObject* parent = nullptr)
         : QStyledItemDelegate(parent), m_tree(tree), m_dropTarget(dropTarget) {}
+
+    void initStyleOption(QStyleOptionViewItem* opt, const QModelIndex& idx) const override
+    {
+        QStyledItemDelegate::initStyleOption(opt, idx);
+        if (!m_tree->compact() || idx.column() != 0) return;
+        const QColor label = idx.data(Qt::UserRole + 10).value<QColor>();
+        const QString type = idx.data(Qt::UserRole + 2).toBool() ? QStringLiteral("Bin")
+            : idx.siblingAtColumn(1).data().toString();
+        const QString key = type + label.name(QColor::HexArgb);
+        if (!m_icons.contains(key)) {
+            QPixmap icon(60, 32);
+            icon.setDevicePixelRatio(2);
+            icon.fill(Qt::transparent);
+            QPainter p(&icon);
+            if (label.isValid()) p.fillRect(0, 3, 10, 10, label);
+            p.translate(14, 0);
+            p.setRenderHint(QPainter::Antialiasing);
+            const QColor gray(172,172,172);
+            p.setPen(QPen(gray, 1.15, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            if (type == "Bin") {
+                p.setPen(Qt::NoPen);
+                p.setBrush(gray);
+                p.drawPolygon(QPolygon{{1,3},{6,3},{8,5},{15,5},{15,13},{1,13}});
+            } else if (type == "Audio") {
+                constexpr int bars[] = {2,4,3,6,2,4,1};
+                for (int i = 0; i < 7; ++i)
+                    p.drawLine(2+i*2,8-bars[i],2+i*2,8+bars[i]);
+            } else if (type == "Sequence") {
+                p.drawRect(1,3,14,10);
+                p.drawLine(1,8,15,8);
+                p.drawLine(6,3,6,8);
+                p.drawLine(10,8,10,13);
+            } else if (type == "Image") {
+                p.drawRect(1,3,14,10);
+                p.drawPolyline(QPolygon{{1,12},{6,7},{10,11},{12,9},{15,12}});
+                p.drawEllipse(QPointF(11,6),0.7,0.7);
+            } else if (type == "Video") {
+                p.drawRect(1,3,14,10);
+                for (int x : {4,8,12}) {
+                    p.drawLine(x,3,x,5);
+                    p.drawLine(x,11,x,13);
+                }
+            } else {
+                opt->icon.paint(&p, QRect(0,0,16,16));
+            }
+            p.end();
+            QIcon glyph(icon);
+            glyph.addPixmap(icon, QIcon::Selected);
+            if (m_icons.size() >= 128) m_icons.clear();
+            m_icons.insert(key, glyph);
+        }
+        opt->icon = m_icons.value(key);
+        opt->decorationSize = QSize(30,16);
+    }
 
     void paint(QPainter* painter, const QStyleOptionViewItem& option,
                const QModelIndex& index) const override
     {
+        if (m_tree->compact()) {
+            QStyledItemDelegate::paint(painter, option, index);
+            if (m_dropTarget && *m_dropTarget && m_tree->itemFromIndex(index) == *m_dropTarget) {
+                painter->fillRect(option.rect, QColor(104,185,255,50));
+                painter->fillRect(option.rect.left(), option.rect.bottom()-1, option.rect.width(),
+                                  1, QColor(104,185,255));
+            }
+            return;
+        }
         // Draw drop-target highlight for the entire row of the hovered bin
         if (m_dropTarget && *m_dropTarget && m_tree) {
             auto* hovered = *m_dropTarget;
@@ -140,14 +257,16 @@ public:
                    const QModelIndex& index) const override
     {
         QSize s = QStyledItemDelegate::sizeHint(option, index);
-        s.setHeight(std::max(s.height(), 22));
+        s.setHeight(m_tree->compact() ? 24 : std::max(s.height(), 22));
         return s;
     }
 
 private:
-    QTreeWidget* m_tree{nullptr};
+    ProjectBinTree* m_tree{nullptr};
+    mutable QHash<QString, QIcon> m_icons;
     QTreeWidgetItem** m_dropTarget{nullptr};
 };
+} // namespace
 
 // -----------------------------------------------------------------------------
 //  Construction
@@ -162,11 +281,122 @@ ProjectBin::ProjectBin(QWidget* parent)
 ProjectBin::~ProjectBin()
 {
     m_destroying.store(true, std::memory_order_release);
+    setMediaPool(nullptr);
 }
 
 // -----------------------------------------------------------------------------
 //  UI Setup (Premiere Pro style)
 // -----------------------------------------------------------------------------
+
+namespace {
+enum class BinGlyph { List, Grid, Sort, Folder, Plus, Sequence, Delete, Search };
+
+QIcon binIcon(BinGlyph icon)
+{
+    QPixmap image(36, 36);
+    image.setDevicePixelRatio(2);
+    image.fill(Qt::transparent);
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(WorkspaceTheme::colors(true).textSecondary, 1.3, Qt::SolidLine,
+                  Qt::RoundCap, Qt::RoundJoin));
+    switch (icon) {
+    case BinGlyph::List:
+        for (int y : {4, 9, 14}) {
+            p.drawLine(2, y, 4, y);
+            p.drawLine(7, y, 16, y);
+        }
+        break;
+    case BinGlyph::Grid:
+        for (int x : {3, 10})
+            for (int y : {3, 10}) p.drawRect(x, y, 5, 5);
+        break;
+    case BinGlyph::Sort:
+        for (int i = 0; i < 3; ++i) p.drawLine(2, 5 + 4*i, 16 - 4*i, 5 + 4*i);
+        break;
+    case BinGlyph::Folder:
+        p.drawPolygon(QPolygon{{2, 4}, {7, 4}, {9, 6}, {16, 6}, {16, 14}, {2, 14}});
+        p.drawLine(2, 8, 16, 8);
+        break;
+    case BinGlyph::Plus:
+        p.drawLine(9, 3, 9, 15);
+        p.drawLine(3, 9, 15, 9);
+        break;
+    case BinGlyph::Sequence:
+        p.drawRect(2, 3, 14, 12);
+        p.drawLine(2, 9, 16, 9);
+        p.drawLine(7, 3, 7, 9);
+        p.drawLine(11, 9, 11, 15);
+        break;
+    case BinGlyph::Delete:
+        p.drawRect(5, 6, 8, 9);
+        p.drawLine(3, 4, 15, 4);
+        p.drawLine(7, 2, 11, 2);
+        p.drawLine(9, 8, 9, 13);
+        break;
+    case BinGlyph::Search:
+        p.drawEllipse(QRectF(3, 3, 8.5, 8.5));
+        p.drawLine(11, 11, 15, 15);
+        break;
+    }
+    p.end();
+    return QIcon(image);
+}
+} // namespace
+
+void ProjectBin::setDualMonitorAppearance(bool active)
+{
+    auto* tree = static_cast<ProjectBinTree*>(m_listWidget);
+    if (tree->compact() == active) return;
+    tree->setCompact(active);
+    auto* searchBar = m_searchField->parentWidget();
+    searchBar->setFixedHeight(active ? 36 : 28);
+    const auto& metrics = Theme::metrics();
+    const int dx = active ? 8 : metrics.spacingXs;
+    const int dy = active ? 6 : metrics.spacingXxs;
+    searchBar->layout()->setContentsMargins(dx, dy, dx, dy);
+    WorkspaceTheme::toggleRules(searchBar, active, QStringLiteral(
+        "QWidget#BinSearchBar { background: #1e1e1e; border: none; }"));
+    m_searchField->setFixedHeight(active ? 24 : 22);
+    m_searchField->setMaximumWidth(active ? 200 : QWIDGETSIZE_MAX);
+    m_searchField->setPlaceholderText(active ? tr("Search project") : QStringLiteral("\U0001F50D Search..."));
+    if (active) {
+        auto* search = m_searchField->addAction(binIcon(BinGlyph::Search), QLineEdit::LeadingPosition);
+        search->setObjectName("BinSearchGlyph");
+        search->setEnabled(false);
+    } else {
+        delete m_searchField->findChild<QAction*>("BinSearchGlyph");
+    }
+    WorkspaceTheme::toggleRules(m_searchField, active, QStringLiteral(
+        "QLineEdit { background: #0e0e0e; color: #b4b4b4; font-size: 12px; border-radius: 2px;"
+        " padding: 0px 3px; border: 1px solid #383838; }"
+        "QLineEdit:focus { border-color: #68b9ff; }"));
+    // Show the root tab again as soon as a folder opens in a second tab.
+    m_binTabBar->setAutoHide(active);
+    WorkspaceTheme::toggleRules(m_listWidget, active, QStringLiteral(
+        "QTreeWidget { background: #1e1e1e; alternate-background-color: #1e1e1e; border: none;"
+        " color: #b4b4b4; font-size: 12px; font-weight: 400; show-decoration-selected: 1;"
+        " selection-background-color: #494949; selection-color: #eeeeee; }"
+        "QTreeWidget::item { height: 24px; padding: 0 3px; border: none; border-radius: 0px; }"
+        "QTreeWidget::item:hover { background: #303030; }"
+        "QTreeWidget::item:selected, QTreeWidget::item:selected:!active,"
+        "QTreeWidget::item:selected:hover { background: #494949; color: #eeeeee;"
+        " border: none; border-radius: 0px; }"
+        "QHeaderView, QHeaderView::section { background: #1e1e1e; color: #b4b4b4;"
+        " font-size: 12px; font-weight: 400; border: none; }"
+        "QHeaderView::section { padding: 4px 5px; border-bottom: 1px solid #101010; }"));
+    auto* bottom = m_importBtn->parentWidget();
+    bottom->setFixedHeight(active ? 33 : 26);
+    WorkspaceTheme::toggleRules(bottom, active, QStringLiteral(
+        "QWidget#BinActions { background: #1e1e1e; border-top: 1px solid #101010; }"));
+    WorkspaceTheme::toggleRules(m_statusLabel, active, QStringLiteral(
+        "QLabel { color: #b4b4b4; font-size: 11px; }"));
+    m_zoomSlider->setFixedWidth(active ? 82 : 120);
+    WorkspaceTheme::toggleRules(m_zoomSlider, active, QStringLiteral(
+        "QSlider::groove:horizontal { background: #555555; height: 2px; }"
+        "QSlider::handle:horizontal { background: #b4b4b4; width: 8px; margin: -3px 0; border-radius: 4px; }"));
+    emit workspaceAppearanceChanged(active);
+}
 
 void ProjectBin::setupUI()
 {
@@ -191,6 +421,7 @@ void ProjectBin::setupUI()
 
     // -- Top toolbar (search + filter icon) -----------------------------
     auto* toolbar = new QWidget(this);
+    toolbar->setObjectName(QStringLiteral("BinSearchBar"));
     toolbar->setFixedHeight(28);
     toolbar->setStyleSheet(QStringLiteral(
         "QWidget { background: %1; border-bottom: 1px solid %2; }")
@@ -219,6 +450,7 @@ void ProjectBin::setupUI()
     connect(m_searchField, &QLineEdit::textChanged,
             this, &ProjectBin::onSearchChanged);
     toolbarLayout->addWidget(m_searchField, 1);
+    toolbarLayout->addStretch(0);
 
     mainLayout->addWidget(toolbar);
     mainLayout->addSpacing(2);  // Padding between search bar and bin tab bar
@@ -259,7 +491,8 @@ void ProjectBin::setupUI()
     mainLayout->addWidget(m_binTabBar);
 
     // -- List view (Premiere default: columns) ---------------------------
-    m_listWidget = new MediaDragTreeWidget(this);
+    auto* binTree = new ProjectBinTree(this);
+    m_listWidget = binTree;
     m_listWidget->setHeaderLabels({"Name", "Type", "Duration", "Frame Rate", "Resolution", "Sample Rate"});
     m_listWidget->setRootIsDecorated(true);   // Show tree expanders for bins
     m_listWidget->setAlternatingRowColors(true);
@@ -323,7 +556,7 @@ void ProjectBin::setupUI()
     m_listWidget->setColumnWidth(4, 80);   // Resolution
     m_listWidget->setColumnWidth(5, 85);   // Sample Rate
     m_listWidget->header()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    m_listWidget->setItemDelegate(new BinItemDelegate(m_listWidget, &m_dropHighlightItem, m_listWidget));
+    m_listWidget->setItemDelegate(new BinItemDelegate(binTree, &m_dropHighlightItem, m_listWidget));
     m_listWidget->viewport()->setMouseTracking(true);  // Enable hover-scrub
     m_listWidget->installEventFilter(this);
     m_listWidget->viewport()->installEventFilter(this);
@@ -353,27 +586,38 @@ void ProjectBin::setupUI()
     connect(m_listWidget, &QTreeWidget::itemDoubleClicked,
             this, &ProjectBin::onListItemDoubleClicked);
 
+    // These persistent edits do not always go through the command stack.
+    // Rebuilds and folder restoration block signals on the tree.
+    auto folderToggled = [this](QTreeWidgetItem* item) {
+        if (m_project && item->data(0, Qt::UserRole + 2).toBool())
+            m_project->setModified(true);
+    };
+    connect(m_listWidget, &QTreeWidget::itemExpanded, this, folderToggled);
+    connect(m_listWidget, &QTreeWidget::itemCollapsed, this, folderToggled);
+
     // Handle rename completion — update underlying data when Name column is edited
     connect(m_listWidget, &QTreeWidget::itemChanged,
             this, [this](QTreeWidgetItem* item, int column) {
         if (column != 0) return;
         QString newName = item->text(0).trimmed();
-        if (newName.isEmpty()) return;
 
         // Sequence rename
         if (item->data(0, Qt::UserRole + 3).toBool()) {
             size_t seqIdx = item->data(0, Qt::UserRole + 4).toULongLong();
-            if (m_project && seqIdx < m_project->sequenceCount()) {
-                auto* seq = m_project->sequence(seqIdx);
-                if (seq) seq->setName(newName.toStdString());
-                emit sequencesChanged();
+            if (!renameSequence(seqIdx, newName) && m_project) {
+                const QSignalBlocker block(m_listWidget);
+                if (auto* target = m_project->sequence(seqIdx))
+                    item->setText(0, QString::fromStdString(target->name()));
             }
             return;
         }
+        if (newName.isEmpty()) return;
 
         // Bin rename — just the tree item text (already updated)
-        if (item->data(0, Qt::UserRole + 2).toBool())
+        if (item->data(0, Qt::UserRole + 2).toBool()) {
+            if (m_project) m_project->setModified(true);
             return;
+        }
 
         // Media item rename — update displayName on the matching grid
         // item. Match by per-instance itemId so renaming one duplicate
@@ -386,6 +630,7 @@ void ProjectBin::setupUI()
             if (itemId) {
                 for (auto& gi : items) {
                     if (gi.itemId == itemId) {
+                        if (m_project && gi.displayName != newName) m_project->setModified(true);
                         gi.displayName = newName;
                         done = true;
                         break;
@@ -395,6 +640,7 @@ void ProjectBin::setupUI()
             if (!done) {
                 for (auto& gi : items) {
                     if (QString::fromStdString(pathToUtf8(gi.filePath)) == filePath) {
+                        if (m_project && gi.displayName != newName) m_project->setModified(true);
                         gi.displayName = newName;
                         break;
                     }
@@ -403,8 +649,78 @@ void ProjectBin::setupUI()
         }
     });
 
+    // A menu, a settings dialog and undo history can all outlive the
+    // sequence's original slot. Fail closed if this slot is now a sibling.
+    auto sequenceTarget = [this](size_t index) {
+        const auto* sequence = m_project ? m_project->sequence(index) : nullptr;
+        return [bin = QPointer<ProjectBin>(this), project = m_project,
+                index, id = sequence ? sequence->id() : 0]() -> Timeline* {
+            if (!bin || !project || bin->m_project != project || !id) return nullptr;
+            auto* target = project->sequence(index);
+            return target && target->id() == id ? target : nullptr;
+        };
+    };
+    auto addSequenceSettings = [this](QMenu& menu, auto target) {
+        menu.addAction("Sequence Settings...", this, [this, target]() {
+            auto* sequence = target();
+            if (!sequence) return;
+            const auto oldRes = sequence->settings().resolution();
+            const auto oldFps = sequence->settings().frameRate();
+            const auto oldName = QString::fromStdString(sequence->name());
+            SequenceDialog dlg(this);
+            dlg.setWindowTitle(tr("Sequence Settings"));
+            dlg.setAcceptButtonText(tr("Save Settings"));
+            dlg.setMediaProperties(oldRes.width, oldRes.height, oldFps);
+            dlg.setSequenceName(oldName);
+            if (dlg.exec() != QDialog::Accepted || !target()) return;
+            const auto newRes = Resolution{dlg.width(), dlg.height()};
+            const auto newFps = dlg.frameRate();
+            const auto newName = dlg.sequenceName();
+            if (newRes == oldRes && newFps == oldFps && newName == oldName) return;
+            auto apply = [this, target](const Resolution& res, double fps, const QString& name) {
+                auto* seq = target();
+                if (!seq) return;
+                const auto from = seq->settings().resolution();
+                if (from != res && from.width > 0 && from.height > 0)
+                    scaleClipsToResolution(seq, from, res);
+                seq->settings().setResolution(res);
+                seq->settings().setFrameRate(fps);
+                seq->setName(name.toStdString());
+                m_project->setModified(true);
+                refreshSequences();
+                emit sequenceSettingsChanged();
+            };
+            if (m_commandStack) {
+                m_commandStack->execute(std::make_unique<LambdaCommand>("Sequence Settings",
+                    [apply, newRes, newFps, newName] { apply(newRes, newFps, newName); },
+                    [apply, oldRes, oldFps, oldName] { apply(oldRes, oldFps, oldName); }));
+            } else {
+                apply(newRes, newFps, newName);
+            }
+        });
+    };
+
+    auto addSequenceActions = [this, addSequenceSettings](QMenu& menu, auto target, size_t seqIdx) {
+        addSequenceSettings(menu, target);
+        menu.addAction("Copy", this, [this, target, seqIdx]() {
+            if (target()) copySequence(seqIdx);
+        });
+        menu.addAction("Duplicate Sequence", this, [this, target, seqIdx]() {
+            if (target()) duplicateSequence(seqIdx);
+        });
+        if (target() && seqIdx != m_project->activeSequenceIndex()) {
+            menu.addAction("Nest in Active Sequence", this, [this, target, seqIdx]() {
+                if (const auto* seq = target())
+                    emit nestSequenceRequested(seqIdx, QString::fromStdString(seq->name()));
+            });
+        }
+        menu.addAction("Delete Sequence", this, [this, target, seqIdx]() {
+            if (target()) deleteSequence(seqIdx);
+        });
+    };
+
     connect(m_listWidget, &QTreeWidget::customContextMenuRequested,
-            this, [this](const QPoint& pos) {
+            this, [this, sequenceTarget, addSequenceActions](const QPoint& pos) {
         QMenu menu(this);
         menu.setStyleSheet(QStringLiteral(
             "QMenu { background: %1; color: %2; border: 1px solid %3; }"
@@ -463,130 +779,14 @@ void ProjectBin::setupUI()
             bool isBin = selected->data(0, Qt::UserRole + 2).toBool();
 
             if (isSequence) {
-                // Rename
-                menu.addAction("Rename", this, [this, selected]() {
-                    m_listWidget->editItem(selected, 0);
+                const size_t seqIdx = selected->data(0, Qt::UserRole + 4).toULongLong();
+                const auto target = sequenceTarget(seqIdx);
+                const QPersistentModelIndex row(m_listWidget->indexFromItem(selected));
+                menu.addAction("Rename", this, [this, row, target]() {
+                    if (row.isValid() && target()) m_listWidget->edit(row);
                 });
                 menu.addSeparator();
-                size_t seqIdx = selected->data(0, Qt::UserRole + 4).toULongLong();
-                menu.addAction("Sequence Settings...", this, [this, seqIdx]() {
-                    if (!m_project) return;
-                    auto* curSeq = m_project->sequence(seqIdx);
-                    if (!curSeq) return;
-                    SequenceDialog dlg(this);
-                    dlg.setWindowTitle(tr("Sequence Settings"));
-                    dlg.setAcceptButtonText(tr("Save Settings"));
-                    // Edit THIS sequence's own settings — sequences are independent.
-                    dlg.setMediaProperties(
-                        curSeq->settings().resolution().width,
-                        curSeq->settings().resolution().height,
-                        curSeq->settings().frameRate());
-                    QString oldName = QString::fromStdString(curSeq->name());
-                    dlg.setSequenceName(oldName);
-                    if (dlg.exec() != QDialog::Accepted)
-                        return;
-                    auto oldRes = curSeq->settings().resolution();
-                    double oldFps = curSeq->settings().frameRate();
-                    auto newRes = Resolution{dlg.width(), dlg.height()};
-                    double newFps = dlg.frameRate();
-                    QString newName = dlg.sequenceName();
-                    if (newRes == oldRes && newFps == oldFps && newName == oldName)
-                        return; // nothing changed
-                    auto applySeq = [this, seqIdx](const Resolution& res, double fps,
-                                                   const QString& name,
-                                                   const Resolution& from) {
-                        auto* seq = m_project->sequence(seqIdx);
-                        if (!seq) return;
-                        if (from != res && from.width > 0 && from.height > 0)
-                            scaleClipsToResolution(seq, from, res);
-                        seq->settings().setResolution(res);
-                        seq->settings().setFrameRate(fps);
-                        seq->setName(name.toStdString());
-                        m_project->setModified(true);
-                        syncListView();
-                        emit sequenceSettingsChanged();
-                    };
-                    if (m_commandStack) {
-                        m_commandStack->execute(std::make_unique<LambdaCommand>(
-                            "Sequence Settings",
-                            [applySeq, newRes, newFps, newName, oldRes]() {
-                                applySeq(newRes, newFps, newName, oldRes);
-                            },
-                            [applySeq, oldRes, oldFps, oldName, newRes]() {
-                                applySeq(oldRes, oldFps, oldName, newRes);
-                            }));
-                    } else {
-                        applySeq(newRes, newFps, newName, oldRes);
-                    }
-                });
-                menu.addAction("Copy", this, [this, seqIdx]() {
-                    if (!m_project) return;
-                    if (auto* seq = m_project->sequence(seqIdx)) {
-                        m_clipboardSequence = seq->clone();
-                        m_clipboardItems.clear();
-                        spdlog::info("ProjectBin: copied sequence '{}' to clipboard (context menu)", seq->name());
-                    }
-                });
-                menu.addAction("Duplicate Sequence", this, [this, seqIdx]() {
-                    if (!m_project) return;
-                    if (m_commandStack) {
-                        size_t newIdx = m_project->sequenceCount();
-                        m_commandStack->execute(std::make_unique<LambdaCommand>(
-                            "Duplicate Sequence",
-                            [this, seqIdx]() {
-                                m_project->duplicateSequence(seqIdx);
-                                syncListView();
-                                emit sequencesChanged();
-                            },
-                            [this, newIdx]() {
-                                m_project->removeSequence(newIdx);
-                                syncListView();
-                                emit sequencesChanged();
-                            }));
-                    } else {
-                        m_project->duplicateSequence(seqIdx);
-                        syncListView();
-                        emit sequencesChanged();
-                    }
-                });
-                // Nest on active timeline (skip if this IS the active sequence)
-                if (m_project && seqIdx != m_project->activeSequenceIndex()) {
-                    QString seqName;
-                    if (auto* seq = m_project->sequence(seqIdx))
-                        seqName = QString::fromStdString(seq->name());
-                    menu.addAction("Nest in Active Sequence", this, [this, seqIdx, seqName]() {
-                        emit nestSequenceRequested(seqIdx, seqName);
-                    });
-                }
-                menu.addAction("Delete Sequence", this, [this, seqIdx]() {
-                    if (!m_project || m_project->sequenceCount() <= 1) return;
-                    if (m_commandStack) {
-                        // Extract the sequence so undo can re-insert it
-                        auto extracted = m_project->extractSequence(seqIdx);
-                        if (!extracted) return;
-                        auto shared = std::make_shared<std::unique_ptr<Timeline>>(std::move(extracted));
-                        m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
-                            "Delete Sequence",
-                            [this, seqIdx]() {
-                                // Re-execute: extract again (for redo)
-                                m_project->removeSequence(seqIdx);
-                                syncListView();
-                                emit sequencesChanged();
-                            },
-                            [this, seqIdx, shared]() {
-                                // Undo: re-insert at original position
-                                m_project->insertSequence(seqIdx, std::move(*shared));
-                                syncListView();
-                                emit sequencesChanged();
-                            }));
-                        syncListView();
-                        emit sequencesChanged();
-                    } else {
-                        m_project->removeSequence(seqIdx);
-                        syncListView();
-                        emit sequencesChanged();
-                    }
-                });
+                addSequenceActions(menu, target, seqIdx);
             } else if (isBin) {
                     menu.addAction("Rename", this, [this, selected]() {
                         m_listWidget->editItem(selected, 0);
@@ -724,7 +924,7 @@ void ProjectBin::setupUI()
                         bool isVFR = false;
                         uint64_t mediaHandle = selected->data(0, Qt::UserRole + 1).toULongLong();
                         if (m_pool && mediaHandle) {
-                            auto* info = m_pool->getInfo(mediaHandle);
+                            const auto info = m_pool->getInfo(mediaHandle);
                             if (info) { nativeFps = info->fps; isVFR = info->isVFR; }
                         }
                         AssetEntry* entry = db->findByPath(fp);
@@ -819,7 +1019,7 @@ void ProjectBin::setupUI()
             });
 
     connect(m_grid, &ThumbnailGrid::itemContextMenu,
-            this, [this](int index, const QPoint& globalPos) {
+            this, [this, sequenceTarget, addSequenceActions](int index, const QPoint& globalPos) {
         if (index < 0 || index >= static_cast<int>(m_grid->items().size()))
             return;
         const uint64_t contextItemId = m_grid->items()[index].itemId;
@@ -866,75 +1066,13 @@ void ProjectBin::setupUI()
         }
         menu.addSeparator();
 
-        // Check if this is a sequence item (folder-named items that match a sequence)
-        bool isSequence = false;
-        size_t seqIdx = static_cast<size_t>(-1);
-        if (m_project) {
-            const auto& gi = m_grid->items()[index];
-            if (gi.isFolder && !gi.folderName.isEmpty()) {
-                for (size_t si = 0; si < m_project->sequenceCount(); ++si) {
-                    if (auto* seq = m_project->sequence(si)) {
-                        if (QString::fromStdString(seq->name()) == gi.folderName) {
-                            isSequence = true;
-                            seqIdx = si;
-                            break;
-                        }
-                    }
-                }
+        const auto& icon = m_grid->items()[index];
+        if (m_project && icon.sequenceId) {
+            for (size_t i = 0; i < m_project->sequenceCount(); ++i) {
+                if (m_project->sequence(i)->id() != icon.sequenceId) continue;
+                addSequenceActions(menu, sequenceTarget(i), i);
+                break;
             }
-        }
-
-        if (isSequence) {
-            menu.addAction("Sequence Settings...", this, [this, seqIdx]() {
-                if (!m_project) return;
-                auto* curSeq = m_project->sequence(seqIdx);
-                if (!curSeq) return;
-                SequenceDialog dlg(this);
-                dlg.setWindowTitle(tr("Sequence Settings"));
-                dlg.setAcceptButtonText(tr("Save Settings"));
-                // Edit THIS sequence's own settings — sequences are independent.
-                dlg.setMediaProperties(
-                    curSeq->settings().resolution().width,
-                    curSeq->settings().resolution().height,
-                    curSeq->settings().frameRate());
-                QString oldName = QString::fromStdString(curSeq->name());
-                dlg.setSequenceName(oldName);
-                if (dlg.exec() != QDialog::Accepted)
-                    return;
-                auto oldRes = curSeq->settings().resolution();
-                double oldFps = curSeq->settings().frameRate();
-                auto newRes = Resolution{dlg.width(), dlg.height()};
-                double newFps = dlg.frameRate();
-                QString newName = dlg.sequenceName();
-                if (newRes == oldRes && newFps == oldFps && newName == oldName)
-                    return; // nothing changed
-                auto applySeq = [this, seqIdx](const Resolution& res, double fps,
-                                               const QString& name,
-                                               const Resolution& from) {
-                    auto* seq = m_project->sequence(seqIdx);
-                    if (!seq) return;
-                    if (from != res && from.width > 0 && from.height > 0)
-                        scaleClipsToResolution(seq, from, res);
-                    seq->settings().setResolution(res);
-                    seq->settings().setFrameRate(fps);
-                    seq->setName(name.toStdString());
-                    m_project->setModified(true);
-                    syncListView();
-                    emit sequenceSettingsChanged();
-                };
-                if (m_commandStack) {
-                    m_commandStack->execute(std::make_unique<LambdaCommand>(
-                        "Sequence Settings",
-                        [applySeq, newRes, newFps, newName, oldRes]() {
-                            applySeq(newRes, newFps, newName, oldRes);
-                        },
-                        [applySeq, oldRes, oldFps, oldName, newRes]() {
-                            applySeq(oldRes, oldFps, oldName, newRes);
-                        }));
-                } else {
-                    applySeq(newRes, newFps, newName, oldRes);
-                }
-            });
         } else if (!m_grid->items()[index].isFolder) {
             const auto relinkPath = m_grid->items()[index].filePath;
             const QString relinkName = m_grid->items()[index].displayName.isEmpty()
@@ -998,6 +1136,7 @@ void ProjectBin::setupUI()
     // Left: list view, icon view, zoom slider, sort button
     // Right: new bin, import media, delete
     auto* bottomBar = new QWidget(this);
+    bottomBar->setObjectName(QStringLiteral("BinActions"));
     bottomBar->setFixedHeight(26);
     bottomBar->setStyleSheet(QStringLiteral(
         "QWidget { background: %1; border-top: 1px solid %2; }")
@@ -1197,6 +1336,27 @@ void ProjectBin::setupUI()
     bottomLayout->addWidget(btnDelete);
 
     mainLayout->addWidget(bottomBar);
+
+    // Only change presentation. Reuse the buttons, their drop targets,
+    // tooltips, checked state and existing click handlers.
+    auto styleAction = [this](QToolButton* button, BinGlyph glyph) {
+        connect(this, &ProjectBin::workspaceAppearanceChanged, button,
+                [button, glyph, original = button->icon(), size = button->iconSize()](bool active) {
+            button->setIcon(active ? binIcon(glyph) : original);
+            button->setIconSize(active ? QSize(16, 16) : size);
+            WorkspaceTheme::toggleRules(button, active, QStringLiteral(
+                "QToolButton { background: transparent; border: none; padding: 1px; }"
+                "QToolButton:hover { background: #303030; }"
+                "QToolButton:checked, QToolButton:pressed { background: #464646; }"));
+        });
+    };
+    styleAction(m_btnListView, BinGlyph::List);
+    styleAction(m_btnIconView, BinGlyph::Grid);
+    styleAction(btnSort, BinGlyph::Sort);
+    styleAction(newBinBtn, BinGlyph::Folder);
+    styleAction(m_importBtn, BinGlyph::Plus);
+    styleAction(m_btnCreateSequence, BinGlyph::Sequence);
+    styleAction(btnDelete, BinGlyph::Delete);
 }
 
 } // namespace rt

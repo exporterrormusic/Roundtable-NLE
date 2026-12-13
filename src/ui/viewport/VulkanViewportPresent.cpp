@@ -122,7 +122,7 @@ void VulkanViewport::presentFrame(VkSemaphore waitSemaphore)
         VkResult fenceRes;
 
 #ifdef _WIN32
-        fenceRes = sehWaitForFences(device, m_inFlightFence, 16'000'000);
+        fenceRes = sehWaitForFences(device, m_inFlightFence, kPresentWaitNs);
         if (fenceRes == VK_ERROR_UNKNOWN)
         {
             // SEH caught an access violation inside vkWaitForFences.  Either
@@ -139,11 +139,11 @@ void VulkanViewport::presentFrame(VkSemaphore waitSemaphore)
         }
 #else
         fenceRes = vkWaitForFences(device, 1, &m_inFlightFence,
-                                    VK_TRUE, 16'000'000);
+                                    VK_TRUE, kPresentWaitNs);
 #endif
 
         if (fenceRes == VK_TIMEOUT) {
-            spdlog::warn("[DIAG-VIEWPORT] presentFrame: fence TIMEOUT (16ms)");
+            schedulePresentRetry();   // the pending frame stays queued
             return;
         }
     }
@@ -197,11 +197,12 @@ void VulkanViewport::presentFrame(VkSemaphore waitSemaphore)
 
     // Acquire swapchain image
     uint32_t imageIndex = m_swapchain->acquireNextImage(device, m_imageAvailable,
-                                                         5'000'000); // 5ms
+                                                         kPresentWaitNs);
     if (imageIndex == UINT32_MAX) {
-        handleResize();
+        handleNoSwapchainImage();
         return;
     }
+    m_acquireLateSince = {};
     if (imageIndex >= m_renderFinishedByImage.size()) {
         spdlog::error("VulkanViewport: acquired image {} without a present semaphore",
                       imageIndex);
@@ -696,6 +697,7 @@ void VulkanViewport::clearFrame()
     m_frameHeight = 0;
     m_sourceView  = VK_NULL_HANDLE;
     m_sourceTextureOwner.reset();
+    m_pendingValid = false;   // a late frame must not come back after the clear
     m_pendingTextureOwner.reset();
 
     if (m_gpuActive) {
@@ -718,6 +720,7 @@ void VulkanViewport::presentClearFrame()
         VkResult fenceRes = vkWaitForFences(device, 1, &m_inFlightFence,
                                             VK_TRUE, 2'000'000);
         if (fenceRes == VK_TIMEOUT) {
+            schedulePresentRetry();
             return;
         }
     }
@@ -731,11 +734,12 @@ void VulkanViewport::presentClearFrame()
     }
 
     uint32_t imageIndex = m_swapchain->acquireNextImage(device, m_imageAvailable,
-                                                         5'000'000); // 5ms
+                                                         kPresentWaitNs);
     if (imageIndex == UINT32_MAX) {
-        handleResize();
+        handleNoSwapchainImage();
         return;
     }
+    m_acquireLateSince = {};
     if (imageIndex >= m_renderFinishedByImage.size()) {
         spdlog::error("VulkanViewport: acquired image {} without a present semaphore",
                       imageIndex);

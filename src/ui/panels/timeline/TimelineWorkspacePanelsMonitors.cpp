@@ -291,15 +291,24 @@ void TimelineWorkspace::loadSequenceInSourceMonitor(size_t seqIdx)
     const uint32_t seqHeight = seqResolution.height > 0
         ? static_cast<uint32_t>(seqResolution.height) : 1080u;
 
+    // Resolve by identity each time. Deleting an earlier sibling shifts the
+    // old index, and deleting this sequence must never preview its successor.
+    auto findSequence = [this, project = m_project, id = seq->id()]() -> Timeline* {
+        if (m_destroying.load(std::memory_order_acquire) || !m_project ||
+            m_project != project) return nullptr;
+        for (size_t i = 0; i < project->sequenceCount(); ++i) {
+            auto* candidate = project->sequence(i);
+            if (candidate && candidate->id() == id) return candidate;
+        }
+        return nullptr;
+    };
     SourceMonitor::SequenceFrameProvider provider =
-        [this, seqIdx](int64_t tick, uint32_t w, uint32_t h, bool scrub,
+        [this, findSequence](int64_t tick, uint32_t w, uint32_t h, bool scrub,
                        ResolutionTier tier, bool still)
             -> std::shared_ptr<CachedFrame>
     {
         if (m_destroying.load(std::memory_order_acquire)) return nullptr;
-        if (!m_project || seqIdx >= m_project->sequenceCount())
-            return nullptr;
-        auto* innerTimeline = m_project->sequence(seqIdx);
+        auto* innerTimeline = findSequence();
         if (!innerTimeline) return nullptr;
         if (!m_compositeService) return nullptr;
 
@@ -333,7 +342,8 @@ void TimelineWorkspace::loadSequenceInSourceMonitor(size_t seqIdx)
         request.scrubMode = scrub;
         request.stillFrame = still;
         request.preferGpuOutput = false;
-        request.targetSequenceIndex = seqIdx;
+        request.targetSequenceIndex = m_sourceMonitor->sequenceIndex();
+        request.targetSequenceId = innerTimeline->id();
         request.caller = "TimelineWorkspace::sequenceSourceMonitor";
         // Use the isolated recursive path so this secondary consumer does
         // not populate the program monitor's LRU or last-good frame.
@@ -343,20 +353,10 @@ void TimelineWorkspace::loadSequenceInSourceMonitor(size_t seqIdx)
         return frame;
     };
 
-    // Timeline getter — resolved lazily so the source monitor never
-    // dereferences a stale Timeline* when the project changes.
-    SourceMonitor::SequenceTimelineGetter timelineGetter =
-        [this, seqIdx]() -> Timeline* {
-        if (m_destroying.load(std::memory_order_acquire)) return nullptr;
-        if (!m_project || seqIdx >= m_project->sequenceCount())
-            return nullptr;
-        return m_project->sequence(seqIdx);
-    };
-
     m_sourceMonitor->loadSequence(seqIdx, name, dur, fps,
                                    seqWidth, seqHeight,
                                    std::move(provider),
-                                   std::move(timelineGetter));
+                                   std::move(findSequence));
 }
 
 } // namespace rt

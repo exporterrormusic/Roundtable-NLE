@@ -5,6 +5,7 @@
 
 #include "widgets/TimelineRuler.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include "timeline/TimelineLayoutEngine.h"
 #include "timeline/Marker.h"
@@ -24,6 +25,8 @@ TimelineRuler::TimelineRuler(QWidget* parent)
 {
     setFixedHeight(kRulerHeight);
     setMouseTracking(true);
+    // The ruler always seeks, independently of the current track tool.
+    setCursor(Qt::ArrowCursor);
     setFocusPolicy(Qt::ClickFocus);
 
     m_font = QFont("Segoe UI");
@@ -36,6 +39,7 @@ TimelineRuler::TimelineRuler(QWidget* parent)
 void TimelineRuler::setLayoutEngine(const TimelineLayoutEngine* engine)
 {
     m_engine = engine;
+    setCursor(m_engine ? Qt::PointingHandCursor : Qt::ArrowCursor);
     update();
 }
 
@@ -116,23 +120,31 @@ void TimelineRuler::paintEvent(QPaintEvent* event)
 
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, false);
-    painter.setFont(m_font);
+    const bool dual = WorkspaceTheme::enabled(this);
+    QFont rulerFont = m_font;
+    if (dual) {
+        rulerFont.setFamily(QStringLiteral("Segoe UI"));
+        rulerFont.setPixelSize(11);
+        rulerFont.setWeight(QFont::Normal);
+    }
+    painter.setFont(rulerFont);
 
     int w = width();
     int h = height();
 
-    const auto& tc = Theme::colors();
+    const auto& tc = WorkspaceTheme::colors(dual);
 
     // Background
-    painter.fillRect(rect(), tc.surface0);
+    painter.fillRect(rect(), dual ? QColor::fromRgb(0x1e1e1e) : tc.surface0);
 
     // Bottom border line
-    painter.setPen(tc.trackDivider);
+    painter.setPen(dual ? QColor::fromRgb(0x303030) : tc.trackDivider);
     painter.drawLine(0, h - 1, w, h - 1);
 
-    // ── Render bar (Premiere Pro style colored strip at top of ruler) ─
+    // The optional layout puts the render bar next to the clips, leaving
+    // room for the playhead and labels at the top of the ruler.
     if (!m_renderBar.empty()) {
-        constexpr int barHeight = 4;
+        const int barHeight = dual ? 2 : 4;
         for (const auto& seg : m_renderBar) {
             double x0 = m_engine->timeToPixelX(seg.startTick);
             double x1 = m_engine->timeToPixelX(seg.endTick);
@@ -145,7 +157,7 @@ void TimelineRuler::paintEvent(QPaintEvent* event)
                 case RenderBarStatus::RealTime:    barColor = QColor(0x33, 0xCC, 0x33, 0x80); break;
                 default: continue;
             }
-            painter.fillRect(QRectF(x0, 0, x1 - x0, barHeight), barColor);
+            painter.fillRect(QRectF(x0, dual ? h - barHeight : 0, x1 - x0, barHeight), barColor);
         }
     }
 
@@ -183,26 +195,49 @@ void TimelineRuler::paintEvent(QPaintEvent* event)
 
     // Ruler marks
     auto marks = m_engine->computeRulerMarks();
+    const QPen majorPen = dual ? QPen(QColor::fromRgb(0x8a8a8a)) : m_majorPen;
+    const QPen minorPen = dual ? QPen(QColor::fromRgb(0x606060)) : m_minorPen;
+    const int tickEnd = dual ? h - 5 : h - 1;
+    // Keep the same tick positions at every zoom. Only expand the labels
+    // when adjacent major marks can accommodate the full timecode.
+    double labelRoom = w;
+    if (dual) {
+        const RulerMark* first = nullptr;
+        for (const auto& mark : marks) {
+            if (!mark.isMajor) continue;
+            if (first) {
+                labelRoom = m_engine->timeToPixelX(mark.tick) - m_engine->timeToPixelX(first->tick);
+                break;
+            }
+            first = &mark;
+        }
+    }
     for (const auto& mark : marks)
     {
         double px = m_engine->timeToPixelX(mark.tick);
 
         if (mark.isMajor)
         {
-            painter.setPen(m_majorPen);
-            painter.drawLine(QPointF(px, h * 0.3), QPointF(px, h - 1));
+            painter.setPen(majorPen);
+            painter.drawLine(QPointF(px, dual ? tickEnd - 8 : h * 0.3), QPointF(px, tickEnd));
 
             if (!mark.label.empty())
             {
-                painter.setPen(tc.textSecondary);
-                painter.drawText(QPointF(px + 4, h * 0.35 + painter.fontMetrics().ascent()),
-                                 QString::fromStdString(mark.label));
+                painter.setPen(dual ? QColor::fromRgb(0xbcbcbc) : tc.textSecondary);
+                QString text = QString::fromStdString(mark.label);
+                if (dual) {
+                    const auto full = QString::fromStdString(m_engine->formatTimecode(mark.tick));
+                    if (labelRoom >= painter.fontMetrics().horizontalAdvance(full) + 12)
+                        text = full;
+                }
+                painter.drawText(QPointF(px + (dual ? 5 : 4),
+                                         (dual ? 9.0 : h * 0.35) + painter.fontMetrics().ascent()), text);
             }
         }
         else
         {
-            painter.setPen(m_minorPen);
-            painter.drawLine(QPointF(px, h * 0.65), QPointF(px, h - 1));
+            painter.setPen(minorPen);
+            painter.drawLine(QPointF(px, dual ? tickEnd - 5 : h * 0.65), QPointF(px, tickEnd));
         }
     }
 
@@ -232,7 +267,7 @@ void TimelineRuler::paintEvent(QPaintEvent* event)
                 painter.setFont(mf);
                 painter.drawText(QPointF(mx + 5, h - 2),
                                  QString::fromStdString(marker.label));
-                painter.setFont(m_font); // restore
+                painter.setFont(rulerFont); // restore
             }
         }
     }
@@ -242,16 +277,19 @@ void TimelineRuler::paintEvent(QPaintEvent* event)
         double px = m_engine->timeToPixelX(m_playheadTick);
         m_lastPaintedPlayheadPx = px;  // track for correct dirty-rect erase
         painter.setPen(Qt::NoPen);
-        painter.setBrush(tc.playhead);
+        const QColor playhead = dual ? tc.dockTitleActive : tc.playhead;
+        painter.setBrush(playhead);
 
         QPolygonF triangle;
-        triangle << QPointF(px - 6, 0)
-                 << QPointF(px + 6, 0)
-                 << QPointF(px, 10);
+        triangle << QPointF(px - 6, 0) << QPointF(px + 6, 0);
+        if (dual)
+            triangle << QPointF(px + 6, 7) << QPointF(px, 13) << QPointF(px - 6, 7);
+        else
+            triangle << QPointF(px, 10);
         painter.drawPolygon(triangle);
 
         // Playhead line
-        painter.setPen(QPen(tc.playhead, 1.0));
+        painter.setPen(QPen(playhead, dual ? 2.0 : 1.0));
         painter.drawLine(QPointF(px, 10), QPointF(px, h));
     }
 
@@ -273,6 +311,7 @@ void TimelineRuler::mousePressEvent(QMouseEvent* event)
     if (event->button() == Qt::LeftButton)
     {
         m_scrubbing = true;
+        if (m_engine) setCursor(Qt::SizeHorCursor);
         scrubToPosition(event->pos().x());
     }
 }
@@ -290,6 +329,7 @@ void TimelineRuler::mouseReleaseEvent(QMouseEvent* event)
     if (event->button() == Qt::LeftButton)
     {
         m_scrubbing = false;
+        setCursor(m_engine ? Qt::PointingHandCursor : Qt::ArrowCursor);
     }
 }
 

@@ -18,7 +18,10 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QProgressDialog>
-#include <QElapsedTimer>
+#include <QPointer>
+
+#include <functional>
+#include <memory>
 
 namespace rt {
 
@@ -39,19 +42,32 @@ signals:
 private slots:
     void onVersionFetched(QNetworkReply *reply);
     void onDownloadProgress(qint64 received, qint64 total);
-    void onDownloadFinished(QNetworkReply *reply);
 
 public:
-    /// Start downloading and installing the latest version.
-    /// The download URL was already captured during check().
-    void doUpdate();
+    /// On success, request a synchronous close so the window can veto installation.
+    void doUpdate(std::function<void()> requestClose);
 
+    /// Called by closeEvent after the export and unsaved-project checks.
+    /// A failed launch vetoes shutdown. Ordinary closes have no pending installer.
+    [[nodiscard]] bool launchPendingInstaller();
+
+private:
+    friend struct UpdateCheckerTestAccess;
+    struct Download;
     QString m_githubUser;
     QString m_repoName;
     QString m_latestVersion;
     QString m_downloadUrl;
+    qint64 m_downloadSize{0};
+    QByteArray m_downloadDigest;
+    quint64 m_checkGeneration{0};
     QNetworkAccessManager *m_nam{nullptr};
-    QProgressDialog *m_progress{nullptr};
+    QPointer<QProgressDialog> m_progress;
+
+    void onDownloadFinished(QNetworkReply *reply, std::shared_ptr<Download> download,
+                            std::function<void()> requestClose);
+    std::function<bool(const QString&, const QStringList&)> m_launch;
+    std::shared_ptr<Download> m_pendingInstaller;
 };
 
 } // namespace rt

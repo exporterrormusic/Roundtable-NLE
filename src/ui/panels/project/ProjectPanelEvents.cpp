@@ -5,7 +5,6 @@
 
 #include "panels/project/ProjectPanel.h"
 
-#include <QInputDialog>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPushButton>
@@ -25,7 +24,7 @@ void ProjectPanel::keyPressEvent(QKeyEvent* event)
         if (m_projectTable->hasFocus()) {
             QString name = selectedProjectName();
             if (!name.isEmpty()) {
-                emit openProject(name);
+                emit openProject(name, selectedProjectFilePath());
                 event->accept();
                 return;
             }
@@ -34,12 +33,9 @@ void ProjectPanel::keyPressEvent(QKeyEvent* event)
     if (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) {
         if (m_projectTable->hasFocus()) {
             QString name = selectedProjectName();
-            if (!name.isEmpty()) {
-                QString fpath;
-                for (const auto& p : m_allProjects) {
-                    if (p.name == name) { fpath = p.filePath; break; }
-                }
-                emit deleteProject(name, fpath);
+            const auto path = selectedProjectFilePath();
+            if (!name.isEmpty() && !path.isEmpty()) {
+                emit deleteProject(name, path);
                 event->accept();
                 return;
             }
@@ -50,17 +46,8 @@ void ProjectPanel::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     }
-    if (event->key() == Qt::Key_F2) {
-        QString name = selectedProjectName();
-        if (!name.isEmpty()) {
-            bool ok = false;
-            QString newName = QInputDialog::getText(
-                this, "Rename Project",
-                "New name:", QLineEdit::Normal, name, &ok);
-            newName = newName.trimmed();
-            if (ok && !newName.isEmpty() && newName != name)
-                emit renameProject(name, newName);
-        }
+    if (event->key() == Qt::Key_F2 && m_projectTable->hasFocus()) {
+        promptRename(selectedProjectName(), selectedProjectFilePath());
         event->accept();
         return;
     }

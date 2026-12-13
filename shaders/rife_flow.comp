@@ -1,0 +1,69 @@
+#version 450
+// RIFE optical flow: finish one IFBlock.  Reads the 24-channel lastconv
+// output (fp32, block resolution / 2), applies PixelShuffle(2), upsamples
+// bilinearly by `scale` (align_corners = False) to the padded network size,
+// and updates flow (4 x fp32 planes: A.xy, B.xy) and mask (raw logit).
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 1) buffer Arena { uint arena[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint convOff;
+    uint flowOff;
+    uint maskOff;
+    int  padW;
+    int  padH;
+    int  scale;
+    int  first;
+} pc;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.padW || p.y >= pc.padH) return;
+
+    int bw = pc.padW / pc.scale;      // pixel-shuffled map
+    int bh = pc.padH / pc.scale;
+    int w2 = bw / 2;                  // lastconv output
+    int h2 = bh / 2;
+    uint plane2 = uint(w2 * h2);
+
+    float inv = 1.0 / float(pc.scale);
+    float sx = max(inv * (float(p.x) + 0.5) - 0.5, 0.0);
+    float sy = max(inv * (float(p.y) + 0.5) - 0.5, 0.0);
+    int x0 = int(sx);
+    int y0 = int(sy);
+    int x1 = x0 + (x0 < bw - 1 ? 1 : 0);
+    int y1 = y0 + (y0 < bh - 1 ? 1 : 0);
+    float lx = sx - float(x0);
+    float ly = sy - float(y0);
+
+    float v[5] = float[5](0.0, 0.0, 0.0, 0.0, 0.0);
+    for (int ty = 0; ty < 2; ++ty) {
+        float wy = ty == 0 ? 1.0 - ly : ly;
+        int yy = ty == 0 ? y0 : y1;
+        for (int tx = 0; tx < 2; ++tx) {
+            float w = (tx == 0 ? 1.0 - lx : lx) * wy;
+            if (w == 0.0) continue;
+            int xx = tx == 0 ? x0 : x1;
+            uint pix = uint((yy >> 1) * w2 + (xx >> 1));
+            int sub = (yy & 1) * 2 + (xx & 1);
+            for (int c = 0; c < 5; ++c) {
+                uint ch = uint(c * 4 + sub);
+                v[c] += w * uintBitsToFloat(arena[pc.convOff + ch * plane2 + pix]);
+            }
+        }
+    }
+
+    uint plane = uint(pc.padW * pc.padH);
+    uint i = uint(p.y * pc.padW + p.x);
+    float s = float(pc.scale);
+    for (uint c = 0u; c < 4u; ++c) {
+        float fd = v[c] * s;
+        if (pc.first == 0)
+            fd += uintBitsToFloat(arena[pc.flowOff + c * plane + i]);
+        arena[pc.flowOff + c * plane + i] = floatBitsToUint(fd);
+    }
+    arena[pc.maskOff + i] = floatBitsToUint(v[4]);
+}

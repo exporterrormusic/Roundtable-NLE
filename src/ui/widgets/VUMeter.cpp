@@ -5,6 +5,7 @@
 
 #include "widgets/VUMeter.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include <QPainter>
 #include <QTimerEvent>
@@ -200,7 +201,8 @@ void VUMeter::paintEvent(QPaintEvent* /*event*/)
 {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, false);
-    painter.fillRect(rect(), m_bgColor);
+    painter.fillRect(rect(), WorkspaceTheme::enabled(this)
+        ? WorkspaceTheme::colors(true).surface0 : m_bgColor);
 
     if (m_orientation == Orientation::Vertical)
         paintVertical(painter);
@@ -213,6 +215,7 @@ void VUMeter::paintEvent(QPaintEvent* /*event*/)
 
 void VUMeter::paintVertical(QPainter& painter)
 {
+    const bool dual = WorkspaceTheme::enabled(this);
     int scaleW = m_scaleVisible ? 24 : 0;
     int availW = width() - scaleW - 4;
     int spacing = 3;  // gap between channel bars
@@ -247,6 +250,8 @@ void VUMeter::paintVertical(QPainter& painter)
             QColor color;
             if (lit) {
                 color = gradientColor(segPos);
+            } else if (dual) {
+                color = QColor::fromRgb(0x282828);
             } else {
                 // Unlit segment: very dark version of the gradient color
                 QColor base = gradientColor(segPos);
@@ -325,9 +330,12 @@ void VUMeter::paintHorizontal(QPainter& painter)
 
 void VUMeter::paintScale(QPainter& painter)
 {
-    painter.setPen(Theme::colors().textDisabled);
+    const bool dual = WorkspaceTheme::enabled(this);
+    const auto& colors = WorkspaceTheme::colors(dual);
+    const auto text = dual ? colors.textSecondary : colors.textDisabled;
+    painter.setPen(text);
     QFont font = painter.font();
-    font.setPixelSize(9);
+    font.setPixelSize(dual ? 11 : 9);
     painter.setFont(font);
 
     // Premiere Pro dB markings:  0, -3, -6, -9, -12, -18, -24, -36, -48
@@ -345,9 +353,10 @@ void VUMeter::paintScale(QPainter& painter)
             painter.setPen(Theme::colors().border);
             painter.drawLine(0, y, 4, y);
             // Label
-            painter.setPen(Theme::colors().textDisabled);
+            painter.setPen(text);
             QString label = (db == 0.0f) ? QStringLiteral("0") : QString::number(static_cast<int>(db));
-            painter.drawText(0, y - 5, 22, 10, Qt::AlignRight | Qt::AlignVCenter, label);
+            painter.drawText(0, dual ? std::max(0, y - 7) : y - 5, 22, dual ? 14 : 10,
+                             Qt::AlignRight | Qt::AlignVCenter, label);
         } else {
             int meterW = width() - 4;
             int x = 2 + static_cast<int>(pos * meterW);

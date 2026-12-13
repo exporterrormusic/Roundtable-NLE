@@ -8,12 +8,26 @@
 
 #include "timeline/TimelineLayoutEngine.h"
 
+#include <QCursor>
 #include <QPainter>
 #include <QMouseEvent>
 
 #include <algorithm>
 
 namespace rt {
+
+namespace {
+template<typename Mode>
+Qt::CursorShape scrollbarHoverCursor(Mode mode)
+{
+    switch (mode) {
+    case Mode::LeftHandle:
+    case Mode::RightHandle: return Qt::SizeHorCursor;
+    case Mode::Body:        return Qt::OpenHandCursor;
+    default:                return Qt::ArrowCursor;
+    }
+}
+} // namespace
 
 NLEScrollBar::NLEScrollBar(QWidget* parent)
     : QWidget(parent)
@@ -31,6 +45,7 @@ NLEScrollBar::NLEScrollBar(QWidget* parent)
 void NLEScrollBar::setLayoutEngine(TimelineLayoutEngine* engine)
 {
     m_engine = engine;
+    if (!m_engine) setCursor(Qt::ArrowCursor);
     update();
 }
 
@@ -100,6 +115,9 @@ void NLEScrollBar::mousePressEvent(QMouseEvent* event)
     m_dragStartHandleStart = state.handleStart;
     m_dragStartHandleEnd = state.handleEnd;
     m_dragMode = hitTest(event->pos().x());
+    // A press outside the handle jumps to a new position and then pans.
+    const bool grip = m_dragMode == DragMode::LeftHandle || m_dragMode == DragMode::RightHandle;
+    setCursor(grip ? Qt::SizeHorCursor : Qt::ClosedHandCursor);
 
     if (m_dragMode == DragMode::None)
     {
@@ -124,21 +142,8 @@ void NLEScrollBar::mouseMoveEvent(QMouseEvent* event)
 
     if (m_dragMode == DragMode::None)
     {
-        // Update cursor
-        auto mode = hitTest(event->pos().x());
-        switch (mode)
-        {
-            case DragMode::LeftHandle:
-            case DragMode::RightHandle:
-                setCursor(Qt::SizeHorCursor);
-                break;
-            case DragMode::Body:
-                setCursor(Qt::OpenHandCursor);
-                break;
-            default:
-                setCursor(Qt::ArrowCursor);
-                break;
-        }
+        const auto shape = scrollbarHoverCursor(hitTest(event->pos().x()));
+        if (cursor().shape() != shape) setCursor(shape);
         return;
     }
 
@@ -182,7 +187,8 @@ void NLEScrollBar::mouseReleaseEvent(QMouseEvent* event)
     if (event->button() == Qt::LeftButton)
     {
         m_dragMode = DragMode::None;
-        setCursor(Qt::ArrowCursor);
+        setCursor(rect().contains(event->pos()) ? scrollbarHoverCursor(hitTest(event->pos().x()))
+                                                : Qt::ArrowCursor);
     }
 }
 

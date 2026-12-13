@@ -232,17 +232,31 @@ std::string exportSignatureOf(const ShotExportJob& job)
 ComfyPanel::ComfyPanel(ShowSession* show, QWidget* parent)
     : QWidget(parent)
     , m_show(show)
+    , m_viewSession(show ? show->sessionGeneration() : 0)
     , m_grabber(std::make_unique<VideoFrameGrabber>())
 {
     setupUi();
 }
 
+bool ComfyPanel::currentSession() const noexcept
+{
+    return m_show && m_show->sessionGeneration() == m_viewSession;
+}
+
 ComfyPanel::~ComfyPanel()
 {
+    m_previewDecode.request_stop();
     if (m_ffmpeg) {
         m_ffmpeg->disconnect(this);
-        m_ffmpeg->kill();
-        m_ffmpeg->waitForFinished(3000);
+        if (m_ffmpeg->state() != QProcess::NotRunning) {
+            auto* process = m_ffmpeg.data();
+            process->setParent(nullptr);
+            connect(process, &QProcess::finished, process, &QObject::deleteLater);
+            connect(process, &QProcess::errorOccurred, process, [process](QProcess::ProcessError error) {
+                if (error == QProcess::FailedToStart) process->deleteLater();
+            });
+            process->kill();
+        }
     }
 }
 
@@ -385,16 +399,20 @@ void ComfyPanel::setupUi()
     connect(m_shotTree, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem* item, int col) {
         if (col != ColApprove && col != ColRetake) return;
         const QVariant v = item->data(0, kShotIndexRole);
-        if (!v.isValid() || !m_show) return;
+        if (!v.isValid() || !currentSession()) return;
         const int index = v.toInt();
         if (index < 0 || index >= static_cast<int>(m_shots.size())) return;
-        auto& settings = m_show->pipeline().shots[m_shots[static_cast<size_t>(index)].key];
-        const RenderVersion* render = usableRender(settings);
+        const auto& key = m_shots[static_cast<size_t>(index)].key;
+        const auto& shots = m_show->pipelineView().shots;
+        const auto found = shots.find(key);
+        const RenderVersion* render = found == shots.end() ? nullptr : usableRender(found->second);
         const bool checked = item->checkState(col) == Qt::Checked;
         if (col == ColApprove && checked && !render) {
             updateShotRow(index);
             return;
         }
+        if (!checked && found == shots.end()) return;
+        auto& settings = m_show->pipeline().shots[key];
         settings.review = checked ? (col == ColApprove ? ShotReview::Approved : ShotReview::Retake)
                                   : ShotReview::Unreviewed;
         settings.reviewedRender = checked && render ? render->file : std::string{};
@@ -525,7 +543,7 @@ void ComfyPanel::setupUi()
     modeRow->addStretch();
     fl->addLayout(modeRow);
     connect(m_shotModeBtn, &QRadioButton::toggled, this, [this](bool on) {
-        if (m_updatingControls || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+        if (m_updatingControls || !currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
         auto& state = m_show->pipeline();
         const ShowShot& shot = m_shots[static_cast<size_t>(m_selected)];
         auto& settings = state.shots[shot.key];
@@ -623,9 +641,13 @@ void ComfyPanel::setupUi()
         "\"5. FACIAL EXPRESSION\" for this shot. Empty = the script's ACTION text, "
         "else the default expression on SETTINGS."));
     connect(m_expressionEdit, &QLineEdit::editingFinished, this, [this]() {
-        if (m_updatingControls || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
-        m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key].expression =
-            m_expressionEdit->text().trimmed().toStdString();
+        if (m_updatingControls || !currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+        const auto& key = m_shots[static_cast<size_t>(m_selected)].key;
+        const auto& shots = m_show->pipelineView().shots;
+        const auto it = shots.find(key);
+        const auto expression = m_expressionEdit->text().trimmed().toStdString();
+        if (it == shots.end() ? expression.empty() : it->second.expression == expression) return;
+        m_show->pipeline().shots[key].expression = expression;
     });
     fl->addWidget(m_expressionEdit);
     auto* shotRow = new QHBoxLayout;
@@ -633,7 +655,7 @@ void ComfyPanel::setupUi()
     m_fpsCombo->setObjectName(QStringLiteral("comfyShotFps"));
     updateFpsControl();
     connect(m_fpsCombo, &QComboBox::currentIndexChanged, this, [this]() {
-        if (m_updatingControls || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+        if (m_updatingControls || !currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
         m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key].fps =
             m_fpsCombo->currentData().toInt();
         updateShotRow(m_selected);
@@ -650,7 +672,7 @@ void ComfyPanel::setupUi()
         "Extra frames rendered past the end of the line (SCAIL end-of-clip bug), trimmed off again "
         "on the timeline. Default = the tail pad on SETTINGS."));
     connect(m_shotPadSpin, &QSpinBox::valueChanged, this, [this](int v) {
-        if (m_updatingControls || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+        if (m_updatingControls || !currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
         m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key].padFrames = v;
         updateShotRow(m_selected);
     });
@@ -667,12 +689,14 @@ void ComfyPanel::setupUi()
         "\"6. RUN SETTINGS\" seed for this shot. Empty = the seed on SETTINGS (else the workflow's). "
         "Render All keeps a seed typed here until a render has used it."));
     connect(m_shotSeedEdit, &QLineEdit::editingFinished, this, [this]() {
-        if (m_updatingControls || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+        if (m_updatingControls || !currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
         const QString t = m_shotSeedEdit->text().trimmed();
-        auto& settings = m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key];
+        const auto& key = m_shots[static_cast<size_t>(m_selected)].key;
+        const auto& shots = m_show->pipelineView().shots;
+        const auto it = shots.find(key);
         const int64_t seed = t.isEmpty() ? -1 : t.toLongLong();
-        if (settings.seed == seed) return;
-        settings.seed = seed;
+        if ((it == shots.end() ? -1 : it->second.seed) == seed) return;
+        m_show->pipeline().shots[key].seed = seed;
         loadFramingForSelection();   // seed line
     });
     shotRow->addWidget(m_shotSeedEdit);
@@ -732,7 +756,9 @@ void ComfyPanel::showShotContextMenu(const QPoint& pos)
     const bool busy = preparing || rendering;
     const QString what = picked.size() == 1 ? QStringLiteral("this shot")
                                             : QStringLiteral("%1 shots").arg(picked.size());
-    auto& state = m_show->pipeline();
+    if (!currentSession()) return;
+    const auto session = m_viewSession;
+    const auto& state = m_show->pipelineView();
 
     // Actions only; per-shot settings (fps, tail pad, framing, expression)
     // stay in the pane on the right, and Play is next to USE RENDER.
@@ -754,38 +780,41 @@ void ComfyPanel::showShotContextMenu(const QPoint& pos)
     QAction* setSeed = menu.addAction(QStringLiteral("Set seed…"));
     setSeed->setToolTip(QStringLiteral("Give %1 a seed of your choice.").arg(what));
     QAction* reveal = nullptr;
-    const RenderVersion* active = nullptr;
+    QString activeFile;
     if (picked.size() == 1) {
         auto it = state.shots.find(m_shots[static_cast<size_t>(picked[0])].key);
-        if (it != state.shots.end()) active = usableRender(it->second);
-        if (active) {
+        if (it != state.shots.end()) {
+            if (const auto* renderFile = usableRender(it->second))
+                activeFile = QString::fromStdString(renderFile->file);
+        }
+        if (!activeFile.isEmpty()) {
             menu.addSeparator();
             reveal = menu.addAction(QStringLiteral("Show render in folder"));
         }
     }
 
     QAction* chosen = menu.exec(m_shotTree->viewport()->mapToGlobal(pos));
-    if (!chosen) return;
+    if (!chosen || !currentSession() || session != m_viewSession) return;
     if (trim && chosen == trim) {
         playAndTrimTake(picked[0]);
     } else if (chosen == render || chosen == reroll) {
         if (chosen == reroll) {
             for (int i : picked)
-                state.shots[m_shots[static_cast<size_t>(i)].key].setFreshSeed(
+                m_show->pipeline().shots[m_shots[static_cast<size_t>(i)].key].setFreshSeed(
                     QRandomGenerator::global()->generate(), state.seed);
             loadFramingForSelection();   // seed label
         }
         startRender(picked, /*includeRendered=*/true);
     } else if (chosen == setSeed) {
         promptSeedForShots(picked);
-    } else if (active && chosen == reveal) {
-        rt::revealInExplorer(QDir::toNativeSeparators(QString::fromStdString(active->file)));
+    } else if (reveal && chosen == reveal) {
+        rt::revealInExplorer(QDir::toNativeSeparators(activeFile));
     }
 }
 
 QString ComfyPanel::fallbackSeedText() const
 {
-    const int64_t showSeed = m_show ? m_show->pipeline().seed : -1;
+    const int64_t showSeed = m_show ? m_show->pipelineView().seed : -1;
     if (showSeed >= 0) return QStringLiteral("SETTINGS seed (%1)").arg(showSeed);
     const qint64 wf = comfy::workflowSeed(m_workflowPrompt, m_workflowTargets);
     return wf >= 0 ? QStringLiteral("workflow seed (%1)").arg(wf) : QStringLiteral("workflow seed");
@@ -793,11 +822,11 @@ QString ComfyPanel::fallbackSeedText() const
 
 void ComfyPanel::promptSeedForShots(const std::vector<int>& shotIndices)
 {
-    if (!m_show || shotIndices.empty()) return;
-    auto& state = m_show->pipeline();
+    if (!currentSession() || shotIndices.empty()) return;
+    const auto session = m_viewSession;
     QString current;
     if (shotIndices.size() == 1) {
-        const int64_t s = state.seedFor(m_shots[static_cast<size_t>(shotIndices[0])].key);
+        const int64_t s = m_show->pipelineView().seedFor(m_shots[static_cast<size_t>(shotIndices[0])].key);
         if (s >= 0) current = QString::number(s);
     }
     QInputDialog dlg(this);
@@ -808,21 +837,22 @@ void ComfyPanel::promptSeedForShots(const std::vector<int>& shotIndices)
     dlg.setTextValue(current);
     if (auto* edit = dlg.findChild<QLineEdit*>())
         edit->setValidator(new QRegularExpressionValidator(QRegularExpression(QStringLiteral("\\d{0,15}")), edit));
-    if (dlg.exec() != QDialog::Accepted) return;
+    if (dlg.exec() != QDialog::Accepted || session != m_viewSession || !currentSession()) return;
     const QString t = dlg.textValue().trimmed();
     const int64_t seed = t.isEmpty() ? -1 : t.toLongLong();
     for (int i : shotIndices)
-        state.shots[m_shots[static_cast<size_t>(i)].key].seed = seed;
+        m_show->pipeline().shots[m_shots[static_cast<size_t>(i)].key].seed = seed;
     loadFramingForSelection();   // seed field
 }
 
 void ComfyPanel::playAndTrimTake(int shotIndex)
 {
-    if (!m_show || shotIndex < 0 || shotIndex >= static_cast<int>(m_shots.size())) return;
+    if (!currentSession() || shotIndex < 0 || shotIndex >= static_cast<int>(m_shots.size())) return;
     const ShowShot& shot = m_shots[static_cast<size_t>(shotIndex)];
     if (!shot.hasTake) return;
     const std::string key = shot.key;
-    if (m_show->openTakePlayerForClipId(shot.take.id)) {
+    const auto session = m_viewSession;
+    if (m_show->openTakePlayerForClipId(shot.take.id) && currentSession() && session == m_viewSession) {
         refresh();   // new length / frames; RENDER re-exports it (signature changed)
         for (int i = 0; i < static_cast<int>(m_shots.size()); ++i)
             if (m_shots[static_cast<size_t>(i)].key == key) selectShot(i);
@@ -852,6 +882,7 @@ int ComfyPanel::existingRenderCount(const ShotSettings& settings)
 
 QString ComfyPanel::batchStatusFor(const std::string& key) const
 {
+    if (!currentSession() || m_batchSession != m_viewSession) return {};
     if (m_ffmpeg) {
         if (m_currentExport.key == key) return QStringLiteral("PREPARING");
         for (const auto& item : m_exportQueue)
@@ -878,8 +909,8 @@ QString ComfyPanel::batchStatusFor(const std::string& key) const
 
 const RenderVersion* ComfyPanel::shownRender() const
 {
-    if (!m_show || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return nullptr;
-    const auto& state = m_show->pipeline();
+    if (!currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return nullptr;
+    const auto& state = m_show->pipelineView();
     auto it = state.shots.find(m_shots[static_cast<size_t>(m_selected)].key);
     if (it == state.shots.end() || it->second.renders.empty()) return nullptr;
     const auto& rs = it->second.renders;
@@ -919,7 +950,7 @@ void ComfyPanel::rebuildRenderStrip()
 
     const ShotSettings* settings = nullptr;
     if (m_show && m_selected >= 0 && m_selected < static_cast<int>(m_shots.size())) {
-        const auto& state = m_show->pipeline();
+        const auto& state = m_show->pipelineView();
         auto it = state.shots.find(m_shots[static_cast<size_t>(m_selected)].key);
         if (it != state.shots.end()) settings = &it->second;
     }
@@ -957,7 +988,9 @@ void ComfyPanel::rebuildRenderStrip()
             const std::string file = r.file;
             m_grabber->requestStill(view, file, 0.35 * mediaDuration(file), view->requestSize(),
                                     [guard](const QImage& img) { if (guard) guard->setPoster(img); });
-            connect(view, &VideoFrameView::clicked, this, [this, index]() { useRender(index, true); });
+            connect(view, &VideoFrameView::clicked, this, [this, index, session = m_viewSession]() {
+                if (m_viewSession == session) useRender(index, true);
+            });
             connect(view, &VideoFrameView::hoverScrubbed, this, [this, guard, file](double f) {
                 if (!guard) return;
                 m_grabber->requestLive(guard, file, f * mediaDuration(file), guard->requestSize(),
@@ -965,8 +998,8 @@ void ComfyPanel::rebuildRenderStrip()
                                        VideoFrameGrabber::HoverScrub);
             });
             connect(view, &VideoFrameView::hoverEnded, this, [guard]() { if (guard) guard->showPoster(); });
-            connect(view, &QWidget::customContextMenuRequested, this, [this, guard, index](const QPoint& pos) {
-                if (guard) showRenderMenu(index, guard->mapToGlobal(pos));
+            connect(view, &QWidget::customContextMenuRequested, this, [this, guard, index, session = m_viewSession](const QPoint& pos) {
+                if (guard && m_viewSession == session) showRenderMenu(index, guard->mapToGlobal(pos));
             });
             m_renderThumbs.push_back({view, caption, index});
         }
@@ -978,7 +1011,7 @@ void ComfyPanel::rebuildRenderStrip()
 void ComfyPanel::updateRenderStripMarks()
 {
     if (!m_show || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
-    const auto& state = m_show->pipeline();
+    const auto& state = m_show->pipelineView();
     auto it = state.shots.find(m_shots[static_cast<size_t>(m_selected)].key);
     if (it == state.shots.end()) return;
     const RenderVersion* used = usableRender(it->second);
@@ -987,6 +1020,7 @@ void ComfyPanel::updateRenderStripMarks()
     const int total = static_cast<int>(m_renderThumbs.size());
     int n = total;
     for (auto& t : m_renderThumbs) {
+        if (t.index < 0 || t.index >= static_cast<int>(it->second.renders.size())) continue;
         const RenderVersion& r = it->second.renders[static_cast<size_t>(t.index)];
         const bool isUsed = used && used->file == r.file;
         if (t.view) t.view->setOutline(big && big->file == r.file ? tc.accent : isUsed ? tc.success : QColor());
@@ -1008,9 +1042,12 @@ bool ComfyPanel::isRendering() const
 
 void ComfyPanel::useRender(int renderIndex, bool showBig)
 {
-    if (m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
-    auto& settings = m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key];
-    if (renderIndex < 0 || renderIndex >= static_cast<int>(settings.renders.size())) return;
+    if (!currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+    const auto& key = m_shots[static_cast<size_t>(m_selected)].key;
+    const auto& shots = m_show->pipelineView().shots;
+    const auto it = shots.find(key);
+    if (it == shots.end() || renderIndex < 0 || renderIndex >= static_cast<int>(it->second.renders.size())) return;
+    auto& settings = m_show->pipeline().shots.at(key);
     const RenderVersion* previous = usableRender(settings);
     if (!previous || previous->file != settings.renders[static_cast<size_t>(renderIndex)].file) {
         settings.review = ShotReview::Unreviewed;
@@ -1026,8 +1063,13 @@ void ComfyPanel::useRender(int renderIndex, bool showBig)
 
 void ComfyPanel::showRenderMenu(int renderIndex, const QPoint& globalPos)
 {
-    if (m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
-    const auto& settings = m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key];
+    if (!currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+    const auto session = m_viewSession;
+    const auto key = m_shots[static_cast<size_t>(m_selected)].key;
+    const auto& shots = m_show->pipelineView().shots;
+    const auto it = shots.find(key);
+    if (it == shots.end()) return;
+    const auto& settings = it->second;
     if (renderIndex < 0 || renderIndex >= static_cast<int>(settings.renders.size())) return;
     const QString file = QString::fromStdString(settings.renders[static_cast<size_t>(renderIndex)].file);
     const RenderVersion* used = usableRender(settings);
@@ -1047,7 +1089,17 @@ void ComfyPanel::showRenderMenu(int renderIndex, const QPoint& globalPos)
     menu.addSeparator();
     QAction* del = menu.addAction(QStringLiteral("Delete from disk…"));
     QAction* chosen = menu.exec(globalPos);
-    if (!chosen) return;
+    // The menu and deferred deletion can outlive a render update or switch.
+    const auto stillSelected = [this, session, key, renderIndex, file]() {
+        if (!currentSession() || session != m_viewSession || m_selected < 0 ||
+            m_selected >= static_cast<int>(m_shots.size()) || m_shots[static_cast<size_t>(m_selected)].key != key)
+            return false;
+        const auto& current = m_show->pipelineView().shots;
+        const auto found = current.find(key);
+        return found != current.end() && renderIndex < static_cast<int>(found->second.renders.size()) &&
+               QString::fromStdString(found->second.renders[static_cast<size_t>(renderIndex)].file) == file;
+    };
+    if (!chosen || !stillSelected()) return;
     if (reuseSeed && chosen == reuseSeed) {
         m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key].seed = renderSeed;
         // Deferred: rebuilding the strip deletes the thumbnail this menu came from.
@@ -1060,26 +1112,36 @@ void ComfyPanel::showRenderMenu(int renderIndex, const QPoint& globalPos)
         rt::revealInExplorer(QDir::toNativeSeparators(file));
     } else if (chosen == del) {
         // Deferred: rebuilding the strip deletes the thumbnail this menu came from.
-        QTimer::singleShot(0, this, [this, renderIndex]() { deleteRender(renderIndex); });
+        QTimer::singleShot(0, this, [this, renderIndex, stillSelected]() {
+            if (stillSelected()) deleteRender(renderIndex);
+        });
     }
 }
 
 void ComfyPanel::deleteRender(int renderIndex)
 {
-    if (m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
-    auto& settings = m_show->pipeline().shots[m_shots[static_cast<size_t>(m_selected)].key];
-    if (renderIndex < 0 || renderIndex >= static_cast<int>(settings.renders.size())) return;
-    const std::string file = settings.renders[static_cast<size_t>(renderIndex)].file;
+    if (!currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+    const auto session = m_viewSession;
+    const auto key = m_shots[static_cast<size_t>(m_selected)].key;
+    const auto& shots = m_show->pipelineView().shots;
+    const auto it = shots.find(key);
+    if (it == shots.end() || renderIndex < 0 || renderIndex >= static_cast<int>(it->second.renders.size())) return;
+    const std::string file = it->second.renders[static_cast<size_t>(renderIndex)].file;
     const QString name = QFileInfo(QString::fromStdString(file)).fileName();
     if (QMessageBox::question(this, QStringLiteral("Delete render"),
-            QStringLiteral("Move %1 to the Recycle Bin?").arg(name)) != QMessageBox::Yes)
+            QStringLiteral("Move %1 to the Recycle Bin?").arg(name)) != QMessageBox::Yes ||
+        session != m_viewSession || !currentSession())
         return;
+    const auto current = shots.find(key);
+    if (current == shots.end() || renderIndex >= static_cast<int>(current->second.renders.size()) ||
+        current->second.renders[static_cast<size_t>(renderIndex)].file != file) return;
     stopShotPlayback();
     if (QFileInfo::exists(QString::fromStdString(file)) && !QFile::moveToTrash(QString::fromStdString(file))) {
         QMessageBox::warning(this, QStringLiteral("Delete render"),
                              QStringLiteral("Could not delete %1 (is it open in another program?)").arg(name));
         return;
     }
+    auto& settings = m_show->pipeline().shots.at(key);
     if (settings.reviewedRender == file) {
         settings.review = ShotReview::Unreviewed;
         settings.reviewedRender.clear();
@@ -1379,7 +1441,7 @@ void ComfyPanel::commitRenderTrim(double in, double out)
 
 void ComfyPanel::commitTrim(double in, double out)
 {
-    if (m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+    if (!currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
     ShowShot& shot = m_shots[static_cast<size_t>(m_selected)];
     if (std::abs(in - shot.take.start) < 1e-6 && std::abs(out - shot.take.end) < 1e-6) return;
     if (!m_show->setTakeInOut(shot.take.id, in, out)) { updateTransport(); return; }
@@ -1401,6 +1463,7 @@ bool ComfyPanel::isExportable(const ShowShot& shot) const
 void ComfyPanel::refresh()
 {
     if (!m_show) return;
+    m_viewSession = m_show->sessionGeneration();
     const std::string selectedKey = (m_selected >= 0 && m_selected < static_cast<int>(m_shots.size()))
         ? m_shots[static_cast<size_t>(m_selected)].key : std::string{};
 
@@ -1408,7 +1471,7 @@ void ComfyPanel::refresh()
     m_selected = -1;
 
     m_updatingControls = true;
-    const auto& state = m_show->pipeline();
+    const auto& state = m_show->pipelineView();
     m_outputDirEdit->setText(QString::fromStdString(state.outputDir));
     m_outputDirEdit->setPlaceholderText(defaultOutputDir());
     m_defaultPadSpin->setValue(state.defaultPadFrames);
@@ -1423,13 +1486,11 @@ void ComfyPanel::refresh()
     m_shotTree->clear();
     m_shotItems.assign(m_shots.size(), nullptr);
     if (!m_show->isShotScript()) {
-        updateFpsControl();
+        loadFramingForSelection();
         m_hintLabel->setText(QStringLiteral(
             "Load a SHOT | ACTION | SCRIPT script on the AUDIO page, import your green-screen video and pick takes."));
-        m_framingEditor->setSource(QImage(), 0, 0);
-        m_framingTitle->clear();
         m_shotTree->setSortingEnabled(true);
-        updateExportSummary();
+        refreshRenderPage();
         return;
     }
 
@@ -1500,7 +1561,7 @@ void ComfyPanel::updateShotRow(int index)
 
     const auto& tc = Theme::colors();
     const ShowShot& shot = m_shots[static_cast<size_t>(index)];
-    const auto& state = m_show->pipeline();
+    const auto& state = m_show->pipelineView();
     item->setText(ColOrder, QString::number(index + 1));
     item->setData(ColOrder, kSortValueRole, index + 1);
     item->setText(ColShot, shot.shot.empty() ? QStringLiteral("SET SHOT") : QString::fromStdString(shot.shot));
@@ -1574,7 +1635,7 @@ void ComfyPanel::updateExportSummary()
     for (const auto& s : m_shots) {
         if (isExportable(s)) {
             ++ready;
-            const auto& settings = m_show->pipeline().shots;
+            const auto& settings = m_show->pipelineView().shots;
             const auto it = settings.find(s.key);
             if (it == settings.end() || needsRender(it->second)) ++toRender;
         }
@@ -1626,7 +1687,7 @@ void ComfyPanel::updateFpsControl(const ShowShot* shot)
     } else {
         m_fpsCombo->addItem(QStringLiteral("16 fps"), kScailDefaultFps);
         m_fpsCombo->addItem(QStringLiteral("12 fps (long shots)"), kScailReducedFps);
-        if (shot) m_fpsCombo->setCurrentIndex(m_fpsCombo->findData(m_show->pipeline().fpsFor(shot->key)));
+        if (shot) m_fpsCombo->setCurrentIndex(m_fpsCombo->findData(m_show->pipelineView().fpsFor(shot->key)));
         m_fpsCombo->setToolTip(QStringLiteral("\"1. DRIVING VIDEO\" force_rate. Use 12 for long shots."));
     }
     m_fpsCombo->setEnabled(shot && !h3);
@@ -1659,7 +1720,7 @@ void ComfyPanel::loadFramingForSelection()
     }
 
     const ShowShot& shot = m_shots[static_cast<size_t>(m_selected)];
-    const auto& state = m_show->pipeline();
+    const auto& state = m_show->pipelineView();
     const bool closeUp = shot.shot == "CLOSE-UP";
     const QSize src = sourceSize(shot.take.sourceFile);
     const auto settingsIt = state.shots.find(shot.key);
@@ -1714,8 +1775,8 @@ void ComfyPanel::loadFramingForSelection()
     const std::string path = shot.take.sourceFile;
     const int selected = m_selected;
     const double t = shot.take.start + 0.35 * std::max(0.0, shot.take.end - shot.take.start);
-    m_grabber->requestStill(this, path, t, kPreviewFrameSize, [self, selected, src](const QImage& image) {
-        if (!self || self->m_selected != selected) return;
+    m_grabber->requestStill(this, path, t, kPreviewFrameSize, [self, selected, src, session = m_viewSession](const QImage& image) {
+        if (!self || self->m_selected != selected || !self->currentSession() || self->m_viewSession != session) return;
         self->m_sourceFrame = image;
         self->m_framingEditor->setSource(image, src.width(), src.height());
         self->updateOutputPreview();
@@ -1725,7 +1786,7 @@ void ComfyPanel::loadFramingForSelection()
 
 void ComfyPanel::applyFraming(const ShotFraming& framing, bool commit)
 {
-    if (m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
+    if (!currentSession() || m_selected < 0 || m_selected >= static_cast<int>(m_shots.size())) return;
     const ShowShot& shot = m_shots[static_cast<size_t>(m_selected)];
     auto& state = m_show->pipeline();
     if (m_shotModeBtn->isChecked()) {
@@ -1867,6 +1928,12 @@ void ComfyPanel::prepareShots(const std::vector<int>& indices, std::function<voi
     m_ffmpeg->setProcessChannelMode(QProcess::MergedChannels);
     connect(m_ffmpeg, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
         const QString output = QString::fromLocal8Bit(m_ffmpeg->readAll()).trimmed();
+        if (!currentSession() || m_viewSession != m_batchSession || m_exportCancelled) {
+            m_exportQueue.clear();
+            m_afterExport = nullptr;
+            finishExport(tr("Shot preparation stopped after cancellation or a script change."));
+            return;
+        }
         const bool ok = status == QProcess::NormalExit && exitCode == 0 &&
                         QFileInfo(QString::fromStdString(m_currentExport.job.outputFile)).size() > 0;
         if (!ok && m_currentExport.job.videoEncoder == "h264_nvenc" && status == QProcess::NormalExit) {
@@ -1947,7 +2014,7 @@ void ComfyPanel::finishExport(const QString& message)
         return;
     }
     m_renderStatus->setText(message);
-    if (then) then();
+    if (then && currentSession() && m_viewSession == m_batchSession) then();
 }
 
 } // namespace rt

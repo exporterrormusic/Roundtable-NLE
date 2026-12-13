@@ -62,6 +62,8 @@ SampleBuffer SampleBuffer::mapFile(const std::filesystem::path& path,
 {
     SampleBuffer buffer;
     if (count == 0 || byteOffset % sizeof(float) != 0) return buffer;
+    if (count > (std::numeric_limits<uint64_t>::max() - byteOffset) / sizeof(float))
+        return buffer;
     const uint64_t needed = byteOffset + count * sizeof(float);
 
     void* view = nullptr;

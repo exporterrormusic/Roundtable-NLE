@@ -22,7 +22,9 @@ namespace rt {
 
 // Forward declarations
 class Timeline;
+class SequenceClip;
 class AssetDatabase;
+class AudioSessionStore;
 class CommandStack;
 
 /// The top-level project container.
@@ -62,6 +64,9 @@ public:
     /// Number of sequences in the project.
     [[nodiscard]] size_t sequenceCount() const noexcept { return m_sequences.size(); }
 
+    /// Invalidate snapshots when sequence membership or ordering changes.
+    [[nodiscard]] uint64_t sequenceRevision() const noexcept { return m_sequenceRevision; }
+
     /// Access a sequence by index.
     [[nodiscard]] Timeline* sequence(size_t index) noexcept;
     [[nodiscard]] const Timeline* sequence(size_t index) const noexcept;
@@ -75,20 +80,28 @@ public:
     /// Add a new empty sequence. Returns the new sequence and its index.
     Timeline* addSequence(const std::string& name = "");
 
-    /// Add a pre-built sequence (takes ownership). Returns the new sequence.
-    Timeline* addSequence(std::unique_ptr<Timeline> seq);
+    /// Takes ownership only when all nested references resolve.
+    Timeline* addSequence(std::unique_ptr<Timeline>&& seq);
 
     /// Duplicate an existing sequence. Returns the new copy and its index.
     Timeline* duplicateSequence(size_t srcIndex);
 
-    /// Remove a sequence by index. Cannot remove the last one.
+    /// Resolve by session identity, falling back to the index only for
+    /// unbound clips. A missing target returns sequenceCount().
+    [[nodiscard]] size_t resolveSequenceIndex(const SequenceClip& clip) const;
+    [[nodiscard]] bool canNestSequence(size_t parent, size_t child) const;
+    [[nodiscard]] bool canRemoveSequence(size_t index) const;
+    /// Validate the whole graph before updating any cached indices or IDs.
+    bool refreshSequenceReferences();
+
+    /// Remove an unreferenced sequence. Replace the last one with an empty sequence.
     bool removeSequence(size_t index);
 
     /// Extract a sequence (remove + return ownership). For undo support.
     std::unique_ptr<Timeline> extractSequence(size_t index);
 
-    /// Insert a previously extracted sequence at a specific index. For undo support.
-    void insertSequence(size_t index, std::unique_ptr<Timeline> seq);
+    /// Insert a previously extracted sequence. On failure the caller keeps ownership.
+    bool insertSequence(size_t index, std::unique_ptr<Timeline>&& seq);
 
     /// Generate a unique sequence name (e.g. "Sequence 2", "Sequence 3").
     [[nodiscard]] std::string nextSequenceName() const;
@@ -172,7 +185,13 @@ public:
     /// empty list removes the file's entry.
     void setSourceMarkersFor(const std::filesystem::path& media, std::vector<Marker> markers);
 
-    // ── AudioSync state (opaque blob serialized by the AudioSync panel) ─
+    // ── AudioSync state ─────────────────────────────────────────────────
+    /// Created lazily by the audio UI. Core can own and move the live store
+    /// without constructing it or needing any of its UI dependencies.
+    [[nodiscard]] std::shared_ptr<AudioSessionStore> audioSessions() const noexcept { return m_audioSessions; }
+    void setAudioSessions(std::shared_ptr<AudioSessionStore> sessions) { m_audioSessions = std::move(sessions); }
+
+    /// The opaque serialized payload remains available without a live store.
     [[nodiscard]] const std::vector<uint8_t>& audioSyncBlob() const noexcept { return m_audioSyncBlob; }
     void setAudioSyncBlob(std::vector<uint8_t> blob) { m_audioSyncBlob = std::move(blob); }
 
@@ -181,6 +200,12 @@ public:
     static std::unique_ptr<Project> createNew(const std::string& name = "Untitled");
 
 private:
+    friend class ProjectSerializer;
+    // Forward links are resolvable only after the last sequence has loaded.
+    Timeline* appendSequenceForLoad();
+    bool prepareSequenceWrite(std::vector<std::unique_ptr<Timeline>>& overrides) const;
+    void bindCommandHistory();
+
     std::string                    m_name{"Untitled"};
     std::string                    m_show;            ///< Show assignment (per-show defaults)
     std::filesystem::path          m_filePath;
@@ -188,10 +213,13 @@ private:
     uint32_t                       m_formatVersion{2};  // v2 = C++ rewrite
     Settings                       m_settings;
     std::vector<std::unique_ptr<Timeline>> m_sequences;
+    uint64_t                       m_sequenceRevision{0};
     size_t                         m_activeSequence{0};
     std::vector<size_t>            m_openSequenceIndices{0};
     std::unique_ptr<AssetDatabase> m_assets;
+    std::shared_ptr<AudioSessionStore> m_audioSessions;
     std::unique_ptr<CommandStack>  m_commands;
+    size_t                        m_dirtyListenerId{0};
     std::vector<std::filesystem::path> m_binFiles;
     std::vector<BinFolder>         m_binFolders;
     std::vector<BinItem>           m_binItems;   // v14+ rich bin model

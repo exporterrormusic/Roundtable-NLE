@@ -8,6 +8,7 @@
 #include "project/schema/ClipSchemas.h"
 #include "timeline/Clip.h"
 #include "timeline/Timeline.h"
+#include "timeline/SequenceReferences.h"
 
 #include <spdlog/spdlog.h>
 
@@ -202,6 +203,16 @@ void applyDelta(Timeline& live, ModelDelta& delta, DeltaSide side)
     const DeltaSequenceState& state = side == DeltaSide::After ? delta.after : delta.before;
     const auto& copies = side == DeltaSide::After ? delta.clipsAfter : delta.clipsBefore;
 
+    if (live.owningProject()) {
+        for (const auto& [id, copy] : copies) {
+            auto* nested = dynamic_cast<const SequenceClip*>(copy.get());
+            if (nested && !canPlaceSequence(live, *nested)) {
+                spdlog::warn("[EDIT] Cannot restore nested clip {} in this project", id);
+                return;
+            }
+        }
+    }
+
     // Take every track and clip out of the live sequence, keyed by id.
     std::unordered_map<uint64_t, std::unique_ptr<Track>> trackPool;
     std::unordered_map<uint64_t, std::unique_ptr<Clip>> clipPool;
@@ -266,6 +277,9 @@ void applyDelta(Timeline& live, ModelDelta& delta, DeltaSide side)
                     delta.parkClip(std::move(object));   // type changed: keep it alive
                     clips.push_back(copy->second->cloneForSnapshot());
                 }
+                if (auto* nested = dynamic_cast<SequenceClip*>(clips.back().get()))
+                    if (auto* project = live.owningProject())
+                        bindSequenceReference(*project, *nested);
             } else if (object) {
                 clips.push_back(std::move(object));
             } else {

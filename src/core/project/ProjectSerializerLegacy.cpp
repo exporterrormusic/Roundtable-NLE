@@ -251,11 +251,8 @@ std::unique_ptr<Project> ProjectSerializer::deserializeLegacy(const std::vector<
         }
 
         case Section_Sequences: {
+            if (hasSequencesSection) return nullptr;
             hasSequencesSection = true;
-
-            // Clear the default sequence created by constructor
-            while (project->sequenceCount() > 1)
-                project->removeSequence(project->sequenceCount() - 1);
 
             const uint32_t seqCount = sr.readCount(kMaxSequences, 36);
             uint32_t activeIndex = sr.readU32();
@@ -270,10 +267,7 @@ std::unique_ptr<Project> ProjectSerializer::deserializeLegacy(const std::vector<
                     while (tl->trackCount() > 0)
                         tl->removeTrack(0);
                 } else {
-                    tl = project->addSequence("");
-                    // Remove the default V1+A1 tracks added by addSequence
-                    while (tl->trackCount() > 0)
-                        tl->removeTrack(0);
+                    tl = project->appendSequenceForLoad();
                 }
 
                 // Read sequence metadata

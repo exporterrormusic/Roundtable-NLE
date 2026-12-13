@@ -175,13 +175,12 @@ std::unique_ptr<Command> EditOperations::splitClipInternal(
     compound->addCommand(std::make_unique<TrimClipCommand>(
         track, clipId,
         clip->timelineIn(), leftDuration, clip->sourceIn()));
-    compound->addCommand(sliceClipKeyframesCommand(*clip, 0, leftDuration));
 
-    // 2. Clone the clip for the right half
+    // 2. Clone the clip for the right half. Both halves keep every key
+    //    (Premiere): keys use clip-local timeline ticks, so the right half's
+    //    move back by leftDuration and each key stays on its timeline tick.
     auto rightClip = clip->clone();
-    // Keys use clip-local timeline ticks, independently of sourceIn/speed.
-    // The key at the cut belongs to the right half at local tick zero.
-    sliceClipKeyframes(*rightClip, leftDuration, clip->duration());
+    rebaseClipKeyframes(*rightClip, leftDuration);
     rightClip->setTimelineIn(splitTime);
     rightClip->setDuration(rightDuration);
     // leftDuration is in timeline ticks; convert to source ticks for sourceIn.

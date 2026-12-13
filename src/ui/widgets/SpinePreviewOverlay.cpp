@@ -4,6 +4,7 @@
 
 #include "widgets/SpinePreviewWidget.h"
 #include "Theme.h"
+#include "viewport/SafeMarginsPaint.h"
 #include "spine/SpineEngine.h"
 #include <QPainter>
 #include <QPainterPath>
@@ -212,24 +213,8 @@ void SpinePreviewWidget::drawTransformOverlay(QPainter& painter)
         painter.drawRect(canvasRect);
 
         // Safe area guides (action-safe 90% + title-safe 80%)
-        if (m_showSafeAreas) {
-            QColor safeColor = Theme::colors().textPrimary; safeColor.setAlpha(80);
-            QPen safePen(safeColor, 1, Qt::DashLine);
-            painter.setPen(safePen);
-            painter.setBrush(Qt::NoBrush);
-
-            // Action safe (90% — 5% inset on each side)
-            QRectF actionSafe = canvasRect;
-            actionSafe.adjust(canvasRect.width() * 0.05, canvasRect.height() * 0.05,
-                             -canvasRect.width() * 0.05, -canvasRect.height() * 0.05);
-            painter.drawRect(actionSafe);
-
-            // Title safe (80% — 10% inset on each side)
-            QRectF titleSafe = canvasRect;
-            titleSafe.adjust(canvasRect.width() * 0.1, canvasRect.height() * 0.1,
-                            -canvasRect.width() * 0.1, -canvasRect.height() * 0.1);
-            painter.drawRect(titleSafe);
-        }
+        if (m_showSafeAreas)
+            safemargins::paint(painter, canvasRect);
     }
 
     for (size_t i = 0; i < m_layers.size(); ++i) {

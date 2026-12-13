@@ -48,13 +48,13 @@ bool OverlayPanDrag::move(QMouseEvent* event)
 
 void OverlayPanDrag::release(QMouseEvent* /*event*/)
 {
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
 }
 
 void OverlayPanDrag::cancel()
 {
     if (m_w.m_vulkanVp) m_w.m_vulkanVp->setViewPan(m_startPanX, m_startPanY);
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     m_w.update();
 }
 
@@ -269,7 +269,7 @@ void OverlayTransformDrag::release(QMouseEvent* /*event*/)
     float newSX = editScaleX(m_w.m_overlay);
     float newSY = editScaleY(m_w.m_overlay);
     float newRot = editRotation(m_w.m_overlay);
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     emit m_w.transformDragFinished(oldPX, oldPY, oldSX, oldSY, oldRot,
                                    newPX, newPY, newSX, newSY, newRot);
 }
@@ -280,7 +280,7 @@ void OverlayTransformDrag::cancel()
     setEditScale(m_w.m_overlay, m_startScX, m_startScY);
     setEditRotation(m_w.m_overlay, m_startRot);
     m_w.syncMaskOwnerToEditedOuterTransform();
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     m_w.update();
 }
 
@@ -342,7 +342,7 @@ void OverlayAnchorDrag::release(QMouseEvent* /*event*/)
     const float oldY = m_startAnchorY;
     const float newX = m_w.m_overlay.anchorX;
     const float newY = m_w.m_overlay.anchorY;
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     emit m_w.transformAnchorDragFinished(oldX, oldY, newX, newY);
 }
 
@@ -350,7 +350,7 @@ void OverlayAnchorDrag::cancel()
 {
     m_w.m_overlay.anchorX = m_startAnchorX;
     m_w.m_overlay.anchorY = m_startAnchorY;
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     m_w.update();
 }
 
@@ -415,7 +415,7 @@ void OverlayCropDrag::release(QMouseEvent* /*event*/)
     const float oldT = m_startCrop[2], oldB = m_startCrop[3];
     const float newL = m_w.m_overlay.cropL, newR = m_w.m_overlay.cropR;
     const float newT = m_w.m_overlay.cropT, newB = m_w.m_overlay.cropB;
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     emit m_w.cropDragFinished(oldL, oldR, oldT, oldB, newL, newR, newT, newB);
 }
 
@@ -425,7 +425,7 @@ void OverlayCropDrag::cancel()
     m_w.m_overlay.cropR = m_startCrop[1];
     m_w.m_overlay.cropT = m_startCrop[2];
     m_w.m_overlay.cropB = m_startCrop[3];
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     m_w.update();
 }
 
@@ -532,7 +532,7 @@ void OverlayMotionHandleDrag::release(QMouseEvent* /*event*/)
                 applyHandles(oldInX, oldInY, oldOutX, oldOutY);
             }));
     }
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
 }
 
 void OverlayMotionHandleDrag::cancel()
@@ -554,7 +554,7 @@ void OverlayMotionHandleDrag::cancel()
             }
         emit m_w.motionPathLiveUpdate();
     }
-    m_w.applyCursor(Qt::ArrowCursor);
+    m_w.applyToolCursor();
     m_w.update();
 }
 
@@ -604,7 +604,7 @@ bool OverlayPenPointDrag::move(QMouseEvent* event)
 void OverlayPenPointDrag::release(QMouseEvent* event)
 {
     m_w.m_penHoverWidget = event->position();
-    m_w.applyCursor(TransformOverlayWidget::penCursor());
+    m_w.applyToolCursor();
     m_w.update();
 }
 
@@ -627,13 +627,13 @@ void OverlayShapeDrag::release(QMouseEvent* event)
 {
     m_w.updateShapeMask(event->position(), event->modifiers());
     m_w.commitShapeMask();
-    m_w.applyCursor(Qt::CrossCursor);
+    m_w.applyToolCursor();
 }
 
 void OverlayShapeDrag::cancel()
 {
     m_w.cancelShapeMask();
-    m_w.applyCursor(Qt::CrossCursor);
+    m_w.applyToolCursor();
 }
 
 } // namespace rt

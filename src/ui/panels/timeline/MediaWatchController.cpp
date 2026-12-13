@@ -12,9 +12,11 @@
 #include "panels/project/ProjectBin.h"
 
 #include "playback/MediaPool.h"
+#include "project/RenderStateHash.h"
 #include "timeline/AudioClip.h"
 #include "timeline/Clip.h"
 #include "timeline/ImageClip.h"
+#include "timeline/PngPuppetClip.h"
 #include "timeline/TierListClip.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
@@ -42,10 +44,11 @@ namespace {
 std::pair<std::uintmax_t, std::int64_t> mediaFileSig(const std::string& p)
 {
     std::error_code ec;
-    std::uintmax_t sz = std::filesystem::file_size(p, ec);
+    const auto file = utf8ToPath(p);
+    std::uintmax_t sz = std::filesystem::file_size(file, ec);
     if (ec) sz = 0;
     std::error_code ec2;
-    auto lwt = std::filesystem::last_write_time(p, ec2);
+    auto lwt = std::filesystem::last_write_time(file, ec2);
     std::int64_t mt = ec2 ? 0
         : static_cast<std::int64_t>(lwt.time_since_epoch().count());
     return {sz, mt};
@@ -190,7 +193,7 @@ void MediaWatchController::rescan()
             for (const auto& p : pending) {
                 std::error_code ec;
                 // A still-missing file is mid-rewrite — requeue and wait.
-                if (!std::filesystem::exists(p, ec)) {
+                if (!std::filesystem::exists(utf8ToPath(p), ec)) {
                     spdlog::warn("[LIVE-RELOAD] debounce: '{}' missing "
                                  "(mid-rewrite) — requeue", p);
                     m_pending.insert(p);
@@ -222,7 +225,7 @@ void MediaWatchController::rescan()
                 spdlog::warn("[LIVE-RELOAD] debounce: '{}' content changed — "
                              "refreshing", p);
                 if (m_cfg.onMediaChanged)
-                    m_cfg.onMediaChanged(std::filesystem::path(p));
+                    m_cfg.onMediaChanged(utf8ToPath(p));
             }
             if (!m_pending.empty())
                 m_debounce->start();
@@ -242,7 +245,14 @@ void MediaWatchController::rescan()
             auto* clip = track->clip(ci);
             if (!clip) continue;
             std::string mp;
-            if      (auto* v = dynamic_cast<VideoClip*>(clip)) mp = v->mediaPath();
+            if (auto* v = dynamic_cast<VideoClip*>(clip)) {
+                mp = v->mediaPath();
+                if (!v->videoMutePath().empty()) candidates.insert(normalizedWatchPath(v->videoMutePath()));
+                if (!v->videoTalkPath().empty()) candidates.insert(normalizedWatchPath(v->videoTalkPath()));
+            } else if (auto* puppet = dynamic_cast<PngPuppetClip*>(clip)) {
+                for (const auto& path : puppet->facePaths())
+                    if (!path.empty()) candidates.insert(normalizedWatchPath(path));
+            }
             else if (auto* i = dynamic_cast<ImageClip*>(clip)) mp = i->mediaPath();
             else if (auto* a = dynamic_cast<AudioClip*>(clip)) mp = a->mediaPath();
             else if (auto* tier = dynamic_cast<TierListClip*>(clip)) {
@@ -302,7 +312,7 @@ void MediaWatchController::rescan()
         for (const auto& p : all) {
             if (stop.stop_requested()) return;
             std::error_code ec;
-            if (std::filesystem::exists(p, ec) && !ec) {
+            if (std::filesystem::exists(utf8ToPath(p), ec) && !ec) {
                 existing.insert(p);
                 sigs.emplace(p, mediaFileSig(p));
             }
@@ -318,6 +328,14 @@ void MediaWatchController::rescan()
                 }
                 m_scanInFlight = false;
                 applyScan(candidates, existing, sigs);
+                // A forced rescan during this pass can follow a live swap.
+                // Never restore that file's old signature from a late scan.
+                if (!m_scanQueued || !m_lastWant.empty()) {
+                    std::erase_if(sigs, [&](const auto& entry) {
+                        return !candidates.contains(entry.first);
+                    });
+                    publishRenderSourceSignatures(std::move(sigs));
+                }
                 if (m_scanQueued) {
                     m_scanQueued = false;
                     forceRescan();
@@ -368,7 +386,7 @@ void MediaWatchController::applyScan(
             if (m_destroying.load(std::memory_order_acquire)) return;
             for (const auto& p : m_pollSet) {
                 std::error_code ec;
-                if (!std::filesystem::exists(p, ec)) continue;
+                if (!std::filesystem::exists(utf8ToPath(p), ec)) continue;
                 auto sig = mediaFileSig(p);
                 auto prev = m_pollSig.find(p);
                 if (prev != m_pollSig.end() && prev->second == sig)
@@ -377,7 +395,7 @@ void MediaWatchController::applyScan(
                 spdlog::debug("[LIVE-RELOAD] poll detected change in '{}' — "
                               "refreshing", p);
                 if (m_cfg.onMediaChanged)
-                    m_cfg.onMediaChanged(std::filesystem::path(p));
+                    m_cfg.onMediaChanged(utf8ToPath(p));
             }
         });
     }

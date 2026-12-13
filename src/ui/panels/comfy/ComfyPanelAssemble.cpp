@@ -93,7 +93,8 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
 {
     if (!timeline || !m_show) return 0;
     refresh();
-    const auto& state = m_show->pipeline();
+    const auto defaults = settingsWithDevDefaults();
+    const auto& state = defaults ? *defaults : m_show->pipelineView();
 
     // ── Collect the chosen render of every shot, in script order ─────────
     struct Item { const ShowShot* shot; const RenderVersion* render; AssemblyProbe probe; };

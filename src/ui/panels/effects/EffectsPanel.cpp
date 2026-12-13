@@ -8,6 +8,7 @@
 #include "PathUtils.h"
 
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include "timeline/Clip.h"
 #include "timeline/ClipMutation.h"
@@ -21,11 +22,14 @@
 #include "command/commands/EffectCommands.h"
 #include "timeline/Transition.h"
 
+#include <QAction>
 #include <QDrag>
 #include <QHBoxLayout>
 #include <QMimeData>
+#include <QPainter>
 #include <QPalette>
 #include <QStyle>
+#include <QStyledItemDelegate>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -44,6 +48,45 @@
 #include <sstream>
 
 namespace {
+enum class BrowserGlyph { Folder, Search };
+
+QIcon browserIcon(BrowserGlyph glyph)
+{
+    QPixmap px(32, 32);
+    px.setDevicePixelRatio(2);
+    px.fill(Qt::transparent);
+    QPainter p(&px);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QColor gray(172, 172, 172);
+    if (glyph == BrowserGlyph::Folder) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(gray);
+        p.drawPolygon(QPolygon{{1, 3}, {6, 3}, {8, 5}, {15, 5}, {15, 13}, {1, 13}});
+    } else {
+        p.setPen(QPen(gray, 1.3, Qt::SolidLine, Qt::RoundCap));
+        p.drawEllipse(QRectF(2, 2, 8, 8));
+        p.drawLine(9, 9, 14, 14);
+    }
+    p.end();
+    return QIcon(px);
+}
+
+// Keep native category and custom bin icons in the model across workspace
+// switches. The alternate view also picks up folders created while active.
+class CompactFolderDelegate final : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    const QIcon folder = browserIcon(BrowserGlyph::Folder);
+
+    void initStyleOption(QStyleOptionViewItem* opt, const QModelIndex& index) const override
+    {
+        QStyledItemDelegate::initStyleOption(opt, index);
+        if (!opt->icon.isNull() && !(index.flags() & Qt::ItemIsDragEnabled))
+            opt->icon = folder;
+    }
+};
+
 // MIME type used for effect drags so the timeline can identify them
 // even when the Effects panel is in a separate floating window.
 constexpr const char* kEffectMimeType = "application/x-roundtable-effect";
@@ -63,7 +106,18 @@ constexpr int kGlitchPresetRole = Qt::UserRole + 4;
 class EffectBrowserTree : public QTreeWidget {
 public:
     using QTreeWidget::QTreeWidget;
+    CompactFolderDelegate* const folders = new CompactFolderDelegate(this);
+
+    bool compact() const { return itemDelegateForColumn(0) == folders; }
+
 protected:
+    void drawRow(QPainter* p, const QStyleOptionViewItem& opt, const QModelIndex& idx) const override
+    {
+        QTreeWidget::drawRow(p, opt, idx);
+        if (compact())
+            p->fillRect(0, opt.rect.bottom(), viewport()->width(), 1, QColor(16, 16, 16));
+    }
+
     void startDrag(Qt::DropActions /*supportedActions*/) override {
         auto* item = currentItem();
         if (!item) return;
@@ -113,6 +167,50 @@ EffectsPanel::EffectsPanel(QWidget* parent)
 
 EffectsPanel::~EffectsPanel() = default;
 
+void EffectsPanel::setDualMonitorAppearance(bool active)
+{
+    auto* tree = static_cast<EffectBrowserTree*>(m_browserTree);
+    if (active == tree->compact()) return;
+    tree->setItemDelegateForColumn(0, active ? tree->folders : nullptr);
+    m_newBinButton->setIcon(active ? tree->folders->folder : QIcon());
+
+    auto* searchRow = m_searchField->parentWidget();
+    searchRow->setFixedHeight(active ? 36 : 28);
+    const int margin = active ? 8 : 6;
+    searchRow->layout()->setContentsMargins(margin, 0, margin, 0);
+    WorkspaceTheme::toggleRules(searchRow, active, QStringLiteral(
+        "background: #1e1e1e; border: none;"));
+    m_searchField->setFixedHeight(active ? 24 : 22);
+    m_searchField->setMaximumWidth(active ? 200 : QWIDGETSIZE_MAX);
+    m_searchField->setPlaceholderText(active ? tr("Search effects") : QStringLiteral("\U0001F50D Search"));
+    if (active) {
+        auto* search = m_searchField->addAction(browserIcon(BrowserGlyph::Search),
+                                                QLineEdit::LeadingPosition);
+        search->setObjectName("EffectsSearchGlyph");
+        search->setEnabled(false);
+    } else {
+        delete m_searchField->findChild<QAction*>("EffectsSearchGlyph");
+    }
+    WorkspaceTheme::toggleRules(m_searchField, active, QStringLiteral(
+        "QLineEdit { background: #0e0e0e; border: 1px solid #383838; border-radius: 2px;"
+        " color: #b4b4b4; font-size: 12px; padding: 0 3px; }"
+        "QLineEdit:focus { border-color: #68b9ff; }"));
+    WorkspaceTheme::toggleRules(m_filterRow, active, QStringLiteral(
+        "background: #1e1e1e; border-bottom: 1px solid #101010;"));
+    WorkspaceTheme::toggleRules(tree, active, QStringLiteral(
+        "QTreeWidget { border: none; font-size: 12px; font-weight: 400; background: #1e1e1e;"
+        " color: #b4b4b4; show-decoration-selected: 1; selection-background-color: #494949; }"
+        "QTreeWidget::item { padding: 0 3px; height: 24px; border: none; border-radius: 0; }"
+        "QTreeWidget::item:hover { background: #303030; }"
+        "QTreeWidget::item:selected, QTreeWidget::item:selected:hover { background: #494949;"
+        " color: #eeeeee; border: none; border-radius: 0; }"));
+    WorkspaceTheme::toggleRules(m_newBinButton->parentWidget(), active, QStringLiteral(
+        "background: #1e1e1e; border-top: 1px solid #101010;"));
+    WorkspaceTheme::toggleRules(m_statusLabel, active, QStringLiteral(
+        "color: #b4b4b4; font-size: 11px; padding-left: 8px; background: #1e1e1e; "
+        "border-top: 1px solid #101010;"));
+}
+
 void EffectsPanel::setupUI()
 {
     auto* mainLayout = new QVBoxLayout(this);
@@ -145,11 +243,13 @@ void EffectsPanel::setupUI()
     connect(m_searchField, &QLineEdit::textChanged, this, [this](const QString& text) {
         filterBrowser(text);
     });
-    searchLayout->addWidget(m_searchField);
+    searchLayout->addWidget(m_searchField, 1);
+    searchLayout->addStretch(0);
     mainLayout->addWidget(searchRow);
 
     // ── Filter toolbar (Premiere Pro style icons) ──────────────────────
     auto* filterRow = new QWidget(this);
+    m_filterRow = filterRow;
     filterRow->setFixedHeight(24);
     filterRow->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
         .arg(Theme::hex(Theme::colors().surface2), Theme::hex(Theme::colors().panelBorder)));
@@ -260,6 +360,7 @@ void EffectsPanel::setupUI()
              Theme::hex(Theme::colors().textPrimary));
 
     auto* newBinBtn = new QToolButton(bottomBar);
+    m_newBinButton = newBinBtn;
     newBinBtn->setText(QStringLiteral("\U0001F4C1"));  // 📁
     newBinBtn->setToolTip(tr("New Custom Bin"));
     newBinBtn->setFixedSize(22, 22);

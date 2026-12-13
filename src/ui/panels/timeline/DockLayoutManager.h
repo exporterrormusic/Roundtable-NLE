@@ -13,9 +13,11 @@
 #include <QByteArray>
 #include <QList>
 #include <QMap>
+#include <QObject>
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 
 class QDockWidget;
 class QMainWindow;
@@ -25,7 +27,9 @@ class QWidget;
 
 namespace rt {
 
-class DockLayoutManager {
+class PanelMaximizeController;
+
+class DockLayoutManager : public QObject {
 public:
     /// Dependencies injected from the owning TimelineWorkspace.
     struct Config {
@@ -43,16 +47,20 @@ public:
     /// innerMainWindow->saveState() — needed when a panel is maximized and
     /// the real dock state is temporarily stored elsewhere.
     void save(QSettings& settings,
-              const QByteArray& dockStateOverride = {});
+              const QByteArray& dockStateOverride = {},
+              QStringList closedDocks = {},
+              const PanelMaximizeController* maximize = nullptr);
 
     /// Restore a previously saved dock layout.  If the host widget is not
     /// yet visible, the state is stored for deferred application.
     /// Returns true on success (or deferred successfully).
     bool restore(QSettings& settings);
 
-    /// Apply any deferred dock state.  Call from the host widget's
-    /// showEvent.  Returns true if state was applied.
+    /// Schedule a deferred restore after the host's showEvent.
     bool applyPendingState();
+
+    /// Finish a deferred restore before saving or switching a visible layout.
+    bool applyPendingStateNow();
 
     /// True when there is deferred state waiting for the next showEvent.
     [[nodiscard]] bool hasPendingState() const noexcept { return !m_pendingDockState.isEmpty(); }
@@ -66,6 +74,8 @@ public:
     [[nodiscard]] const QSet<QString>& closedDockNames() const noexcept { return m_closedDockNames; }
 
 private:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
     bool applyState(const QByteArray& state,
                     const QStringList& edgeColumnMeta = {},
                     const QList<QByteArray>& edgeColStates = {},
@@ -76,6 +86,7 @@ private:
     Config m_cfg;
 
     // Pending state for deferred restore (applied on next showEvent)
+    QTimer                      m_restoreTimer;
     QByteArray                  m_pendingDockState;
     QStringList                 m_pendingEdgeColumns;
     QList<QByteArray>           m_pendingEdgeColStates;

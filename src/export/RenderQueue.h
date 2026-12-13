@@ -242,7 +242,9 @@ public:
     void setProject(const Project* proj) noexcept { m_project = proj; }
 
     /// Start processing the queue (launches background threads).
-    void start(Timeline* timeline, Compositor* compositor = nullptr);
+    /// With a nonzero ID, run only this job. Otherwise capture the current
+    /// queued rows in order. Jobs added later wait for the next run.
+    void start(Timeline* timeline, Compositor* compositor = nullptr, uint32_t onlyJobId = 0);
 
     /// Cancel a specific job.
     void cancelJob(uint32_t jobId);
@@ -346,11 +348,13 @@ public:
                     Timeline* timeline, Compositor* compositor);
 
 private:
-    void workerThread();
+    void workerThread(const std::vector<uint32_t>& batch);
 
     /// Audio-only job: mix the timeline's audio and write a standalone audio
     /// file (no video encode/composite).  Called from processJob when
     /// job.config.audioOnly is set.
+    bool writeAudioTrack(ExportJob& job, AudioMixStream& stream, const std::filesystem::path& path,
+                         AudioCodec codec, float startPercent);
     void processAudioOnlyJob(ExportJob& job, JobRunContext& ctx, const Timeline* timeline);
 
     // Jobs are held by shared_ptr: the worker keeps its own reference to the

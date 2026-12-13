@@ -49,6 +49,10 @@ public:
     /// Default conservatively to true for existing editing commands.
     [[nodiscard]] virtual bool affectsTimeline() const { return true; }
 
+    /// AudioSync has its own document revision and saved baseline. A bin edit
+    /// can also skip timeline refresh, so affectsTimeline() cannot decide this.
+    [[nodiscard]] virtual bool audioSessionOnly() const noexcept { return false; }
+
     /// If true, this command can be merged with the next command of the same type.
     /// Used for continuous operations like dragging (many small moves → one undo step).
     [[nodiscard]] virtual bool mergeWith(const Command& /*next*/) { return false; }
@@ -95,6 +99,20 @@ public:
     }
 
     [[nodiscard]] std::string description() const override { return m_description; }
+
+    [[nodiscard]] bool audioSessionOnly() const noexcept override
+    {
+        for (const auto& cmd : m_children)
+            if (!cmd || !cmd->audioSessionOnly()) return false;
+        return !m_children.empty();
+    }
+
+    [[nodiscard]] bool affectsTimeline() const override
+    {
+        for (const auto& cmd : m_children)
+            if (cmd && cmd->affectsTimeline()) return true;
+        return false;
+    }
 
 private:
     std::string m_description;

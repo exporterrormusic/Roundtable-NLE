@@ -41,4 +41,19 @@ private:
     bool                  m_affectsTimeline;
 };
 
+/// Use only for edits tracked entirely by the audio session store. A command
+/// also changing project or timeline data remains a regular LambdaCommand.
+class AudioSessionCommand final : public LambdaCommand
+{
+public:
+    AudioSessionCommand(std::string description,
+                        std::function<void()> executeFn,
+                        std::function<void()> undoFn,
+                        bool affectsTimeline = false)
+        : LambdaCommand(std::move(description), std::move(executeFn),
+                        std::move(undoFn), affectsTimeline) {}
+
+    [[nodiscard]] bool audioSessionOnly() const noexcept override { return true; }
+};
+
 } // namespace rt

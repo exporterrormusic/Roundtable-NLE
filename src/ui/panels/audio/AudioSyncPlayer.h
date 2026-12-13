@@ -14,6 +14,7 @@
  */
 
 #pragma once
+#include <memory>
 
 #include "audiosync/ClipPlayback.h"
 #include "audiosync/SyncClip.h"
@@ -95,10 +96,10 @@ private:
     AudioEngine* m_engine{nullptr};
     AVSyncClock* m_savedSyncClock{nullptr};
 
-    audiosync::ClipPlayback m_clip;
+    std::shared_ptr<const audiosync::ClipPlayback> m_clip = std::make_shared<audiosync::ClipPlayback>();
 
     // Take preview: its own buffer, full take audio from `m_previewFrom`.
-    std::vector<float> m_previewBuffer;
+    std::shared_ptr<const std::vector<float>> m_previewBuffer;
     double m_previewFrom{0.0};
     double m_previewEnd{0.0};
     double m_previewRate{48000.0};
@@ -106,7 +107,6 @@ private:
     bool m_previewActive{false};
     std::unordered_map<std::string, AudioSampleData> m_mediaAudioCache;
 
-    std::vector<float> m_draftSamples;
     bool m_draftActive{false};
 };
 

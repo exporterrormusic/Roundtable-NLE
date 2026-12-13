@@ -72,7 +72,7 @@ struct MuxAudioSource
     uint32_t sampleRate{0};
     uint16_t channels{0};
     /// Fill `out` with up to `maxFrames` interleaved float frames; return
-    /// the frame count, 0 once the audio is finished.
+    /// the frame count, 0 at EOF, or a negative value on failure.
     std::function<int64_t(float* out, int64_t maxFrames)> pull;
 };
 
@@ -99,7 +99,7 @@ public:
     /// Write a video packet.
     bool writeVideoPacket(const EncodedPacket& packet);
 
-    /// Write raw audio data (interleaved float), encoded to AAC internally.
+    /// Write raw audio data (interleaved float), encoded to Opus for WebM and AAC otherwise.
     /// Calls may split the audio anywhere: samples are held until a whole
     /// encoder frame is there, and close() encodes the short remainder.
     bool writeAudioData(const float* samples, int64_t frameCount,
@@ -149,17 +149,17 @@ private:
     AVStream*        m_videoStream{nullptr};
     AVStream*        m_audioStream{nullptr};
 
-    // Persistent AAC encoder for writeAudioData()
+    // Persistent audio encoder for writeAudioData()
     struct AudioEncoder;
     AudioEncoder* m_audioEnc{nullptr};
     void initAudioEncoder(uint32_t sampleRate, uint16_t channels);
-    void flushAudioEncoder();
+    bool flushAudioEncoder();
 
     // Streaming mux state (beginStream)
     const MuxAudioSource* m_streamAudio{nullptr};
     int64_t               m_streamAudioFrames{0};
     std::vector<float>    m_streamAudioBlock;
-    void writeStreamAudioUntil(int64_t targetFrames);
+    bool writeStreamAudioUntil(int64_t targetFrames);
 
     MuxerConfig m_config;
     int64_t     m_videoPtsWritten{0};

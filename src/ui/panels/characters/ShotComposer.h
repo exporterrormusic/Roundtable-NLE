@@ -127,7 +127,7 @@ public:
 
     /// Apply a Library display-name change without changing the stored model key.
     void setCharacterDisplayAlias(const QString& storedName,
-                                  const QString& displayName);
+                                  const QString& displayName, bool persist = true);
 
     // ── Character management ────────────────────────────────────────────
 
@@ -385,7 +385,7 @@ private:
     static QImage advanceVideoPlayer(const std::shared_ptr<VideoPlaybackState>& player, float dt);
 
     // ── Default-shot persistence ────────────────────────────────────────
-    void saveDefaults() const;
+    void migrateLegacyPresets();
     void loadDefaults();
     void showPresetSaveError(const QString& action);
 
@@ -472,6 +472,7 @@ private:
     QSlider*      m_iconZoomSlider    = nullptr;
     int           m_iconSize          = 120;  ///< Current thumbnail size in px
     QPushButton*  m_newShotBtn        = nullptr;
+    QPushButton*  m_migratePresetsBtn = nullptr;
     QPushButton*  m_saveShotBtn       = nullptr;
     QPushButton*  m_deleteShotBtn     = nullptr;
 

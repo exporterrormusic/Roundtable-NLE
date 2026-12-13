@@ -4,7 +4,7 @@
  */
 
 #include "panels/characters/ShotComposer.h"
-#include "AtomicFile.h"
+#include "PathUtils.h"
 
 #include "panels/characters/ShotComposerInternal.h"
 #include "Theme.h"
@@ -37,9 +37,7 @@ void ShotComposer::showPresetSaveError(const QString& action)
     if (detail.isEmpty())
         detail = tr("The storage operation failed.");
     QMessageBox::warning(
-        this, tr("Shot Save Failed"),
-        tr("%1\n\nNo existing shot was removed because of this failure.\n\n%2")
-            .arg(action, detail));
+        this, tr("Shot Library"), tr("%1\n\n%2").arg(action, detail));
 }
 
 // =====================================================================
@@ -60,7 +58,10 @@ void ShotComposer::setAnimVideoCache(const AnimationVideoCache* cache)
 
 void ShotComposer::setPresetsDirectory(const std::filesystem::path& dir)
 {
+    if (dir != m_presetManager.directory()) m_lastSavedName.clear();
     m_presetManager.scan(dir);
+    if (m_migratePresetsBtn)
+        m_migratePresetsBtn->setVisible(!m_presetManager.legacyPresets().empty());
     loadDefaults();
     refreshShotList();
     // Aliases live beside shot presets, so the character asset library must
@@ -71,22 +72,47 @@ void ShotComposer::setPresetsDirectory(const std::filesystem::path& dir)
     refreshPuppetLibrary();
 }
 
-void ShotComposer::saveDefaults() const
+void ShotComposer::migrateLegacyPresets()
 {
-    auto dir = m_presetManager.directory();
-    if (dir.empty()) return;
-    auto path = dir / "_defaults.json";
-    QJsonObject obj;
-    for (const auto& [charName, shotName] : m_characterDefaults)
-        obj[QString::fromStdString(charName)] = QString::fromStdString(shotName);
-    QJsonDocument doc(obj);
-    const QByteArray bytes = doc.toJson(QJsonDocument::Compact);
-    rt::writeFileAtomically(path, std::string_view(bytes.constData(),
-                                                   static_cast<size_t>(bytes.size())));
+    const auto items = m_presetManager.legacyPresets();
+    if (items.empty()) return;
+    QStringList paths;
+    for (const auto& item : items) {
+        const auto source = QString::fromStdString(pathToUtf8(item.source));
+        const auto destination = item.destination.empty()
+            ? tr("Reserved name. Original stays in place.")
+            : QString::fromStdString(pathToUtf8(item.destination));
+        paths << tr("%1\n    → %2").arg(source, destination);
+    }
+    QMessageBox preview(QMessageBox::Question, tr("Organize Legacy Shots"),
+        tr("Organize %1 legacy shot file(s) into show folders?\n\n"
+           "The original moves to the _legacy folder only after the new copy is verified. "
+           "Different versions stay in place. Review file paths in Details.").arg(items.size()),
+        QMessageBox::Yes | QMessageBox::Cancel, this);
+    preview.setDetailedText(paths.join("\n\n"));
+    preview.setDefaultButton(QMessageBox::Cancel);
+    if (preview.exec() != QMessageBox::Yes) return;
+
+    QStringList failures;
+    for (const auto& item : items) {
+        if (!m_presetManager.migrateLegacyPreset(item.source))
+            failures << QString::fromStdString(pathToUtf8(item.source)) + "\n" +
+                        QString::fromStdString(m_presetManager.lastError());
+    }
+    m_migratePresetsBtn->setVisible(!m_presetManager.legacyPresets().empty());
+    refreshShotList();
+    if (!failures.empty()) {
+        QMessageBox report(QMessageBox::Warning, tr("Legacy Shots Kept"),
+            tr("%1 file(s) stayed in place. Review Details for paths and reasons.")
+                .arg(failures.size()), QMessageBox::Ok, this);
+        report.setDetailedText(failures.join("\n\n"));
+        report.exec();
+    }
 }
 
 void ShotComposer::loadDefaults()
 {
+    m_characterDefaults.clear();
     auto dir = m_presetManager.directory();
     if (dir.empty()) return;
     auto path = dir / "_defaults.json";
@@ -96,7 +122,6 @@ void ShotComposer::loadDefaults()
                           std::istreambuf_iterator<char>());
     auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(contents));
     if (!doc.isObject()) return;
-    m_characterDefaults.clear();
     auto obj = doc.object();
     for (auto it = obj.begin(); it != obj.end(); ++it)
         m_characterDefaults[it.key().toStdString()] = it.value().toString().toStdString();
@@ -120,7 +145,7 @@ void ShotComposer::ensureDefaultShotsForCharacters(const QStringList& characters
         // Create a default shot preset for this character
         auto preset = ShotPreset::createDefault(name);
         preset.setName(defaultName);
-        if (m_presetManager.save(preset)) {
+        if (m_presetManager.saveNew(preset)) {
             spdlog::info("ShotComposer: Created default shot for '{}'", name);
             added = true;
         }
@@ -212,31 +237,20 @@ void ShotComposer::onShotShowsChanged()
     if (newShowStd == m_currentShot.show())
         return; // no change
 
-    const std::string oldShow = m_currentShot.show();
-    const std::string oldKey =
-        ShotPresetManager::makeKey(oldShow, m_currentShot.name());
-
-    m_currentShot.setShow(newShowStd);
-
-    // Write to the new namespace, then remove the old file.
-    if (!m_presetManager.save(m_currentShot)) {
-        m_currentShot.setShow(oldShow);
+    auto moved = m_currentShot;
+    moved.setShow(newShowStd);
+    if (!(m_lastSavedName.empty() ? m_presetManager.saveNew(moved)
+                                  : m_presetManager.saveRenamed(m_lastSavedName, moved))) {
         m_updating = true;
-        m_showsEdit->setText(QString::fromStdString(oldShow));
+        m_showsEdit->setText(QString::fromStdString(m_currentShot.show()));
         m_updating = false;
         showPresetSaveError(tr("The shot could not be moved to the selected show."));
         return;
     }
-
-    if (!newShowStd.empty())
-        m_presetManager.addShow(newShowStd); // register only after the shot is safe
-    const std::string newKey =
-        ShotPresetManager::makeKey(newShowStd, m_currentShot.name());
-    if (oldKey != newKey && !m_presetManager.remove(oldKey)) {
-        spdlog::warn("ShotComposer: saved moved shot but could not remove old preset '{}'",
-                     oldKey);
-    }
-    m_lastSavedName = newKey;
+    m_currentShot = std::move(moved);
+    m_lastSavedName = ShotPresetManager::makeKey(newShowStd, m_currentShot.name());
+    if (!newShowStd.empty() && !m_presetManager.addShow(newShowStd))
+        showPresetSaveError(tr("The shot moved, but the show list could not be saved."));
 
     refreshShotList();
     emit shotChanged();
@@ -259,13 +273,10 @@ void ShotComposer::newShot()
 
 void ShotComposer::newShot(const QString& name)
 {
-    m_currentShot = ShotPreset(name.toStdString());
-    m_selectedLayer = -1;
+    ShotPreset created(name.toStdString());
     // The new shot lives in the active show's namespace, so creating
     // "CROWN (Default)" under one show never collides with another show's.
-    m_currentShot.setShow(activeShowNamespace());
-    m_lastSavedName = ShotPresetManager::makeKey(m_currentShot.show(),
-                                                 name.toStdString());
+    created.setShow(activeShowNamespace());
 
     // If a specific character filter is active, auto-add that character
     QString filterVal = activeCharFilter();
@@ -297,16 +308,18 @@ void ShotComposer::newShot(const QString& name)
             }
         }
 
-        m_currentShot.addCharacter(ch);
+        created.addCharacter(ch);
     }
 
-    // Register the show so it persists in the SHOWS column registry.
-    if (!m_currentShot.show().empty())
-        m_presetManager.addShow(m_currentShot.show());
-
-    // Save the new shot immediately so it appears in the preset list
-    if (!m_presetManager.save(m_currentShot))
+    if (!m_presetManager.saveNew(created)) {
         showPresetSaveError(tr("The new shot could not be saved."));
+        return;
+    }
+    m_currentShot = std::move(created);
+    m_selectedLayer = -1;
+    m_lastSavedName = ShotPresetManager::makeKey(m_currentShot.show(), m_currentShot.name());
+    if (!m_currentShot.show().empty() && !m_presetManager.addShow(m_currentShot.show()))
+        showPresetSaveError(tr("The shot was saved, but the show list could not be updated."));
 
     m_updating = true;
     m_shotNameEdit->setText(name);
@@ -333,7 +346,8 @@ void ShotComposer::setCurrentShot(const ShotPreset& preset)
     m_currentShot = preset;
     m_selectedLayer = -1;
     // Track the full (show/name) key so renames/moves clean up the old file.
-    m_lastSavedName = ShotPresetManager::makeKey(preset.show(), preset.name());
+    m_lastSavedName = m_presetManager.hasPreset(preset.show(), preset.name())
+        ? ShotPresetManager::makeKey(preset.show(), preset.name()) : std::string{};
 
     // ── Migrate legacy video-character backgrounds → proper CharacterState ──
     // Old shots stored Wells as a Background with layerType="video".
@@ -475,21 +489,11 @@ bool ShotComposer::saveCurrentShot()
     if (m_currentShot.name().empty())
         return false;
 
-    // ── Clean up orphaned file on rename/move ───────────────────────────
-    // If the shot was previously saved under a different (show, name) key,
-    // delete the old file so it doesn't linger on disk.
-    const std::string currentKey =
-        ShotPresetManager::makeKey(m_currentShot.show(), m_currentShot.name());
-
-    bool ok = m_presetManager.save(m_currentShot);
+    const auto currentKey = ShotPresetManager::makeKey(m_currentShot.show(), m_currentShot.name());
+    const bool ok = m_lastSavedName.empty()
+        ? m_presetManager.saveNew(m_currentShot)
+        : m_presetManager.saveRenamed(m_lastSavedName, m_currentShot);
     if (ok) {
-        // A rename/move becomes authoritative only after the replacement has
-        // been fully written and promoted. Until then, keep the old preset.
-        if (!m_lastSavedName.empty() && m_lastSavedName != currentKey &&
-            !m_presetManager.remove(m_lastSavedName)) {
-            spdlog::warn("ShotComposer: saved renamed shot but could not remove old preset '{}'",
-                         m_lastSavedName);
-        }
         m_lastSavedName = currentKey;
         // Generate & persist a thumbnail PNG next to the preset JSON
         saveShotThumbnail(m_currentShot);
@@ -524,7 +528,7 @@ void ShotComposer::duplicateCurrentShot()
 
     ShotPreset dupe = m_currentShot;   // keeps the same show
     dupe.setName(name.trimmed().toStdString());
-    if (!m_presetManager.save(dupe)) {
+    if (!m_presetManager.saveNew(dupe)) {
         showPresetSaveError(tr("The duplicate shot could not be saved."));
         return;
     }

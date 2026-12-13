@@ -10,7 +10,7 @@
 #include <QCursor>
 #include <QDockWidget>
 #include <QEvent>
-#include <QEventLoop>
+#include <QLayout>
 #include <QMainWindow>
 #include <QPoint>
 #include <QSplitter>
@@ -29,6 +29,26 @@ static QMainWindow* ownerMainWindow(QWidget* w)
     return nullptr;
 }
 
+QStringList PanelMaximizeController::preMaximizeClosedDocks() const
+{
+    QStringList closed;
+    if (!m_cfg.dockWidgets) return closed;
+    const auto& docks = *m_cfg.dockWidgets;
+    for (auto it = docks.cbegin(); it != docks.cend(); ++it) {
+        const auto before = m_dockVisBeforeMax.find(it.value());
+        if (before != m_dockVisBeforeMax.end() && !before->second)
+            closed.append(it.key());
+    }
+    return closed;
+}
+
+QByteArray PanelMaximizeController::preMaximizeWindowState(const QMainWindow* window) const
+{
+    for (const auto& [win, state] : m_dockStatesBeforeMax)
+        if (win.data() == window) return state;
+    return {};
+}
+
 void PanelMaximizeController::clear()
 {
     m_maximized = false;
@@ -39,6 +59,7 @@ void PanelMaximizeController::clear()
     m_edgeVisBeforeMax.clear();
     m_dockStatesBeforeMax.clear();
     m_edgeSplitterStateBeforeMax.clear();
+    m_splitterSizesBeforeMax.clear();
     m_centralBeforeMax = nullptr;
 }
 
@@ -71,13 +92,17 @@ void PanelMaximizeController::toggle()
 
         // 2. Splitter pane geometry (saveState/restoreState is far more
         //    reliable than setSizes() across hidden/shown panes).
-        if (edgeSplitter && !m_edgeSplitterStateBeforeMax.isEmpty())
+        if (edgeSplitter && !m_edgeSplitterStateBeforeMax.isEmpty() &&
+            edgeSplitter->count() == m_splitterSizesBeforeMax.size())
             edgeSplitter->restoreState(m_edgeSplitterStateBeforeMax);
 
         // 3. Flush pending layout so the inner QMainWindow is back at its
         //    pre-maximize size BEFORE its dock state is restored.
         QApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
-        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        // Running arbitrary timers here can apply another workspace while
+        // this operation still owns the old windows and their snapshots.
+        if (edgeSplitter) edgeSplitter->refresh();
+        if (innerMainWindow->layout()) innerMainWindow->layout()->activate();
 
         // 4. Dock arrangement (areas, sizes, tabs, visibility) for EVERY
         //    dock-hosting window — inner AND each edge column — now
@@ -160,6 +185,7 @@ void PanelMaximizeController::toggle()
                     m_dockStatesBeforeMax.push_back({win, win->saveState(4)});
             }
         m_edgeSplitterStateBeforeMax = edgeSplitter->saveState();
+        m_splitterSizesBeforeMax = edgeSplitter->sizes();
     }
 
     m_centralBeforeMax    = innerMainWindow->centralWidget();
@@ -187,7 +213,7 @@ void PanelMaximizeController::toggle()
     // fills the whole workspace; hide the rest.
     for (auto& [win, vis] : m_edgeVisBeforeMax)
         if (win)
-            win->setVisible(win == targetOwner);
+            win->setVisible(win.data() == targetOwner);
 
     if (targetDock) {
         targetDock->setVisible(true);

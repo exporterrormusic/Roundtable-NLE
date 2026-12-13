@@ -166,7 +166,11 @@ void TimelineClipWidget::paint(QPainter& painter,
         fill = fill.darker(150);
 
     // Premiere Pro-style selection: brighten fill + thick glowing border
-    if (selected)
+    if (selected && style.topLabel) {
+        painter.setBrush(fill);
+        painter.setPen(QPen(style.selectedBorderColor, style.selectedBorderWidth));
+    }
+    else if (selected)
     {
         QColor selFill = fill.lighter(135);
         painter.setBrush(selFill);
@@ -190,7 +194,7 @@ void TimelineClipWidget::paint(QPainter& painter,
     painter.drawRoundedRect(rect, style.borderRadius, style.borderRadius);
 
     // Selected highlight bar at top (Premiere Pro white accent strip)
-    if (selected)
+    if (selected && !style.topLabel)
     {
         QColor accent = style.selectedBorderColor;
         accent.setAlpha(200);
@@ -206,20 +210,34 @@ void TimelineClipWidget::paint(QPainter& painter,
     {
         painter.setPen(enabled ? style.textColor : style.textColor.darker(130));
         static const QFont clipLabelFont("Segoe UI", 8);
-        painter.setFont(clipLabelFont);
+        static const QFont topLabelFont = [] {
+            QFont font(QStringLiteral("Segoe UI"));
+            font.setPixelSize(11);
+            font.setWeight(QFont::Normal);
+            return font;
+        }();
+        painter.setFont(style.topLabel ? topLabelFont : clipLabelFont);
 
         QRectF textRect = rect.adjusted(style.labelPadding, 2, -style.labelPadding, -2);
+        if (style.topLabel && textRect.height() >= 20) {
+            textRect.setTop(rect.top() + 2);
+            textRect.setHeight(14);
+        }
         // Premiere-style: when scrolled deep inside a long clip (head far
         // off-screen left), pin the label to the visible window edge so the
         // clip stays identifiable instead of carrying its name off-screen.
         if (textRect.left() < win.left() + style.labelPadding)
             textRect.setLeft(win.left() + style.labelPadding);
+        // Show what fits, ending in "…" when the name is longer than the clip.
         if (textRect.width() > 0)
-            painter.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, label);
+            painter.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter,
+                             painter.fontMetrics().elidedText(
+                                 label, Qt::ElideRight,
+                                 static_cast<int>(textRect.width())));
     }
 
     // Trim handles (thin lines at edges)
-    if (rect.width() >= 8.0)
+    if (rect.width() >= 8.0 && !style.topLabel)
     {
         painter.setPen(QPen(QColor(Theme::colors().textBright.red(), Theme::colors().textBright.green(),
                                       Theme::colors().textBright.blue(), 40), 1.0));

@@ -7,6 +7,7 @@
 #include "panels/audio/AudioSync.h"
 #include "ai/ScriptMatcher.h"
 #include "Theme.h"
+#include "command/LambdaCommand.h"
 #include <spdlog/spdlog.h>
 
 namespace rt {
@@ -15,52 +16,59 @@ namespace rt {
 //  Session save / restore / clear
 // ═══════════════════════════════════════════════════════════════════════════
 
-ScriptSession& AudioSync::session() noexcept
+std::unique_ptr<Command> AudioSync::clipCommand(std::string description,
+                                               std::function<void()> apply,
+                                               std::function<void()> undo)
 {
-    if (!m_activeScriptKey.empty()) {
-        auto it = m_scriptSessions.find(m_activeScriptKey);
-        if (it != m_scriptSessions.end()) return it->second;
-    }
-    return m_scratchSession;
-}
-
-const ScriptSession& AudioSync::session() const noexcept
-{
-    if (!m_activeScriptKey.empty()) {
-        auto it = m_scriptSessions.find(m_activeScriptKey);
-        if (it != m_scriptSessions.end()) return it->second;
-    }
-    return m_scratchSession;
+    // A clip index only belongs to the script that created this command.
+    auto guard = [this](std::function<void()> action) {
+        return [panel = QPointer<AudioSync>(this), owner = std::weak_ptr(m_sessions),
+                identity = session().identity, action = std::move(action)] {
+            if (!panel || owner.lock() != panel->m_sessions) return;
+            if (panel->session().identity != identity) {
+                // A pre-script recording may have acquired a script since the edit.
+                for (const auto& [key, candidate] : panel->m_sessions->sessions) {
+                    if (candidate.identity != identity) continue;
+                    panel->switchToScript(key);
+                    break;
+                }
+                if (panel->session().identity != identity) return;
+            }
+            action();
+        };
+    };
+    return std::make_unique<AudioSessionCommand>(std::move(description),
+                                                  guard(std::move(apply)), guard(std::move(undo)));
 }
 
 void AudioSync::saveCurrentSession()
 {
-    if (m_activeScriptKey.empty() || !session().script) return;
+    if (m_sessions->activeKey.empty() || !session().script) return;
     // Waiting actions and the card build belong to the outgoing session.
     m_sampleLoader->dropWaitingActions();
     cancelCardBuild();
 
     // The open script's data already lives in its session. Only data entered
     // before that session existed (the scratch session) still has to move in.
-    if (!m_scriptSessions.count(m_activeScriptKey)) {
-        m_scriptSessions[m_activeScriptKey] = std::move(m_scratchSession);
-        m_scratchSession = ScriptSession{};
+    if (!m_sessions->sessions.count(m_sessions->activeKey)) {
+        m_sessions->add(m_sessions->activeKey, std::move(editSession()));
+        m_sessions->scratch = ScriptSession{};
     }
 
-    const auto& saved = m_scriptSessions[m_activeScriptKey];
+    const auto& saved = m_sessions->sessions[m_sessions->activeKey];
     spdlog::info("AudioSync: Saved session '{}' ({} clips, {} audio files)",
                  saved.displayName, saved.clips.size(), saved.audioPaths.size());
 }
 
 void AudioSync::restoreSession(const std::string& sessionKey)
 {
-    auto it = m_scriptSessions.find(sessionKey);
-    if (it == m_scriptSessions.end()) return;
+    auto it = m_sessions->sessions.find(sessionKey);
+    if (it == m_sessions->sessions.end()) return;
 
-    // Data entered outside any session is dropped, as before (opening a
-    // session used to overwrite the live copy it was in).
-    m_scratchSession = ScriptSession{};
-    m_activeScriptKey = sessionKey;
+    m_sessions->activeKey = sessionKey;
+    ++m_generation;
+    if (m_loadScriptBtn) m_loadScriptBtn->setEnabled(true);
+    if (m_trimDebounceTimer) m_trimDebounceTimer->stop();
 
     spdlog::info("AudioSync: Restored session '{}'", it->second.displayName);
 }
@@ -69,9 +77,20 @@ void AudioSync::clearCurrentSession()
 {
     m_sampleLoader->dropWaitingActions();
     cancelCardBuild();
-    // Only the scratch session is cleared: a stored session keeps its data
-    // (callers save it first or have just removed it).
-    m_scratchSession = ScriptSession{};
+    stopPlayback();
+    m_cardsDirty = false;
+    m_takePreviewLabels.clear();
+    if (m_charFilterList) {
+        const QSignalBlocker blocker(m_charFilterList);
+        m_charFilterList->clear();
+    }
+    if (m_scriptFilterCombo) {
+        const QSignalBlocker blocker(m_scriptFilterCombo);
+        m_scriptFilterCombo->clear();
+    }
+    m_fileWaveforms.clear();
+    m_filePlayBtns.clear();
+    m_fileTimeLabels.clear();
     // Also clear the audio file list widget so old entries don't linger
     if (m_audioFileList) {
         m_audioFileList->blockSignals(true);
@@ -87,72 +106,6 @@ void AudioSync::clearCurrentSession()
     m_cardClipIndices.clear();
     setHighlightedCard(nullptr);
     m_selectedLeftCard = nullptr;
-    m_playingClipIdx = -1;
-    m_selectedClipIdx = -1;
-    m_activeScriptKey.clear();
-    m_lastScriptSource.clear();
-    if (m_scriptStatus)
-        m_scriptStatus->setText("No script loaded");
-}
-
-void AudioSync::switchToScript(const std::string& sessionKey)
-{
-    if (sessionKey == m_activeScriptKey) return;
-
-    // Save current session before switching
-    saveCurrentSession();
-
-    if (m_scriptSessions.count(sessionKey)) {
-        restoreSession(sessionKey);
-    } else {
-        clearCurrentSession();
-        m_activeScriptKey = sessionKey;
-    }
-
-    // Load audio samples FIRST so waveforms appear in the list items
-    if (!session().audioPaths.empty())
-        loadAudioSamples();
-
-    // Repopulate audio file list from restored paths
-    if (m_audioFileList) {
-        m_audioFileList->blockSignals(true);
-        m_audioFileList->clear();
-        for (const auto& ap : session().audioPaths)
-            addAudioFileListItem(QString::fromStdString(ap));
-        m_audioFileList->blockSignals(false);
-    }
-    if (m_audioStatus)
-        m_audioStatus->setText(session().audioPaths.empty() ? "No files imported"
-            : QString("%1 file(s)").arg(session().audioPaths.size()));
-
-    // Rebuild UI
-    if (session().script) {
-        populateScriptFilter();
-        populateScriptList();
-        if (!session().clips.empty())
-            populateClipList();
-        updateWorkflowState();
-        m_scriptStatus->setText(QString("%1 lines, %2 characters")
-            .arg(session().script->lineCount())
-            .arg(session().script->characters.size()));
-    }
-    populateScriptSessionList();
-    emit voiceContextChanged();
-}
-
-void AudioSync::resetForNewProject()
-{
-    // Save nothing — this is a hard reset for project switch
-    detachTranscriptionRun();
-    m_scriptSessions.clear();
-    clearCurrentSession();
-
-    // Rebuild UI widgets to show empty state
-    populateScriptSessionList();
-    if (m_scriptStatus)
-        m_scriptStatus->setText("No script loaded");
-    if (m_audioStatus)
-        m_audioStatus->setText("No files imported");
     // Delete the pooled cards through the pool: the loop below would delete
     // the ones in the layout behind its back, and the next populateCards()
     // hid those freed cards (crash opening the Audio page after a project
@@ -175,12 +128,61 @@ void AudioSync::resetForNewProject()
         m_rightLayout->addWidget(placeholder);
         m_rightLayout->addStretch();
     }
+    m_playingClipIdx = -1;
+    m_selectedClipIdx = -1;
+    m_sessions->activeKey.clear();
+    ++m_generation;
+    if (m_loadScriptBtn) m_loadScriptBtn->setEnabled(true);
+    if (m_trimDebounceTimer) m_trimDebounceTimer->stop();
+    m_lastScriptSource.clear();
+    if (m_scriptStatus)
+        m_scriptStatus->setText("No script loaded");
+}
+
+void AudioSync::switchToScript(const std::string& sessionKey)
+{
+    if (sessionKey == m_sessions->activeKey) return;
+
+    saveCurrentSession();
+    clearCurrentSession();
+    if (m_sessions->sessions.contains(sessionKey))
+        restoreSession(sessionKey);
+    else
+        m_sessions->activeKey = sessionKey;
+    refreshBoundSession();
+}
+
+void AudioSync::resetForNewProject()
+{
+    bindAudioSessions(nullptr);
+}
+
+void AudioSync::bindAudioSessions(std::shared_ptr<AudioSessionStore> store)
+{
+    if (store == m_sessions) return;
+    detachTranscriptionRun();
+    // Clear the widgets using a fresh store. Never clear the document being
+    // detached, which may still be held by the project or another view.
+    m_sessions = std::make_shared<AudioSessionStore>();
+    clearCurrentSession();
+    m_pendingSessionName.clear();
+
+    // Rebuild UI widgets to show empty state
+    populateScriptSessionList();
+    if (m_scriptStatus)
+        m_scriptStatus->setText("No script loaded");
+    if (m_audioStatus)
+        m_audioStatus->setText("No files imported");
     populateLeftList();
     updateWorkflowState();
     updateSmartBar();
 
-    spdlog::info("AudioSync: Reset for new project");
-    emit voiceContextChanged();
+    if (store) {
+        m_sessions = std::move(store);
+        refreshBoundSession();
+    } else {
+        emit voiceContextChanged();
+    }
 }
 
 void AudioSync::populateScriptSessionList()
@@ -190,7 +192,7 @@ void AudioSync::populateScriptSessionList()
     m_scriptSessionList->blockSignals(true);
     m_scriptSessionList->clear();
 
-    for (const auto& [key, session] : m_scriptSessions) {
+    for (const auto& [key, session] : m_sessions->sessions) {
         QString displayName = QString::fromStdString(
             session.displayName.empty() ? key : session.displayName);
 
@@ -215,7 +217,7 @@ void AudioSync::populateScriptSessionList()
         auto* item = new QListWidgetItem(displayName);
         item->setData(Qt::UserRole, QString::fromStdString(key));       // session key
         item->setData(Qt::UserRole + 1, meta);                         // meta info
-        item->setData(Qt::UserRole + 2, key == m_activeScriptKey);     // is active
+        item->setData(Qt::UserRole + 2, key == m_sessions->activeKey);     // is active
         item->setData(Qt::UserRole + 3, state);                        // workflow state
         m_scriptSessionList->addItem(item);
     }
@@ -240,10 +242,15 @@ void AudioSync::updateExistingSessionScript(const std::string& sessionKey,
         return;
     }
 
-    auto it = m_scriptSessions.find(sessionKey);
-    if (it == m_scriptSessions.end()) return;
+    auto it = m_sessions->sessions.find(sessionKey);
+    if (it == m_sessions->sessions.end()) return;
 
-    auto& session = it->second;
+    auto& session = m_sessions->edit(sessionKey);
+    session.identity = ScriptSession::nextIdentity();
+    if (sessionKey == m_sessions->activeKey) {
+        ++m_generation;
+        if (m_loadScriptBtn) m_loadScriptBtn->setEnabled(true);
+    }
 
     Script* oldScript = session.script.get();
 

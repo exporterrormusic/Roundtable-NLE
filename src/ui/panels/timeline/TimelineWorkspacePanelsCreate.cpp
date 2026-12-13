@@ -15,6 +15,7 @@
 #include "panels/timeline/TimelineWorkspace.h"
 
 #include "Theme.h"
+#include "panels/effects/EffectControlsPanel.h"
 #include "panels/monitors/ProgramMonitor.h"
 #include "panels/monitors/SourceMonitor.h"
 #include "panels/timeline/DockBehavior.h"
@@ -55,15 +56,22 @@ protected:
     {
         if (event->type() != QEvent::Enter) return false;
         auto* w = qobject_cast<QWidget*>(watched);
-        if (!w) return false;
+        auto* workspace = qobject_cast<QWidget*>(parent());
+        if (!w || !workspace || !w->isVisible() || !workspace->isAncestorOf(w) ||
+            w->window() != workspace->window()) return false;
 
-        // Don't retarget mid-drag or while a modal is up.
-        if (QApplication::mouseButtons() != Qt::NoButton) return false;
-        if (QApplication::activeModalWidget()) return false;
+        // Dragging, menus and floating windows can produce synthetic enters
+        // while Qt is rearranging the docks. They don't select a shortcut target.
+        if (QApplication::mouseButtons() != Qt::NoButton || QWidget::mouseGrabber() ||
+            QApplication::activeModalWidget() || QApplication::activePopupWidget())
+            return false;
+        if (auto* active = QApplication::activeWindow(); active && active != workspace->window())
+            return false;
 
         // Don't steal focus from a user actively typing/editing (a hidden
         // field — e.g. in a closed floating dock — is not being edited).
-        if (auto* fw = QApplication::focusWidget(); fw && fw->isVisible()) {
+        auto* fw = QApplication::focusWidget();
+        if (fw && fw->isVisible()) {
             if (qobject_cast<QLineEdit*>(fw)        ||
                 qobject_cast<QTextEdit*>(fw)        ||
                 qobject_cast<QPlainTextEdit*>(fw)   ||
@@ -73,13 +81,15 @@ protected:
             }
         }
 
-        // Walk up to the enclosing dock; focus its content widget.
-        for (QWidget* p = w; p; p = p->parentWidget()) {
+        // Moving between children of the same dock already targets its
+        // WidgetWithChildrenShortcuts. Keep the focused view or button intact.
+        for (QWidget* p = w; p && p != workspace; p = p->parentWidget()) {
             if (auto* dock = qobject_cast<QDockWidget*>(p)) {
-                if (auto* content = dock->widget()) {
-                    if (!content->hasFocus())
-                        content->setFocus(Qt::MouseFocusReason);
-                }
+                if (dock->isFloating() || (fw && fw->isVisible() &&
+                    (fw == dock || dock->isAncestorOf(fw)))) return false;
+                auto* content = dock->widget();
+                if (content && content->isVisible() && content->isEnabled())
+                    content->setFocus(Qt::MouseFocusReason);
                 break;
             }
         }
@@ -111,6 +121,14 @@ protected:
         auto inside = [w](QWidget* panel) {
             return panel && (w == panel || panel->isAncestorOf(w));
         };
+        // A click in any other panel makes it the active panel: selected
+        // Effect Controls keyframes stop being the Delete / copy target.
+        // Popups (the keyframe right-click menu) are part of the edit.
+        if (auto* ec = m_ws->effectControlsPanel();
+            ec && !inside(ec) && w->window()->windowType() != Qt::Popup
+            && ec->hasSelectedKeyframes()) {
+            ec->clearKeyframeSelection();
+        }
         if (inside(m_ws->sourceMonitor())) {
             m_ws->setSourceTransportActive(true);
         } else if (inside(m_ws->programMonitor()) ||
@@ -128,11 +146,8 @@ private:
 void TimelineWorkspace::createPanelWidgets()
 {
     // -- Hover-focus filter (focus-follows-hover for dock panels) ---------
-    static bool s_hoverFocusInstalled = false;
-    if (!s_hoverFocusInstalled) {
-        qApp->installEventFilter(new HoverFocusFilter(qApp));
-        s_hoverFocusInstalled = true;
-    }
+    // The filter only handles this workspace and dies with its owner.
+    qApp->installEventFilter(new HoverFocusFilter(this));
 
     // -- Transport-target selector (click-based, NOT hover) ---------------
     qApp->installEventFilter(new TransportFocusFilter(this));

@@ -117,139 +117,8 @@ void TimelinePanel::mouseMoveEvent(QMouseEvent* event)
     // ── Hover cursor feedback when not dragging ─────────────────────────
     if (m_dragMode == DragMode::None)
     {
-        updateTransitionHandleHover(event->position());
-        if (m_activeTool == EditTool::Razor)
-        {
-            // Track razor position for the red line indicator
-            double px = event->position().x() - headerWidth();
-            int64_t tick = m_layoutEngine.pixelXToTime(px);
-            size_t ti = hitTestTrack(event->position().y());
-
-            // Check if cursor is over a clip in this track
-            bool overClip = false;
-            if (ti < m_timeline->trackCount()) {
-                Track* trk = m_timeline->track(ti);
-                for (size_t ci = 0;
-                     trk && !trk->isLocked() && ci < trk->clipCount(); ++ci) {
-                    const Clip* c = trk->clip(ci);
-                    if (tick > c->timelineIn() && tick < c->timelineOut()) {
-                        overClip = true;
-                        break;
-                    }
-                }
-            }
-
-            // Set razor tick on the hovered track widget, clear others
-            for (auto tw : m_trackWidgets)
-                tw->setRazorTick(overClip && tw->trackIndex() == ti ? tick : -1);
-
-            QWidget::mouseMoveEvent(event);
-            return;
-        }
-        if (m_activeTool == EditTool::Selection)
-        {
-            // Check for transition-edge hover first
-            bool hoveringTransEdge = false;
-            {
-                double hpx = event->position().x() - headerWidth();
-                size_t hti = hitTestTrack(event->position().y());
-                if (hti < m_timeline->trackCount()) {
-                    Track* hTrack = m_timeline->track(hti);
-                    constexpr double kHandleThreshold = 8.0;
-                    for (size_t trI = 0;
-                         hTrack && !hTrack->isLocked()
-                         && trI < hTrack->transitionCount(); ++trI) {
-                        const Transition* trans = hTrack->transition(trI);
-                        if (!trans) continue;
-                        int64_t tStart, tEnd;
-                        trans->getRange(tStart, tEnd);
-                        double pxStart = m_layoutEngine.timeToPixelX(tStart);
-                        double pxEnd   = m_layoutEngine.timeToPixelX(tEnd);
-                        bool canStart = (trans->rightClipId == 0)
-                                     || (trans->leftClipId != 0 && trans->rightClipId != 0);
-                        bool canEnd   = (trans->leftClipId == 0)
-                                     || (trans->leftClipId != 0 && trans->rightClipId != 0);
-                        if ((canStart && std::abs(hpx - pxStart) < kHandleThreshold) ||
-                            (canEnd   && std::abs(hpx - pxEnd)   < kHandleThreshold)) {
-                            setCursor(Qt::SizeHorCursor);
-                            hoveringTransEdge = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            // Transition handle: the top inner corner of an edge with no
-            // transition. A distinct cursor from the trim cursor so the two
-            // gestures are never confused.
-            if (!hoveringTransEdge && hitTestTransitionHandle(event->position())) {
-                setCursor(Qt::PointingHandCursor);
-                for (auto tw : m_trackWidgets)
-                    tw->setHoverEdgeTick(-1);
-                hoveringTransEdge = true;
-            }
-            if (!hoveringTransEdge) {
-            auto hitRef = hitTestClip(event->position());
-
-            // Edge-halo fallback: when zoomed out, a clip can be only a
-            // few pixels wide, so the cursor sits just outside the clip's
-            // tick range (where hitTestClip returns no match) yet still
-            // within the edge grab zone. Scan the hovered track for any
-            // clip edge within edgeGrabPx of the cursor and treat that as
-            // a hit so the trim cursor still appears.
-            // Same rule as the press (hitTestEdgeHalo), so the trim
-            // cursor only shows where a press really grabs the edge.
-            if (!hitRef)
-                hitRef = hitTestEdgeHalo(hitTestTrack(event->position().y()),
-                                         event->position().x() - headerWidth());
-
-            if (hitRef)
-            {
-                // Check edge proximity for trim cursor
-                Track* track = m_timeline->track(hitRef->trackIndex);
-                size_t idx = track ? track->findClipIndexById(hitRef->clipId) : SIZE_MAX;
-                if (track && !track->isLocked() && idx < track->clipCount())
-                {
-                    const Clip* clip = track->clip(idx);
-                    double px = event->position().x() - headerWidth();
-                    double clipLeft  = m_layoutEngine.timeToPixelX(clip->timelineIn());
-                    double clipRight = m_layoutEngine.timeToPixelX(clip->timelineOut());
-
-                    // Match the press-time grab zone (TimelinePanel::edgeGrabPx)
-                    // so the resize cursor appears exactly where a trim will
-                    // actually start.
-                    const double kEdgeThreshold = edgeGrabPx(clipRight - clipLeft);
-                    bool nearHead = std::abs(px - clipLeft)  < kEdgeThreshold;
-                    bool nearTail = std::abs(px - clipRight) < kEdgeThreshold;
-                    if (nearHead || nearTail)
-                    {
-                        setCursor(Qt::SizeHorCursor);
-                        // Highlight the hovered edge on the track widget
-                        int64_t edgeTick = nearHead ? clip->timelineIn() : clip->timelineOut();
-                        for (auto tw : m_trackWidgets)
-                            tw->setHoverEdgeTick(hitRef->trackIndex == tw->trackIndex() ? edgeTick : -1);
-                    }
-                    else
-                    {
-                        setCursor(Qt::ArrowCursor);
-                        for (auto tw : m_trackWidgets)
-                            tw->setHoverEdgeTick(-1);
-                    }
-                }
-                else
-                {
-                    setCursor(Qt::ArrowCursor);
-                    for (auto tw : m_trackWidgets)
-                        tw->setHoverEdgeTick(-1);
-                }
-            }
-            else
-            {
-                setCursor(Qt::ArrowCursor);
-                for (auto tw : m_trackWidgets)
-                    tw->setHoverEdgeTick(-1);
-            }
-            } // end if (!hoveringTransEdge)
-        }
+        m_toolHoverPos = event->position();
+        updateCursorForTool(event->modifiers());
         QWidget::mouseMoveEvent(event);
         return;
     }
@@ -314,6 +183,9 @@ void TimelinePanel::mouseMoveEvent(QMouseEvent* event)
         break;
     }
 
+    if (m_dragMode == DragMode::ClipMove || m_dragMode == DragMode::ClipTrimHead
+        || m_dragMode == DragMode::ClipTrimTail)
+        updateCursorForTool(event->modifiers());
     event->accept();
 }
 

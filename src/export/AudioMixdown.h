@@ -21,6 +21,7 @@ namespace rt {
 
 // Forward declarations
 class Timeline;
+struct RenderSnapshot;
 
 // ── Configuration ───────────────────────────────────────────────────────────
 
@@ -83,7 +84,10 @@ using MixdownProgressFn = std::function<void(float, const std::string&)>;
 class AudioMixStream
 {
 public:
-    AudioMixStream(const Timeline& timeline, const AudioMixdownConfig& config);
+    /// The optional render snapshot resolves nested sequences in queue-time
+    /// order. No timeline or snapshot references survive construction.
+    AudioMixStream(const Timeline& timeline, const AudioMixdownConfig& config,
+                   const RenderSnapshot* snapshot = nullptr);
     ~AudioMixStream();
 
     AudioMixStream(const AudioMixStream&) = delete;
@@ -102,7 +106,7 @@ public:
 
     /// Mix the next `frames` frames into `out` (frames * channels() floats,
     /// overwritten). Returns the frames written: fewer than asked only at
-    /// the end of the range, 0 once it is done.
+    /// the end of the range, 0 once it is done or on failure (see lastError()).
     int64_t read(float* out, int64_t frames);
 
 private:
@@ -114,21 +118,21 @@ private:
     };
 
     void mixClip(ClipSource& clip, float* out, int64_t blockFrames);
-    /// The clip's next `wanted` frames after channel fills and its effects,
-    /// with effect latency compensated (fewer only at the clip's end).
-    int64_t readProcessed(ClipSource& clip, int64_t wanted, std::vector<float>& out);
-
     std::vector<std::unique_ptr<ClipSource>> m_clips;   ///< track order, then clip order
+    std::vector<size_t> m_byStart;      ///< indices in start-time order
+    std::vector<size_t> m_active;       ///< overlapping indices in original mix order
+    size_t m_nextStart{0};
     std::vector<TrackBus> m_buses;                      ///< tracks with audio effects
     uint32_t    m_sampleRate{0};
     uint16_t    m_channels{0};
+    float       m_masterVolume{1.0f};
     int64_t     m_totalFrames{0};
     double      m_duration{0.0};
     int64_t     m_position{0};
     size_t      m_audioTracks{0};
     std::string m_lastError;
     std::vector<float> m_source;   ///< scratch: one clip's block of source frames
-    std::vector<float> m_gains;    ///< scratch: one clip's block of fade gains
+    std::vector<float> m_fxScratch;
 };
 
 // ── Streaming file output ───────────────────────────────────────────────────

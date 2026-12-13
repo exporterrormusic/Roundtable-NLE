@@ -25,9 +25,13 @@ FrameResult MediaPool::requestFrame(const FrameRequest& request)
     // runs past the end is still exact, and a still has only frame 0.
     int64_t frameNumber = std::max<int64_t>(0, request.frame);
     bool singleFrameMedia = false;
+    double sourceFps = 0.0;
+    int64_t frameCount = 0;
     {
         std::lock_guard lock(m_mutex);
         if (auto* entry = findEntry(handle)) {
+            sourceFps = entry->info.fps;
+            frameCount = entry->info.frameCount;
             singleFrameMedia =
                 entry->info.duration <= 0.0 || entry->info.frameCount <= 1;
             if (entry->info.frameCount > 1 && frameNumber >= entry->info.frameCount)
@@ -41,6 +45,12 @@ FrameResult MediaPool::requestFrame(const FrameRequest& request)
     result.resolvedFrame = frameNumber;
     result.frame = fetchForPolicy(handle, frameNumber, tier, request.policy,
                                   singleFrameMedia, request.gpuConvert);
+    // Playback's blend / optical-flow endpoints: keep decode ahead of them,
+    // as tryGetFrame does for plain playback. Otherwise each new source frame
+    // was first asked for when it was due, and that display frame showed an
+    // unblended picture (a hitch per source frame).
+    if (request.policy == FramePolicy::ExactCacheOnly && frameCount > 1)
+        topUpDecodeAhead(handle, frameNumber, tier, sourceFps, frameCount);
     result.exact = result.frame &&
                    result.frame->frameNumber == result.resolvedFrame;
     return result;

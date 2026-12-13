@@ -110,6 +110,12 @@ void ProjectController::captureProjectThumbnail()
     if (!m_mw->projectPanel()) return;
 
     QString projectName = QString::fromStdString(m_mw->currentProject()->name());
+    // The auto-thumbnail writer owns only the PNG in a managed project
+    // folder. A same-named image next to an external .rtp may be source media.
+    const auto& filePath = m_mw->currentProject()->filePath();
+    if (filePath.empty()) return;
+    const QFileInfo current(filePath);
+    if (isExternalProjectPath(current.absoluteFilePath())) return;
 
     // Always composite a 16:9 (project-aspect) frame at the current playhead.
     // Previously a Strategy-1 fallback grabbed the program-monitor viewport widget,
@@ -163,7 +169,8 @@ void ProjectController::captureProjectThumbnail()
         projectName,
         frame->pixels.data(),
         frame->width,
-        frame->height);
+        frame->height,
+        current.absoluteFilePath());
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

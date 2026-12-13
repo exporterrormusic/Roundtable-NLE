@@ -20,44 +20,8 @@ layout(push_constant) uniform PushConstants {
     float param4;    // sourceB packed-alpha flag
 } pc;
 
+#include "transition_sources.glsl"
 
-// Per-source transform and packed-alpha data (SSBO from TransitionRenderer)
-layout(std430, binding = 3) readonly buffer SourceParams {
-    mat4 transformA;
-    mat4 transformB;
-    vec4 cropA;       // (L, R, T, B)
-    vec4 cropB;
-    int  isPackedA;
-    int  isPackedB;
-} sp;
-
-// Sample a source texture with viewport transform, crop, and packed-alpha support.
-// 'uv' is the transition-effect UV (in viewport space [0,1]).
-vec4 sampleSrc(sampler2D tex, vec2 uv, mat4 xform, vec4 crop, int packed) {
-    // Map from viewport UV to source texture UV
-    vec4 t = xform * vec4(uv, 0.0, 1.0);
-    if (t.w == 0.0) return vec4(0.0);
-    vec2 srcUV = t.xy / t.w;
-
-    // Out-of-bounds = transparent
-    if (srcUV.x < 0.0 || srcUV.x > 1.0 || srcUV.y < 0.0 || srcUV.y > 1.0)
-        return vec4(0.0);
-
-    // Crop check
-    if (srcUV.x < crop.x || srcUV.x > (1.0 - crop.y) ||
-        srcUV.y < crop.z || srcUV.y > (1.0 - crop.w))
-        return vec4(0.0);
-
-    // Packed-alpha: top half = RGB, bottom half = alpha greyscale
-    if (packed > 0) {
-        vec2 rgbUV   = vec2(srcUV.x, srcUV.y * 0.5);
-        vec2 alphaUV = vec2(srcUV.x, srcUV.y * 0.5 + 0.5);
-        vec3 rgb     = texture(tex, rgbUV).rgb;
-        float a      = texture(tex, alphaUV).r;
-        return vec4(rgb, a);
-    }
-    return texture(tex, srcUV);
-}
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
@@ -76,11 +40,11 @@ void main()
         vec2 uvA = (uv - 0.5) / scaleA + 0.5;
         vec2 uvB = (uv - 0.5) / scaleB + 0.5;
 
-        vec4 colorA = sampleSrc(sourceA, uvA, sp.transformA, sp.cropA, (pc.param3 > 0.5 ? 1 : 0));
-        vec4 colorB = sampleSrc(sourceB, uvB, sp.transformB, sp.cropB, (pc.param4 > 0.5 ? 1 : 0));
+        vec4 colorA = sampleA(uvA);
+        vec4 colorB = sampleB(uvB);
 
         float fadeA = 1.0 - smoothstep(0.3, 0.7, p);
-        color = mix(colorB, colorA, fadeA);
+        color = mixSrc(colorB, colorA, fadeA);
     } else {
         // Cross zoom: both zoom with radial blur approximation
         float zoomA = 1.0 + p * 1.5;
@@ -98,14 +62,14 @@ void main()
             float sB = mix(1.0, zoomB, t * 0.3);
             vec2 uvA = (uv - center) / sA + center;
             vec2 uvB = (uv - center) / sB + center;
-            colorA += sampleSrc(sourceA, uvA, sp.transformA, sp.cropA, (pc.param3 > 0.5 ? 1 : 0));
-            colorB += sampleSrc(sourceB, uvB, sp.transformB, sp.cropB, (pc.param4 > 0.5 ? 1 : 0));
+            colorA += premultiply(sampleA(uvA));
+            colorB += premultiply(sampleB(uvB));
         }
-        colorA /= float(samples);
-        colorB /= float(samples);
+        colorA = unpremultiply(colorA / float(samples));
+        colorB = unpremultiply(colorB / float(samples));
 
         float fadeA = 1.0 - smoothstep(0.3, 0.7, p);
-        color = mix(colorB, colorA, fadeA);
+        color = mixSrc(colorB, colorA, fadeA);
     }
 
     imageStore(outputImage, pixel, color);

@@ -42,6 +42,69 @@
 
 namespace rt {
 
+namespace {
+/// True when `baselines` were taken from exactly the layers in `targets`
+/// (same clips, same layers, same order).
+template <class Baselines, class Targets>
+bool sameLayers(const Baselines& baselines, const Targets& targets)
+{
+    if (baselines.size() != targets.size()) return false;
+    for (size_t i = 0; i < targets.size(); ++i)
+        if (baselines[i].clipId != targets[i].clipId
+            || baselines[i].layerId != targets[i].layer->layerId())
+            return false;
+    return true;
+}
+
+template <class Targets, class Pred>
+bool anyTarget(const Targets& targets, Pred&& pred)
+{
+    return std::any_of(targets.begin(), targets.end(),
+                       [&](const auto& t) { return pred(*t.layer); });
+}
+} // namespace
+
+std::vector<PropertiesPanel::GfxTarget> PropertiesPanel::gfxEditTargets() const
+{
+    std::vector<GfxTarget> out;
+    if (gfxMultiEdit()) {
+        for (const uint64_t clipId : m_gfxMultiClipIds) {
+            Clip* clip = rt::resolveMutableClipById(m_timeline, clipId);
+            if (!clip || clip->clipType() != ClipType::Graphic) continue;
+            auto* gc = static_cast<GraphicClip*>(clip);
+            // Topmost first, so the representative's first entry is the
+            // object the section shows (selectedGraphicTextLayer's default).
+            for (size_t i = gc->layerCount(); i > 0; --i) {
+                GraphicLayer* layer = gc->layer(i - 1);
+                if (layer && layer->layerType() == GraphicLayerType::Text)
+                    out.push_back({clipId, static_cast<TextLayer*>(layer)});
+            }
+        }
+        return out;
+    }
+    if (TextLayer* tl = selectedGraphicTextLayer())
+        out.push_back({m_clip->id(), tl});
+    return out;
+}
+
+void PropertiesPanel::repopulateGraphicSection()
+{
+    if (!gfxMultiEdit()) {
+        populateFromClip();
+        return;
+    }
+    // Undo/redo may have swapped the clip objects: re-bind by id.
+    Track* track = nullptr;
+    if (Clip* clip = rt::resolveClipById(m_timeline, m_clipId, &track)) {
+        m_clip = clip;
+        m_track = track;
+    }
+    const bool wasUpdating = m_updating;
+    m_updating = true;
+    populateFromGraphic();
+    m_updating = wasUpdating;
+}
+
 TextLayer* PropertiesPanel::selectedGraphicTextLayer() const noexcept
 {
     if (!m_clip || m_clip->clipType() != ClipType::Graphic) return nullptr;
@@ -95,11 +158,14 @@ void PropertiesPanel::rebuildGfxTextObjectCombo()
     m_gfxTextObjectCombo->setCurrentIndex(selectedIndex);
     m_gfxSelectedTextLayerId = selectedIndex >= 0
         ? m_gfxTextObjectCombo->itemData(selectedIndex).toULongLong() : 0;
-    m_gfxTextObjectCombo->setEnabled(selectedIndex >= 0
-                                     && !m_monitorTextEditing);
+    // Several text clips selected: objects are per clip, so picking,
+    // adding and duplicating one is a single-clip action.
+    const bool perClip = !m_monitorTextEditing && !gfxMultiEdit();
+    m_gfxTextObjectCombo->setEnabled(selectedIndex >= 0 && perClip);
     if (m_gfxDuplicateTextObjectBtn)
-        m_gfxDuplicateTextObjectBtn->setEnabled(selectedIndex >= 0
-                                                && !m_monitorTextEditing);
+        m_gfxDuplicateTextObjectBtn->setEnabled(selectedIndex >= 0 && perClip);
+    if (m_gfxAddTextObjectBtn)
+        m_gfxAddTextObjectBtn->setEnabled(perClip);
 }
 
 void PropertiesPanel::selectGraphicTextObject(uint64_t layerId)
@@ -117,11 +183,12 @@ void PropertiesPanel::selectGraphicTextObject(uint64_t layerId)
 void PropertiesPanel::setMonitorTextEditing(bool active) noexcept
 {
     m_monitorTextEditing = active;
-    if (m_gfxTextEdit) m_gfxTextEdit->setEnabled(!active);
-    if (m_gfxTextObjectCombo) m_gfxTextObjectCombo->setEnabled(!active);
-    if (m_gfxAddTextObjectBtn) m_gfxAddTextObjectBtn->setEnabled(!active);
+    const bool perClip = !active && !gfxMultiEdit();
+    if (m_gfxTextEdit) m_gfxTextEdit->setEnabled(perClip);
+    if (m_gfxTextObjectCombo) m_gfxTextObjectCombo->setEnabled(perClip);
+    if (m_gfxAddTextObjectBtn) m_gfxAddTextObjectBtn->setEnabled(perClip);
     if (m_gfxDuplicateTextObjectBtn)
-        m_gfxDuplicateTextObjectBtn->setEnabled(!active
+        m_gfxDuplicateTextObjectBtn->setEnabled(perClip
                                                 && selectedGraphicTextLayer());
 }
 
@@ -233,7 +300,7 @@ void PropertiesPanel::pushGfxLayerAddedCommand(const char* description,
 
 void PropertiesPanel::addGfxTextObject()
 {
-    if (m_updating || !canMutateBoundClip()
+    if (m_updating || gfxMultiEdit() || !canMutateBoundClip()
         || m_clip->clipType() != ClipType::Graphic) return;
     auto* gc = static_cast<GraphicClip*>(m_clip);
     auto layer = std::make_unique<TextLayer>();
@@ -252,7 +319,7 @@ void PropertiesPanel::addGfxTextObject()
 
 void PropertiesPanel::duplicateGfxTextObject()
 {
-    if (m_updating || !canMutateBoundClip()
+    if (m_updating || gfxMultiEdit() || !canMutateBoundClip()
         || m_clip->clipType() != ClipType::Graphic) return;
     auto* source = selectedGraphicTextLayer();
     if (!source) return;
@@ -292,7 +359,7 @@ void PropertiesPanel::focusGraphicTextField()
 void PropertiesPanel::applyGfxText()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    if (m_monitorTextEditing) return;
+    if (m_monitorTextEditing || gfxMultiEdit()) return;   // the words stay per clip
     auto* tl = selectedGraphicTextLayer();
     if (!tl) return;
     std::string val = m_gfxTextEdit->text().toStdString();
@@ -307,8 +374,8 @@ void PropertiesPanel::applyGfxText()
 void PropertiesPanel::applyGfxFontFamily()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     // Only an installed, complete family name commits (never a menu
     // section header or a half-typed filter).
     const QString family = m_gfxFontFamilyCombo->installedFamily(
@@ -324,11 +391,11 @@ void PropertiesPanel::applyGfxFontFamily()
         return;
     }
     const std::string val = family.toStdString();
-    if (val != tl->fontFamily()) {
+    if (anyTarget(targets, [&](const TextLayer& l) { return l.fontFamily() != val; })) {
         beginGfxLayerEdit();
-        tl->setFontFamily(val);
+        for (const auto& t : targets) t.layer->setFontFamily(val);
     }
-    if (!m_gfxEditBaseline) return;   // unchanged and nothing previewed
+    if (m_gfxEditBaselines.empty()) return;   // unchanged and nothing previewed
     commitGfxLayerEdit("Change Font");
     emit propertyChanged();
 }
@@ -337,8 +404,8 @@ void PropertiesPanel::previewGfxFontFamily(const QString& family)
 {
     if (m_updating || !canMutateBoundClip()
         || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl || family.isEmpty()) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty() || family.isEmpty()) return;
     m_gfxFontPreviewActive = true;
     if (m_monitorTextEditing) {
         emit inlineFontFamilyPreviewRequested(family);
@@ -347,7 +414,8 @@ void PropertiesPanel::previewGfxFontFamily(const QString& family)
     // Live only: the snapshot is the revert point; nothing is recorded
     // until a font is actually chosen.
     beginGfxLayerEdit();
-    tl->setFontFamily(family.toStdString());
+    const std::string val = family.toStdString();
+    for (const auto& t : targets) t.layer->setFontFamily(val);
     emit propertyChanged();
 }
 
@@ -359,12 +427,12 @@ void PropertiesPanel::endGfxFontPreview()
         emit inlineFontPreviewEnded();
         return;
     }
-    auto baseline = std::move(m_gfxEditBaseline);
-    m_gfxEditBaseline.reset();
-    auto* tl = selectedGraphicTextLayer();
-    if (!baseline || !tl || !m_clip || m_clip->id() != m_gfxEditBaselineClipId
-        || tl->layerId() != m_gfxEditBaselineLayerId) return;
-    tl->assignStateFrom(*baseline);
+    auto baselines = std::move(m_gfxEditBaselines);
+    m_gfxEditBaselines.clear();
+    const auto targets = gfxEditTargets();
+    if (baselines.empty() || !sameLayers(baselines, targets)) return;
+    for (size_t i = 0; i < targets.size(); ++i)
+        targets[i].layer->assignStateFrom(*baselines[i].state);
     emit propertyChanged();
 }
 
@@ -386,8 +454,8 @@ void PropertiesPanel::rebuildGfxFontStyleCombo(const QString& family)
 void PropertiesPanel::applyGfxFontStyle()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl || !m_gfxFontStyleCombo) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty() || !m_gfxFontStyleCombo) return;
     const QString style = m_gfxFontStyleCombo->currentText();
     if (style.isEmpty()) return;
     if (m_monitorTextEditing) {
@@ -395,9 +463,10 @@ void PropertiesPanel::applyGfxFontStyle()
         return;
     }
     const std::string val = style.toStdString();
-    if (val == tl->fontStyle()) return;
+    if (!anyTarget(targets, [&](const TextLayer& l) { return l.fontStyle() != val; }))
+        return;
     beginGfxLayerEdit();
-    tl->setFontStyleForAll(val);
+    for (const auto& t : targets) t.layer->setFontStyleForAll(val);
     commitGfxLayerEdit("Change Font Style");
     emit propertyChanged();
 }
@@ -406,75 +475,94 @@ void PropertiesPanel::applyGfxFontStyle()
 
 void PropertiesPanel::beginGfxLayerEdit()
 {
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl || !m_clip) return;
-    if (m_gfxEditBaseline && m_gfxEditBaselineClipId == m_clip->id()
-        && m_gfxEditBaselineLayerId == tl->layerId())
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
+    if (!m_gfxEditBaselines.empty() && sameLayers(m_gfxEditBaselines, targets))
         return;   // this gesture already has its "before"
-    m_gfxEditBaseline = std::shared_ptr<GraphicLayer>(tl->clone().release());
-    m_gfxEditBaselineClipId = m_clip->id();
-    m_gfxEditBaselineLayerId = tl->layerId();
+    m_gfxEditBaselines.clear();
+    m_gfxEditBaselines.reserve(targets.size());
+    for (const auto& t : targets)
+        m_gfxEditBaselines.push_back(
+            {t.clipId, t.layer->layerId(),
+             std::shared_ptr<GraphicLayer>(t.layer->clone().release())});
 }
 
 void PropertiesPanel::commitGfxLayerEdit(const char* description)
 {
-    auto oldState = std::move(m_gfxEditBaseline);
-    m_gfxEditBaseline.reset();
-    if (!oldState || !m_commandStack) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl || !m_clip || m_clip->id() != m_gfxEditBaselineClipId
-        || tl->layerId() != m_gfxEditBaselineLayerId) return;
-    auto newState = std::shared_ptr<GraphicLayer>(tl->clone().release());
+    auto baselines = std::move(m_gfxEditBaselines);
+    m_gfxEditBaselines.clear();
+    if (baselines.empty() || !m_commandStack) return;
+    const auto targets = gfxEditTargets();
+    if (!sameLayers(baselines, targets)) return;   // selection changed mid-edit
 
     // Resolve by IDs when the command runs; never capture Clip*/layer
     // pointers (the clip can be deleted and restored by other commands).
-    const uint64_t clipId = m_gfxEditBaselineClipId;
-    const uint64_t layerId = m_gfxEditBaselineLayerId;
-    auto restore = [this, clipId, layerId](const std::shared_ptr<GraphicLayer>& state) {
-        Clip* clip = rt::resolveClipById(m_timeline, clipId);
-        if (!clip && m_clip && m_clip->id() == clipId) clip = m_clip;
-        if (!clip || clip->clipType() != ClipType::Graphic) return;
-        GraphicLayer* layer = static_cast<GraphicClip*>(clip)->findLayerById(layerId);
-        if (!layer) return;
-        layer->assignStateFrom(*state);
-        if (m_clip && m_clip->id() == clipId) populateFromClip();
+    struct Entry {
+        uint64_t clipId;
+        uint64_t layerId;
+        std::shared_ptr<GraphicLayer> before;
+        std::shared_ptr<GraphicLayer> after;
+    };
+    auto entries = std::make_shared<std::vector<Entry>>();
+    entries->reserve(targets.size());
+    for (size_t i = 0; i < targets.size(); ++i)
+        entries->push_back({baselines[i].clipId, baselines[i].layerId,
+                            baselines[i].state,
+                            std::shared_ptr<GraphicLayer>(
+                                targets[i].layer->clone().release())});
+
+    auto restore = [this, entries](bool after) {
+        bool showsEdited = false;
+        for (const auto& e : *entries) {
+            Clip* clip = rt::resolveClipById(m_timeline, e.clipId);
+            if (!clip && m_clip && m_clipId == e.clipId) clip = m_clip;
+            if (!clip || clip->clipType() != ClipType::Graphic) continue;
+            GraphicLayer* layer =
+                static_cast<GraphicClip*>(clip)->findLayerById(e.layerId);
+            if (!layer) continue;
+            layer->assignStateFrom(after ? *e.after : *e.before);
+            showsEdited = showsEdited || m_clipId == e.clipId;
+        }
+        if (showsEdited && m_clip) repopulateGraphicSection();
         emit propertyChanged();
     };
     m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
         description,
-        [restore, newState]() { restore(newState); },
-        [restore, oldState]() { restore(oldState); }));
+        [restore]() { restore(true); },
+        [restore]() { restore(false); }));
 }
 
 void PropertiesPanel::applyGfxFontSize()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     float val = static_cast<float>(m_gfxFontSizeSpin->value());
     if (m_monitorTextEditing) {
         emit inlineFontSizeRequested(val);
         return;
     }
-    if (std::abs(val - tl->fontSize()) < 0.01f) return;
+    if (!anyTarget(targets, [&](const TextLayer& l) { return std::abs(val - l.fontSize()) >= 0.01f; }))
+        return;
     beginGfxLayerEdit();
-    tl->setFontSize(val);
+    for (const auto& t : targets) t.layer->setFontSize(val);
     emit propertyChanged();
 }
 
 void PropertiesPanel::applyGfxFontWeight()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     int val = static_cast<int>(m_gfxFontWeightSpin->value());
     if (m_monitorTextEditing) {
         emit inlineFontWeightRequested(val);
         return;
     }
-    if (val == tl->fontWeight()) return;
+    if (!anyTarget(targets, [&](const TextLayer& l) { return l.fontWeight() != val; }))
+        return;
     beginGfxLayerEdit();
-    tl->setFontWeight(val);
+    for (const auto& t : targets) t.layer->setFontWeight(val);
     emit propertyChanged();
 }
 
@@ -482,16 +570,18 @@ void PropertiesPanel::applyGfxLeading()
 {
     if (m_updating || !canMutateBoundClip()
         || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     const float value = static_cast<float>(m_gfxLeadingSpin->value());
     if (m_monitorTextEditing) {
         emit inlineLeadingRequested(value);
         return;
     }
-    if (std::abs(value - tl->leading().evaluate(0)) < 0.01f) return;
+    if (!anyTarget(targets, [&](const TextLayer& l) {
+            return std::abs(value - l.leading().evaluate(0)) >= 0.01f; }))
+        return;
     beginGfxLayerEdit();
-    tl->setLeadingForAll(value);
+    for (const auto& t : targets) t.layer->setLeadingForAll(value);
     emit propertyChanged();
 }
 
@@ -499,30 +589,32 @@ void PropertiesPanel::applyGfxKerning()
 {
     if (m_updating || !canMutateBoundClip()
         || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     const float value = static_cast<float>(m_gfxKerningSpin->value());
     if (m_monitorTextEditing) {
         emit inlineKerningRequested(value);
         return;
     }
-    if (std::abs(value - tl->kerning()) < 0.01f) return;
+    if (!anyTarget(targets, [&](const TextLayer& l) { return std::abs(value - l.kerning()) >= 0.01f; }))
+        return;
     beginGfxLayerEdit();
-    tl->setKerningForAll(value);
+    for (const auto& t : targets) t.layer->setKerningForAll(value);
     emit propertyChanged();
 }
 
 void PropertiesPanel::applyGfxItalic()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
+    const bool on = m_gfxItalicCheck->isChecked();
     if (m_monitorTextEditing) {
-        emit inlineItalicRequested(m_gfxItalicCheck->isChecked());
+        emit inlineItalicRequested(on);
         return;
     }
     beginGfxLayerEdit();
-    tl->setItalic(m_gfxItalicCheck->isChecked());
+    for (const auto& t : targets) t.layer->setItalic(on);
     commitGfxLayerEdit("Italic");
     emit propertyChanged();
 }
@@ -530,15 +622,16 @@ void PropertiesPanel::applyGfxItalic()
 void PropertiesPanel::applyGfxAllCaps()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     if (m_monitorTextEditing) {
         emit inlineCapitalizationRequested(m_gfxAllCapsCheck->isChecked(),
                                            m_gfxSmallCapsCheck->isChecked());
         return;
     }
+    const bool on = m_gfxAllCapsCheck->isChecked();
     beginGfxLayerEdit();
-    tl->setAllCaps(m_gfxAllCapsCheck->isChecked());
+    for (const auto& t : targets) t.layer->setAllCaps(on);
     commitGfxLayerEdit("All Caps");
     emit propertyChanged();
 }
@@ -546,15 +639,16 @@ void PropertiesPanel::applyGfxAllCaps()
 void PropertiesPanel::applyGfxSmallCaps()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     if (m_monitorTextEditing) {
         emit inlineCapitalizationRequested(m_gfxAllCapsCheck->isChecked(),
                                            m_gfxSmallCapsCheck->isChecked());
         return;
     }
+    const bool on = m_gfxSmallCapsCheck->isChecked();
     beginGfxLayerEdit();
-    tl->setSmallCaps(m_gfxSmallCapsCheck->isChecked());
+    for (const auto& t : targets) t.layer->setSmallCaps(on);
     commitGfxLayerEdit("Small Caps");
     emit propertyChanged();
 }
@@ -562,16 +656,17 @@ void PropertiesPanel::applyGfxSmallCaps()
 void PropertiesPanel::applyGfxAlign()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     auto val = static_cast<GTextAlign>(m_gfxAlignCombo->currentIndex());
     if (m_monitorTextEditing) {
         emit inlineParagraphAlignmentRequested(static_cast<int>(val));
         return;
     }
-    if (val == tl->alignment()) return;
+    if (!anyTarget(targets, [&](const TextLayer& l) { return l.alignment() != val; }))
+        return;
     beginGfxLayerEdit();
-    tl->setAlignment(val);
+    for (const auto& t : targets) t.layer->setAlignment(val);
     commitGfxLayerEdit("Align Text");
     emit propertyChanged();
 }
@@ -579,11 +674,12 @@ void PropertiesPanel::applyGfxAlign()
 void PropertiesPanel::applyGfxFillColor()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
+    const TextLayer* shown = targets.front().layer;
     uint32_t current = 0xFFFFFFFF;
-    if (!tl->appearance().fills.empty())
-        current = tl->appearance().fills[0].color;
+    if (!shown->appearance().fills.empty())
+        current = shown->appearance().fills[0].color;
     QColor curCol(static_cast<int>((current>>16)&0xFF),
                   static_cast<int>((current>>8)&0xFF),
                   static_cast<int>(current&0xFF),
@@ -598,12 +694,18 @@ void PropertiesPanel::applyGfxFillColor()
     if (m_monitorTextEditing) {
         emit inlineFillRequested(true, packed);
     } else {
+        // The colour dialog ran an event loop: re-read the targets.
+        const auto live = gfxEditTargets();
+        if (live.empty()) return;
         beginGfxLayerEdit();
-        if (tl->appearance().fills.empty())
-            tl->appearance().fills.push_back({packed, true});
-        else {
-            tl->appearance().fills[0].color = packed;
-            tl->appearance().fills[0].enabled = true;
+        for (const auto& t : live) {
+            auto& fills = t.layer->appearance().fills;
+            if (fills.empty())
+                fills.push_back({packed, true});
+            else {
+                fills[0].color = packed;
+                fills[0].enabled = true;
+            }
         }
         commitGfxLayerEdit("Fill Color");
     }
@@ -616,24 +718,28 @@ void PropertiesPanel::applyGfxFillColor()
 void PropertiesPanel::applyGfxStrokeEnabled()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     bool enabled = m_gfxStrokeCheck->isChecked();
-    const auto stroke = tl->appearance().strokes.empty()
-        ? StrokeEntry{0xFF000000, 2.0f, StrokePosition::Outer, 1.0f, enabled}
-        : tl->appearance().strokes[0];
     if (m_monitorTextEditing) {
+        const TextLayer* shown = targets.front().layer;
+        const auto stroke = shown->appearance().strokes.empty()
+            ? StrokeEntry{0xFF000000, 2.0f, StrokePosition::Outer, 1.0f, enabled}
+            : shown->appearance().strokes[0];
         emit inlineStrokeRequested(enabled, stroke.color, stroke.width,
                                    static_cast<int>(stroke.position));
         return;
     }
     beginGfxLayerEdit();
-    if (tl->appearance().strokes.empty()) {
-        if (enabled)
-            tl->appearance().strokes.push_back(
-                {0xFF000000, 2.0f, StrokePosition::Outer, 1.0f, true});
-    } else {
-        tl->appearance().strokes[0].enabled = enabled;
+    for (const auto& t : targets) {
+        auto& strokes = t.layer->appearance().strokes;
+        if (strokes.empty()) {
+            if (enabled)
+                strokes.push_back(
+                    {0xFF000000, 2.0f, StrokePosition::Outer, 1.0f, true});
+        } else {
+            strokes[0].enabled = enabled;
+        }
     }
     commitGfxLayerEdit("Stroke");
     emit propertyChanged();
@@ -642,31 +748,38 @@ void PropertiesPanel::applyGfxStrokeEnabled()
 void PropertiesPanel::applyGfxStrokeWidth()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     const float width = static_cast<float>(m_gfxStrokeWidthSpin->value());
     if (m_monitorTextEditing) {
-        const auto stroke = tl->appearance().strokes.empty()
+        const TextLayer* shown = targets.front().layer;
+        const auto stroke = shown->appearance().strokes.empty()
             ? StrokeEntry{0xFF000000, width, StrokePosition::Outer, 1.0f, true}
-            : tl->appearance().strokes[0];
+            : shown->appearance().strokes[0];
         emit inlineStrokeRequested(stroke.enabled, stroke.color, width,
                                    static_cast<int>(stroke.position));
         return;
     }
-    if (tl->appearance().strokes.empty()) return;
+    // Only layers that already have a stroke take the width.
+    if (!anyTarget(targets, [](const TextLayer& l) { return !l.appearance().strokes.empty(); }))
+        return;
     beginGfxLayerEdit();
-    tl->appearance().strokes[0].width = width;
+    for (const auto& t : targets) {
+        auto& strokes = t.layer->appearance().strokes;
+        if (!strokes.empty()) strokes[0].width = width;
+    }
     emit propertyChanged();
 }
 
 void PropertiesPanel::applyGfxStrokeColor()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
+    const TextLayer* shown = targets.front().layer;
     uint32_t current = 0xFF000000;
-    if (!tl->appearance().strokes.empty())
-        current = tl->appearance().strokes[0].color;
+    if (!shown->appearance().strokes.empty())
+        current = shown->appearance().strokes[0].color;
     QColor curCol(static_cast<int>((current>>16)&0xFF),
                   static_cast<int>((current>>8)&0xFF),
                   static_cast<int>(current&0xFF));
@@ -676,19 +789,26 @@ void PropertiesPanel::applyGfxStrokeColor()
                     | (static_cast<uint32_t>(chosen.red()) << 16)
                     | (static_cast<uint32_t>(chosen.green()) << 8)
                     |  static_cast<uint32_t>(chosen.blue());
+    // The colour dialog ran an event loop: re-read the targets.
+    const auto live = gfxEditTargets();
+    if (live.empty()) return;
     if (m_monitorTextEditing) {
-        const auto stroke = tl->appearance().strokes.empty()
+        const TextLayer* front = live.front().layer;
+        const auto stroke = front->appearance().strokes.empty()
             ? StrokeEntry{packed, 2.0f, StrokePosition::Outer, 1.0f, true}
-            : tl->appearance().strokes[0];
+            : front->appearance().strokes[0];
         emit inlineStrokeRequested(stroke.enabled, packed, stroke.width,
                                    static_cast<int>(stroke.position));
     } else {
         beginGfxLayerEdit();
-        if (tl->appearance().strokes.empty())
-            tl->appearance().strokes.push_back(
-                {packed, 2.0f, StrokePosition::Outer, 1.0f, true});
-        else
-            tl->appearance().strokes[0].color = packed;
+        for (const auto& t : live) {
+            auto& strokes = t.layer->appearance().strokes;
+            if (strokes.empty())
+                strokes.push_back(
+                    {packed, 2.0f, StrokePosition::Outer, 1.0f, true});
+            else
+                strokes[0].color = packed;
+        }
         commitGfxLayerEdit("Stroke Color");
     }
     m_gfxStrokeColorBtn->setStyleSheet(
@@ -700,24 +820,28 @@ void PropertiesPanel::applyGfxStrokeColor()
 void PropertiesPanel::applyGfxShadowEnabled()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;
-    auto* tl = selectedGraphicTextLayer();
-    if (!tl) return;
+    const auto targets = gfxEditTargets();
+    if (targets.empty()) return;
     bool enabled = m_gfxShadowCheck->isChecked();
-    const auto shadow = tl->appearance().shadows.empty()
-        ? ShadowEntry{0x80000000, 4.0f, 135.0f, 4.0f, 0.6f, enabled}
-        : tl->appearance().shadows[0];
     if (m_monitorTextEditing) {
+        const TextLayer* shown = targets.front().layer;
+        const auto shadow = shown->appearance().shadows.empty()
+            ? ShadowEntry{0x80000000, 4.0f, 135.0f, 4.0f, 0.6f, enabled}
+            : shown->appearance().shadows[0];
         emit inlineShadowRequested(enabled, shadow.color, shadow.distance,
                                    shadow.angle, shadow.softness,
                                    shadow.opacity);
         return;
     }
     beginGfxLayerEdit();
-    if (tl->appearance().shadows.empty()) {
-        if (enabled)
-            tl->appearance().shadows.push_back({0x80000000, 4.0f, 135.0f, 4.0f, 0.6f, true});
-    } else {
-        tl->appearance().shadows[0].enabled = enabled;
+    for (const auto& t : targets) {
+        auto& shadows = t.layer->appearance().shadows;
+        if (shadows.empty()) {
+            if (enabled)
+                shadows.push_back({0x80000000, 4.0f, 135.0f, 4.0f, 0.6f, true});
+        } else {
+            shadows[0].enabled = enabled;
+        }
     }
     commitGfxLayerEdit("Drop Shadow");
     emit propertyChanged();

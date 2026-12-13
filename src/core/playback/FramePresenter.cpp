@@ -237,8 +237,8 @@ void FramePresenter::presentLoop()
                     heldPresents > presentSamples / 20 || avgMs > budgetMs;
                 spdlog::log(
                     unhealthy ? spdlog::level::warn : spdlog::level::info,
-                    "[PLAYBACK-PRESENT] n={} fresh={} held={} failed={} "
-                    "presentMs[avg={:.2f} max={:.2f}] budget={:.2f}",
+                    "[PLAYBACK-PRESENT] callbacks={} fresh={} held={} rejected={} "
+                    "callbackMs[avg={:.2f} max={:.2f}] budget={:.2f}",
                     presentSamples, freshPresents, heldPresents,
                     failedPresents, avgMs, presentMaxMs, budgetMs);
                 presentSamples = 0;

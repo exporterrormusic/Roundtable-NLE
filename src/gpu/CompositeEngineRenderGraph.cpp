@@ -46,6 +46,9 @@
 using namespace rt;
 using rt::composite_detail::LogicalLayerSize;
 using rt::composite_detail::setLayerTransforms;
+using rt::composite_detail::clipBlendMode;
+using rt::composite_detail::echoGroupBegin;
+using rt::composite_detail::transitionPeerLayer;
 
 // Dimensions of the layer image as seen by compositor layerUV. Packed-alpha
 // sources store the matte below the RGB image, so their logical image height
@@ -285,7 +288,7 @@ std::shared_ptr<CachedFrame> CompositeEngine::compositeViaRenderGraph(
     auto result = buildCompositeResult(frame, cacheKey, allowLruInsert);
     perfTcomp = std::chrono::high_resolution_clock::now();
     logCompositeTimings(frame, perfLog, perfT0, perfTlayers, perfTgpuUp, perfTcomp);
-    if (m_cachePolicy)
+    if (result && m_cachePolicy)
         m_cachePolicy->onFrameCompleted();
     return result;
 }
@@ -338,6 +341,8 @@ bool CompositeEngine::beginCompositeRecording(FrameRecording& frame)
     for (const auto& layer : frame.layers)
         slot.retainForCurrentSlot(layer.gpuResourceOwner);
     frame.timingSlot = slot.currentSlot();
+    if (m_temporalInterpolator)
+        m_temporalInterpolator->beginSubmissionSlot(static_cast<uint32_t>(frame.timingSlot));
     const int timingSlot = frame.timingSlot;
     frame.resources = &m_slots[static_cast<size_t>(timingSlot)];
 
@@ -665,10 +670,24 @@ void CompositeEngine::buildCompositeGraph(FrameRecording& frame)
                     ? graph.pass(layerInfo[wi].effectPassIdx).outputs[0]
                     : layerInfo[wi].layerTexId;
             std::vector<ResourceId> transitionInputs{wipeInput};
+            // An Echo clip is flattened inside the transition pass, so every
+            // copy has to be ready, not just the last one.
+            auto addEchoCopies = [&](size_t end) {
+                for (size_t k = echoGroupBegin(layers, end); k < end; ++k) {
+                    if (layerInfo[k].layerTexId == kInvalidResource) continue;
+                    transitionInputs.push_back(
+                        layerInfo[k].effectPassIdx != UINT32_MAX
+                            ? graph.pass(layerInfo[k].effectPassIdx).outputs[0]
+                            : layerInfo[k].layerTexId);
+                }
+            };
+            addEchoCopies(wi);
+            bool hasBlendMode = clipBlendMode(layers[wi]) != 0;
             if (layers[wi].wipePeerClipId != 0) {
-                for (size_t wj = 0; wj < layers.size(); ++wj) {
-                    if (wj == wi) continue;
-                    if (layers[wj].clipId != layers[wi].wipePeerClipId) continue;
+                const size_t wj = transitionPeerLayer(layers, wi);
+                if (wj != SIZE_MAX) {
+                    hasBlendMode |= clipBlendMode(layers[wj]) != 0;
+                    addEchoCopies(wj);
                     if (wj < layerInfo.size() &&
                         layerInfo[wj].layerTexId != kInvalidResource)
                     {
@@ -678,7 +697,6 @@ void CompositeEngine::buildCompositeGraph(FrameRecording& frame)
                                 : layerInfo[wj].layerTexId;
                         transitionInputs.push_back(peerInput);
                     }
-                    break;
                 }
             }
 
@@ -692,6 +710,8 @@ void CompositeEngine::buildCompositeGraph(FrameRecording& frame)
             // Dense per-frame numbering avoids retaining a full-resolution
             // output image for every layer index that has ever transitioned.
             layerInfo[wi].transitionTargetSlot = transitionTargetCount++;
+            if (hasBlendMode)
+                layerInfo[wi].transitionSecondTargetSlot = transitionTargetCount++;
         }
     }
 
@@ -733,7 +753,7 @@ void CompositeEngine::buildCompositeGraph(FrameRecording& frame)
         false, true);  // not optional, fatal
 
     // ── Add Readback pass (if needed) ──────────────────────────────
-    bool needsReadback = !gpuDisplayMode || scrubMode;
+    bool needsReadback = !gpuDisplayMode || scrubMode || frame.forceSyncReadback;
     if (needsReadback) {
         auto readbackRegions = fullImageRegion(outW, outH);
 
@@ -754,6 +774,8 @@ void CompositeEngine::prepareCompositorLayers(FrameRecording& frame)
     auto& temporalSourceInfos = frame.temporalSourceInfos;
 
     gpuLayers.reserve(layers.size());
+    frame.transitionSecondHalves.assign(layers.size(), std::nullopt);
+    frame.echoGroupFinished.assign(layers.size(), false);
     temporalPrimarySourceInfos.assign(layers.size(), VkDescriptorImageInfo{});
     temporalSourceInfos.assign(layers.size(), VkDescriptorImageInfo{});
 
@@ -866,6 +888,7 @@ void CompositeEngine::uploadLayerMasks(FrameRecording& frame)
             cache.valid     = true;
         } else {
             cache.valid = false;
+            frame.uploadOk = false;
         }
     }
 
@@ -924,6 +947,7 @@ void CompositeEngine::uploadLayerMasks(FrameRecording& frame)
                 fxCache.valid     = true;
             } else {
                 fxCache.valid = false;
+                frame.uploadOk = false;
             }
         }
     }

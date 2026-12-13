@@ -1,0 +1,83 @@
+#version 450
+// RIFE optical flow: scene-cut test.  Interpolating across a cut morphs two
+// unrelated shots into each other, so (as Practical-RIFE does) the endpoints
+// are compared at 32x32 and a low structural similarity makes the output
+// shader show the nearer endpoint instead.  One workgroup; writes the SSIM
+// of the two thumbnails as a float.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 1) buffer Arena { uint arena[]; };
+layout(binding = 3) uniform sampler2D sourceA;
+layout(binding = 4) uniform sampler2D sourceB;
+
+layout(push_constant) uniform PushConstants {
+    uint sceneOff;
+    int  packedA;
+    int  packedB;
+} pc;
+
+shared float sums[5][256];
+
+vec4 sampleFrame(sampler2D tex, vec2 uv, int packed)
+{
+    uv = clamp(uv, vec2(0.0), vec2(1.0));
+    if (packed != 0) {
+        vec3 rgb = texture(tex, vec2(uv.x, uv.y * 0.5)).rgb;
+        float a = texture(tex, vec2(uv.x, uv.y * 0.5 + 0.5)).r;
+        return vec4(rgb, a);
+    }
+    return texture(tex, uv);
+}
+
+float lumaAt(sampler2D tex, vec2 uv, int packed)
+{
+    vec4 c = sampleFrame(tex, uv, packed);
+    vec3 rgb = clamp(packed != 0 ? c.rgb * c.a : c.rgb, vec3(0.0), vec3(1.0));
+    return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    float sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint cell = tid * 4u + k;
+        vec2 cellOrigin = vec2(float(cell % 32u), float(cell / 32u));
+        float la = 0.0, lb = 0.0;
+        for (int j = 0; j < 4; ++j) {
+            for (int i = 0; i < 4; ++i) {
+                vec2 uv = (cellOrigin + (vec2(i, j) + 0.5) / 4.0) / 32.0;
+                la += lumaAt(sourceA, uv, pc.packedA);
+                lb += lumaAt(sourceB, uv, pc.packedB);
+            }
+        }
+        la /= 16.0;
+        lb /= 16.0;
+        sa += la; sb += lb;
+        saa += la * la; sbb += lb * lb; sab += la * lb;
+    }
+    sums[0][tid] = sa; sums[1][tid] = sb;
+    sums[2][tid] = saa; sums[3][tid] = sbb; sums[4][tid] = sab;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            for (int s = 0; s < 5; ++s)
+                sums[s][tid] += sums[s][tid + stride];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        const float n = 1024.0;
+        const float c1 = 0.01 * 0.01;
+        const float c2 = 0.03 * 0.03;
+        float ma = sums[0][0] / n;
+        float mb = sums[1][0] / n;
+        float va = max(sums[2][0] / n - ma * ma, 0.0);
+        float vb = max(sums[3][0] / n - mb * mb, 0.0);
+        float cov = sums[4][0] / n - ma * mb;
+        float ssim = ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) /
+                     ((ma * ma + mb * mb + c1) * (va + vb + c2));
+        arena[pc.sceneOff] = floatBitsToUint(ssim);
+    }
+}

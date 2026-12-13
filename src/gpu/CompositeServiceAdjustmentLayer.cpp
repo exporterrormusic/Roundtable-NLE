@@ -25,7 +25,7 @@ void appendAdjustmentLayerBoundary(std::vector<LayerInfo>& layers,
     marker.clipId = adjustment.id();
     marker.clipPtr = &adjustment;
     marker.opacity = std::clamp(effectStrength, 0.0f, 1.0f);
-    marker.effects = adjustment.effects().evaluate(localTick);
+    marker.effects = adjustment.effects().evaluate(localTick, adjustment.duration());
     layers.push_back(std::move(marker));
 }
 

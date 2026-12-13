@@ -65,6 +65,7 @@
 #include <QEvent>
 #include <QIcon>
 #include <QPixmap>
+#include "panels/tierlist/TierListThumbnailCache.h"
 #include <QImage>
 
 #include <spdlog/spdlog.h>
@@ -129,6 +130,10 @@ static QString tlDisplayTitle(const std::string& title, uint64_t id)
 
 static QIcon tlEntryIcon(const QString& title, const std::string& imagePath)
 {
+    const auto key = imagePath.empty() ? QStringLiteral("pool-title:") + title
+                                      : QStringLiteral("pool:") + QString::fromStdString(imagePath);
+    const auto hit = tierListThumbnails().lookup(key);
+    if (!hit.isNull()) return QIcon(hit);
     QImage im;
     if (!imagePath.empty())
         im.load(QString::fromStdWString(utf8ToPath(imagePath).wstring()));
@@ -151,18 +156,17 @@ static QIcon tlEntryIcon(const QString& title, const std::string& imagePath)
                    Qt::AlignCenter | Qt::TextWordWrap, title.left(14));
         p.end();
     }
+    if (imagePath.empty() || !im.isNull()) tierListThumbnails().insert(key, pm);
     return QIcon(pm);
 }
 
 // A board thumbnail (cached by path). Missing image → a labelled placeholder.
 static QPixmap tlEntryPixmap(const QString& title, const std::string& imagePath)
 {
-    static std::unordered_map<std::string, QPixmap> s_cache;
-    const std::string key = imagePath.empty()
-                          ? ("#" + title.toStdString())   // placeholder per title
-                          : imagePath;
-    auto it = s_cache.find(key);
-    if (it != s_cache.end()) return it->second;
+    const auto key = imagePath.empty() ? QStringLiteral("board-title:") + title
+                                      : QStringLiteral("board:") + QString::fromStdString(imagePath);
+    const auto hit = tierListThumbnails().lookup(key);
+    if (!hit.isNull()) return hit;
 
     QImage im;
     if (!imagePath.empty())
@@ -182,7 +186,7 @@ static QPixmap tlEntryPixmap(const QString& title, const std::string& imagePath)
         p.drawText(QRect(3, 3, 90, 90), Qt::AlignCenter | Qt::TextWordWrap, title.left(14));
         p.end();
     }
-    s_cache.emplace(key, pm);
+    if (imagePath.empty() || !im.isNull()) tierListThumbnails().insert(key, pm);
     return pm;
 }
 

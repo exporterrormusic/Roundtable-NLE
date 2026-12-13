@@ -1,0 +1,162 @@
+#version 450
+// RIFE optical flow: 3x3 convolution, padding 1, stride 1 or 2.
+//
+// Tensors are CHW fp16 channel pairs (one uint = channels 2k, 2k+1).
+// Weights are fp32 laid out [Cin][9][Cout].  A workgroup computes a
+// 64-channel x 16x8-pixel output tile; each thread 8 channels x 4 pixels.
+// The 32 threads of a subgroup share their 8 output channels, so weight
+// reads from shared memory are broadcasts.
+//
+// MODE 0: conv + bias
+// MODE 1: LeakyReLU(0.2)(conv + bias)
+// MODE 2: LeakyReLU(0.2)((conv + bias) * beta + input)   (RIFE ResConv)
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const int STRIDE = 1;
+layout(constant_id = 1) const int MODE = 0;
+
+layout(std430, binding = 0) readonly buffer Weights { float weights[]; };
+layout(std430, binding = 1) buffer Arena { uint arena[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint inOff;
+    uint outOff;
+    uint wOff;
+    uint bOff;
+    uint betaOff;
+    int  cin;
+    int  cout;
+    int  hin;
+    int  win;
+    int  hout;
+    int  wout;
+} pc;
+
+const int TW = 16;
+const int TH = 8;
+const int CI = 8;
+const int IW = (TW - 1) * STRIDE + 3;
+const int IH = (TH - 1) * STRIDE + 3;
+const int NV = 3 + 3 * STRIDE;      // input columns one thread reads per row
+const int MAX_IN = CI * 17 * 33;    // stride-2 tile
+
+shared float sIn[MAX_IN];
+shared vec4 sW[CI * 9 * 16];
+
+void main()
+{
+    int tid = int(gl_LocalInvocationID.x);
+    int tx0 = int(gl_WorkGroupID.x) * TW;
+    int ty0 = int(gl_WorkGroupID.y) * TH;
+    int co0 = int(gl_WorkGroupID.z) * 64;
+    int g = tid >> 5;               // output-channel group (8 channels)
+    int pg = tid & 31;
+    int prow = pg >> 2;             // tile row
+    int pcol = (pg & 3) * 4;        // first of 4 tile columns
+    int iy0 = ty0 * STRIDE - 1;
+    int ix0 = tx0 * STRIDE - 1;
+    uint planeIn = uint(pc.hin * pc.win);
+
+    vec4 acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = vec4(0.0);
+
+    for (int c0 = 0; c0 < pc.cin; c0 += CI) {
+        barrier();
+        // Input tile: CI channels (CI/2 pair planes).
+        for (int i = tid; i < (CI / 2) * IH * IW; i += 256) {
+            int pl = i / (IH * IW);
+            int r = i - pl * (IH * IW);
+            int yy = r / IW;
+            int xx = r - yy * IW;
+            int gy = iy0 + yy;
+            int gx = ix0 + xx;
+            int c = c0 + pl * 2;
+            vec2 v = vec2(0.0);
+            if (c < pc.cin && gy >= 0 && gy < pc.hin && gx >= 0 && gx < pc.win) {
+                v = unpackHalf2x16(arena[pc.inOff + uint(c >> 1) * planeIn +
+                                         uint(gy * pc.win + gx)]);
+                if (c + 1 >= pc.cin) v.y = 0.0;
+            }
+            sIn[(pl * 2) * IH * IW + r] = v.x;
+            sIn[(pl * 2 + 1) * IH * IW + r] = v.y;
+        }
+        // Weights: CI x 9 x 64 output channels.
+        for (int i = tid; i < CI * 9 * 16; i += 256) {
+            int q = i & 15;
+            int k = (i >> 4) % 9;
+            int ci = (i >> 4) / 9;
+            int c = c0 + ci;
+            int co = co0 + q * 4;
+            vec4 wv = vec4(0.0);
+            if (c < pc.cin && co < pc.cout) {
+                uint base = pc.wOff + uint((c * 9 + k) * pc.cout + co);
+                wv = vec4(weights[base], weights[base + 1],
+                          weights[base + 2], weights[base + 3]);
+            }
+            sW[i] = wv;
+        }
+        barrier();
+
+        for (int ci = 0; ci < CI; ++ci) {
+            for (int ky = 0; ky < 3; ++ky) {
+                int rowBase = ci * IH * IW + (prow * STRIDE + ky) * IW +
+                              pcol * STRIDE;
+                float v[NV];
+                for (int j = 0; j < NV; ++j) v[j] = sIn[rowBase + j];
+                for (int kx = 0; kx < 3; ++kx) {
+                    int wi = (ci * 9 + ky * 3 + kx) * 16 + g * 2;
+                    vec4 w0 = sW[wi];
+                    vec4 w1 = sW[wi + 1];
+                    for (int p = 0; p < 4; ++p) {
+                        float x = v[p * STRIDE + kx];
+                        acc[p * 2]     += x * w0;
+                        acc[p * 2 + 1] += x * w1;
+                    }
+                }
+            }
+        }
+    }
+
+    int co = co0 + g * 8;
+    int oy = ty0 + prow;
+    if (co >= pc.cout || oy >= pc.hout) return;
+
+    vec4 b0 = vec4(weights[pc.bOff + uint(co)],     weights[pc.bOff + uint(co + 1)],
+                   weights[pc.bOff + uint(co + 2)], weights[pc.bOff + uint(co + 3)]);
+    vec4 b1 = vec4(weights[pc.bOff + uint(co + 4)], weights[pc.bOff + uint(co + 5)],
+                   weights[pc.bOff + uint(co + 6)], weights[pc.bOff + uint(co + 7)]);
+    vec4 beta0 = vec4(1.0);
+    vec4 beta1 = vec4(1.0);
+    if (MODE == 2) {
+        uint bb = pc.betaOff + uint(co);
+        beta0 = vec4(weights[bb], weights[bb + 1], weights[bb + 2], weights[bb + 3]);
+        beta1 = vec4(weights[bb + 4], weights[bb + 5], weights[bb + 6], weights[bb + 7]);
+    }
+    uint planeOut = uint(pc.hout * pc.wout);
+    uint pairOut = uint(co >> 1);
+    for (int p = 0; p < 4; ++p) {
+        int ox = tx0 + pcol + p;
+        if (ox >= pc.wout) continue;
+        vec4 r0 = acc[p * 2] + b0;
+        vec4 r1 = acc[p * 2 + 1] + b1;
+        if (MODE == 2) {
+            uint src = pc.inOff + pairOut * planeIn + uint(oy * pc.win + ox);
+            vec4 x0 = vec4(unpackHalf2x16(arena[src]),
+                           unpackHalf2x16(arena[src + planeIn]));
+            vec4 x1 = vec4(unpackHalf2x16(arena[src + 2u * planeIn]),
+                           unpackHalf2x16(arena[src + 3u * planeIn]));
+            r0 = r0 * beta0 + x0;
+            r1 = r1 * beta1 + x1;
+        }
+        if (MODE >= 1) {
+            r0 = max(r0, r0 * 0.2);
+            r1 = max(r1, r1 * 0.2);
+        }
+        uint dst = pc.outOff + pairOut * planeOut + uint(oy * pc.wout + ox);
+        arena[dst]                 = packHalf2x16(r0.xy);
+        arena[dst + planeOut]      = packHalf2x16(r0.zw);
+        arena[dst + 2u * planeOut] = packHalf2x16(r1.xy);
+        arena[dst + 3u * planeOut] = packHalf2x16(r1.zw);
+    }
+}

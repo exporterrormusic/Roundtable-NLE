@@ -5,6 +5,7 @@
 
 #include "panels/characters/ShotComposer.h"
 #include "PathUtils.h"
+#include "LibraryFiles.h"
 #include "panels/characters/ShotComposerInternal.h"
 #include "panels/characters/CharacterThumbnailCache.h"
 #include "panels/characters/PuppetLibrary.h"
@@ -19,6 +20,9 @@
 #endif
 
 #include <QDir>
+#include <QCryptographicHash>
+#include <QSaveFile>
+#include <QToolTip>
 #include <QDateTime>
 #include <QFileInfo>
 #include <QFrame>
@@ -637,21 +641,13 @@ QPixmap ShotComposer::makeShotThumbnail(const ShotPreset& shot, int thumbW, int 
 
 QString ShotComposer::shotThumbnailPath(const std::string& shotName) const
 {
-    // Store thumbnails in a "thumbnails" sub-directory next to the presets dir
-    auto dir = m_presetManager.directory();
+    const auto& dir = m_presetManager.directory();
     if (dir.empty()) return {};
-    auto thumbDir = dir / "thumbnails";
-    // Sanitize name the same way as ShotPresetManager::pathForPreset
-    std::string sanitized;
-    sanitized.reserve(shotName.size());
-    for (char c : shotName) {
-        if (c == '/' || c == '\\' || c == ':' || c == '*' ||
-            c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-            sanitized += '_';
-        else
-            sanitized += c;
-    }
-    return QString::fromStdString(pathToUtf8(thumbDir / (sanitized + ".png")));
+    // Hash the full UTF-8 key so "A/B" and "A_B" never share an output.
+    const auto digest = QCryptographicHash::hash(QByteArray::fromStdString(shotName),
+                                                 QCryptographicHash::Sha256).toHex();
+    return QDir(QString::fromStdString(pathToUtf8(dir / "thumbnails" / "v2")))
+        .filePath(QString::fromLatin1(digest) + ".png");
 }
 
 void ShotComposer::saveShotThumbnail(const ShotPreset& shot)
@@ -660,8 +656,18 @@ void ShotComposer::saveShotThumbnail(const ShotPreset& shot)
         ShotPresetManager::makeKey(shot.show(), shot.name()));
     if (path.isEmpty()) return;
 
-    // Ensure thumbnails directory exists
-    QDir().mkpath(QFileInfo(path).absolutePath());
+    const auto root = QString::fromStdString(pathToUtf8(m_presetManager.directory()));
+    const auto cache = QFileInfo(path).absolutePath();
+    auto warn = [this, &path] {
+        spdlog::warn("Shot thumbnail could not be saved to {}", path.toStdString());
+        QToolTip::showText(mapToGlobal(rect().center()),
+                           tr("The shot was saved, but its thumbnail could not be updated."), this);
+    };
+    if (library::isLinked(root) || library::isLinked(QDir(root).filePath("thumbnails")) ||
+        library::isLinked(cache) || library::isLinked(path) || !QDir().mkpath(cache)) {
+        warn();
+        return;
+    }
 
     constexpr int kThumbW = 320;
     constexpr int kThumbH = 180;
@@ -703,8 +709,11 @@ void ShotComposer::saveShotThumbnail(const ShotPreset& shot)
     if (thumb.isNull())
         thumb = makeShotThumbnail(shot, kThumbW, kThumbH);
 
-    if (!thumb.isNull())
-        thumb.save(path, "PNG");
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (thumb.isNull() || !file.open(QIODevice::WriteOnly) ||
+        !thumb.save(&file, "PNG") || !file.commit())
+        warn();
 }
 
 

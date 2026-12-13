@@ -96,10 +96,15 @@ if(EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h")
 
     # Create imported targets for each FFmpeg library
     foreach(_lib avcodec avformat avutil swscale swresample)
+        file(GLOB _ffmpeg_runtime "${FFMPEG_ROOT}/bin/${_lib}*.dll")
+        list(LENGTH _ffmpeg_runtime _ffmpeg_count)
+        if(NOT _ffmpeg_count EQUAL 1 OR NOT EXISTS "${FFMPEG_ROOT}/lib/${_lib}.lib")
+            message(FATAL_ERROR "Incomplete or ambiguous FFmpeg ${_lib} under ${FFMPEG_ROOT}. Check the matching import library and runtime DLL.")
+        endif()
         add_library(ffmpeg::${_lib} SHARED IMPORTED GLOBAL)
         set_target_properties(ffmpeg::${_lib} PROPERTIES
             IMPORTED_IMPLIB "${FFMPEG_ROOT}/lib/${_lib}.lib"
-            IMPORTED_LOCATION "${FFMPEG_ROOT}/bin/${_lib}*.dll"
+            IMPORTED_LOCATION "${_ffmpeg_runtime}"
             INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_ROOT}/include"
         )
     endforeach()

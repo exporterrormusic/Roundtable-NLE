@@ -7,6 +7,7 @@
 #include "panels/characters/ShotComposer.h"
 #include "panels/characters/ShotComposerInternal.h"
 #include "panels/backgrounds/BackgroundDownloadPanel.h"
+#include "panels/library/LibraryImport.h"
 
 #include "Theme.h"
 #include "Settings.h"
@@ -457,13 +458,11 @@ QWidget* ShotComposer::createLeftPanel()
                 QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
 #endif
             } else if (chosen == deleteAct) {
-                auto reply = QMessageBox::question(m_characterLibrary, tr("Delete"),
-                    tr("Permanently delete this video character's files?\nThis cannot be undone."),
-                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-                if (reply != QMessageBox::Yes) return;
-                if (!mutePath.isEmpty()) QFile::remove(mutePath);
-                if (!talkPath.isEmpty()) QFile::remove(talkPath);
-                refreshCharacterLibrary();
+                QStringList files;
+                for (const auto& path : {mutePath, talkPath})
+                    if (!path.isEmpty() && QFileInfo::exists(path)) files << path;
+                if (!files.isEmpty())
+                    library::confirmRemoval(m_characterLibrary, "assets/videos", files);
             }
         } else {
             // ── Spine character ────────────────────────────────────────
@@ -500,19 +499,15 @@ QWidget* ShotComposer::createLeftPanel()
             } else if (chosen == renameAct) {
                 promptRenameCharacter(realName);
             } else if (chosen == resetNameAct) {
-                m_presetManager.setAlias(realName, std::string{});
+                if (!m_presetManager.setAlias(realName, std::string{})) {
+                    showPresetSaveError(tr("The character alias could not be cleared."));
+                    return;
+                }
                 refreshCharacterAliasViews();
             } else if (chosen == deleteAct) {
-                auto reply = QMessageBox::question(m_characterLibrary, tr("Delete"),
-                    tr("Permanently delete character \"%1\" and all its files?\nThis cannot be undone.")
-                        .arg(charFolder),
-                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-                if (reply != QMessageBox::Yes) return;
-                // Recursively remove the character directory
-                QDir dir(charDir);
-                if (!charDir.isEmpty() && dir.exists()) {
-                    dir.removeRecursively();
-                }
+                const auto root = QDir(rt::downloadedCharacterAssetsDir()).filePath("characters");
+                if (charDir.isEmpty() ||
+                    !library::confirmRemoval(m_characterLibrary, root, {charDir})) return;
                 // Rescan the model manager so the character disappears
                 rt::rescanCharacterModels(m_modelManager);
                 refreshCharacterLibrary();
@@ -599,27 +594,7 @@ QWidget* ShotComposer::createLeftPanel()
             QString dir = QFileInfo(files.first()).absolutePath();
             settings.setValue("Import/lastDir", dir);
             settings.sync();
-            QDir().mkpath(QStringLiteral("assets/backgrounds"));
-            for (const QString& srcPath : files) {
-                QFileInfo fi(srcPath);
-                QString dstPath = QStringLiteral("assets/backgrounds/") + fi.fileName();
-                if (QFile::exists(dstPath)) {
-                    auto reply = QMessageBox::question(
-                        m_backgroundLibrary, tr("File Exists"),
-                        tr("\"%1\" already exists in backgrounds.\nOverwrite?")
-                            .arg(fi.fileName()),
-                        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
-                        QMessageBox::No);
-                    if (reply == QMessageBox::Cancel) break;
-                    if (reply == QMessageBox::No) continue;
-                    QFile::remove(dstPath);
-                }
-                if (!QFile::copy(srcPath, dstPath)) {
-                    QMessageBox::warning(m_backgroundLibrary, tr("Import Failed"),
-                        tr("Failed to copy \"%1\".").arg(fi.fileName()));
-                }
-            }
-            refreshBackgroundLibrary();
+            importBackgroundFiles(files);
             return;
         }
 
@@ -634,13 +609,7 @@ QWidget* ShotComposer::createLeftPanel()
         if (!chosen) return;
 
         if (chosen == deleteAct) {
-            auto reply = QMessageBox::question(m_backgroundLibrary, tr("Delete"),
-                tr("Permanently delete \"%1\"?\nThis cannot be undone.")
-                    .arg(QFileInfo(oldPath).fileName()),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-            if (reply != QMessageBox::Yes) return;
-            QFile::remove(oldPath);
-            refreshBackgroundLibrary();
+            library::confirmRemoval(m_backgroundLibrary, "assets/backgrounds", {oldPath});
             return;
         }
 
@@ -762,27 +731,7 @@ QWidget* ShotComposer::createLeftPanel()
             QString dir = QFileInfo(files.first()).absolutePath();
             settings.setValue("Import/lastDir", dir);
             settings.sync();
-            QDir().mkpath(QStringLiteral("assets/videos"));
-            for (const QString& srcPath : files) {
-                QFileInfo fi(srcPath);
-                QString dstPath = QStringLiteral("assets/videos/") + fi.fileName();
-                if (QFile::exists(dstPath)) {
-                    auto reply = QMessageBox::question(
-                        m_videoLibrary, tr("File Exists"),
-                        tr("\"%1\" already exists in videos.\nOverwrite?")
-                            .arg(fi.fileName()),
-                        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
-                        QMessageBox::No);
-                    if (reply == QMessageBox::Cancel) break;
-                    if (reply == QMessageBox::No) continue;
-                    QFile::remove(dstPath);
-                }
-                if (!QFile::copy(srcPath, dstPath)) {
-                    QMessageBox::warning(m_videoLibrary, tr("Import Failed"),
-                        tr("Failed to copy \"%1\".").arg(fi.fileName()));
-                }
-            }
-            refreshVideoLibrary();
+            library::importFiles(m_videoLibrary, files, QStringLiteral("assets/videos"));
             return;
         }
 
@@ -801,13 +750,7 @@ QWidget* ShotComposer::createLeftPanel()
         if (!chosen) return;
 
         if (chosen == deleteAct) {
-            auto reply = QMessageBox::question(m_videoLibrary, tr("Delete"),
-                tr("Permanently delete \"%1\"?\nThis cannot be undone.")
-                    .arg(QFileInfo(oldPath).fileName()),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-            if (reply != QMessageBox::Yes) return;
-            QFile::remove(oldPath);
-            refreshVideoLibrary();
+            library::confirmRemoval(m_videoLibrary, "assets/videos", {oldPath});
             return;
         }
 
@@ -849,6 +792,45 @@ QWidget* ShotComposer::createLeftPanel()
     videoLayout->addWidget(btnAddVideo);
 
     m_libraryTabs->addTab(videoTab, "Videos");
+
+    // Imports in the timeline library and this composer share the same
+    // on-disk assets. Evict all spellings of the changed files only after
+    // publication. Stop a replaced player's worker before releasing it.
+    connect(&library::changes(), &library::LibraryChanges::filesChanged, this,
+            [this](const QStringList& paths) {
+        if (m_destroying.load(std::memory_order_acquire)) return;
+        bool backgrounds = false, videos = false, characters = false, puppets = false;
+        for (const auto& path : paths) {
+            const auto relative = QDir::current().relativeFilePath(path);
+            const auto name = QFileInfo(path).fileName();
+            const auto matches = [&name](const auto& entry) {
+                return QFileInfo(QString::fromStdString(entry.first)).fileName()
+                    .compare(name, Qt::CaseInsensitive) == 0;
+            };
+            if (relative.startsWith("assets/backgrounds/", Qt::CaseInsensitive)) {
+                std::erase_if(m_bgImageCache, matches);
+                backgrounds = true;
+            } else if (relative.startsWith("assets/videos/", Qt::CaseInsensitive)) {
+                std::erase_if(m_videoFrameCache, matches);
+                std::erase_if(m_videoPlayers, [&](const auto& entry) {
+                    if (!matches(entry)) return false;
+                    if (entry.second) entry.second->workerThread.stop();
+                    return true;
+                });
+                videos = true;
+                if (videoCharacterFiles().contains(name.toLower().toStdString()))
+                    characters = true;
+            } else if (relative.startsWith("assets/png_characters/", Qt::CaseInsensitive)) {
+                m_puppetPreview.clear();
+                puppets = true;
+            }
+        }
+        if (backgrounds) refreshBackgroundLibrary();
+        if (videos) refreshVideoLibrary();
+        if (characters) refreshCharacterLibrary();
+        if (puppets) refreshPuppetLibrary();
+        if (backgrounds || videos || puppets) updatePreview();
+    });
 
     libraryLayout->addWidget(m_libraryTabs, 1);
 

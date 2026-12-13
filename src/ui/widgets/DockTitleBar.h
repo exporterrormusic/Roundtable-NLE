@@ -53,9 +53,11 @@ protected:
  private:
     void buildUI();
     bool isTabbed() const;
+    void scheduleVisibilityUpdate();
     void updateTitleLayout();
 
     bool m_updatingVisibility{false};
+    bool m_visibilityQueued{false};
 
  protected:
     void resizeEvent(QResizeEvent* event) override;

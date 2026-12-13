@@ -264,11 +264,11 @@ std::vector<EffectDef> buildTable()
         }});
     }
     // OTS defaults are then overridden from assets/presets/effects/*.json.
-    t.push_back({EffectType::OtsLeft,  "ots_left",  "OTS LEFT",  kVideo, 0,
+    t.push_back({EffectType::OtsLeft,  "ots_left",  "OTS LEFT",  kVideo, F::FullFrame,
                  "ots.comp.spv", otsParams(0.0f)});
-    t.push_back({EffectType::OtsRight, "ots_right", "OTS RIGHT", kVideo, 0,
+    t.push_back({EffectType::OtsRight, "ots_right", "OTS RIGHT", kVideo, F::FullFrame,
                  "ots.comp.spv", otsParams(1.0f)});
-    t.push_back({EffectType::OtsIntro, "ots_intro", "OTS INTRO", kVideo, 0,
+    t.push_back({EffectType::OtsIntro, "ots_intro", "OTS INTRO", kVideo, F::FullFrame,
                  "ots.comp.spv", otsParams(0.0f)});
     // Hologram: one-colour, see-through, glowing outline, rolling scanlines,
     // flicker and the odd glitch. Driven by clip-local time.
@@ -288,6 +288,62 @@ std::vector<EffectDef> buildTable()
         num("Original Color", 0.0f, 0.0f, 100.0f, 0, 1.0, " %"),
         num("Random Seed", 0.0f, 0.0f, 100.0f, 0, 1.0),
     }});
+    // Ghost: pale and see-through with lit edges and a soft outer halo;
+    // optional pulse / float / fade-out driven by clip-local time.
+    t.push_back({EffectType::Ghost, "ghost", "Ghost", kVideo,
+                 F::ProceduralTime, "ghost.comp.spv", {
+        color("Color R", 0.82f, K::ColorR, "Color"),
+        color("Color G", 0.93f, K::ColorG),
+        color("Color B", 1.0f, K::ColorB),
+        num("Opacity", 80.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        num("Tint", 25.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        num("Brightness", 30.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        num("Glow", 70.0f, 0.0f, 200.0f, 0, 1.0, " %"),
+        num("Glow Size", 20.0f, 1.0f, 100.0f, 1, 0.5, " px"),
+        num("Edge Light", 50.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        num("Pulse", 20.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        num("Speed", 0.5f, 0.0f, 5.0f, 2, 0.05, " Hz"),
+        num("Float", 0.0f, 0.0f, 100.0f, 1, 0.5, " px"),
+        num("Fade Bottom", 0.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+    }});
+    // Message Window: the NIKKE MOBA comms screen (CommunicationPanel) —
+    // the clip framed in a tilted cyan hologram window that opens and
+    // closes with the clip. Sizes are 1080p pixels like the game's HUD.
+    // Slots 15/16 are the clock and the clip length (filled by EffectStack).
+    // On a centred axis (Top/Bottom Center columns, Left/Center/Right row)
+    // the margin is a signed offset from the middle: + = right / down.
+    t.push_back({EffectType::MessageWindow, "message_window", "Message Window", kVideo,
+                 F::ProceduralTime | F::ClipLength | F::FullFrame,
+                 "message_window.comp.spv", {
+        choice("Position", 0.0f, {"Top Left", "Top Center", "Top Right",
+                                  "Left", "Center", "Right",
+                                  "Bottom Left", "Bottom Center", "Bottom Right"}),
+        num("Width", 380.0f, 40.0f, 1920.0f, 0, 1.0, " px"),
+        num("Aspect", 1.43f, 0.3f, 4.0f, 2, 0.01),
+        num("Margin X", 26.0f, -500.0f, 1000.0f, 0, 1.0, " px"),
+        num("Margin Y", 22.0f, -500.0f, 1000.0f, 0, 1.0, " px"),
+        num("Tilt", 100.0f, 0.0f, 300.0f, 0, 1.0, " %"),
+        choice("Framing", 0.0f, {"Fill", "Fit"}),
+        num("Zoom", 100.0f, 10.0f, 800.0f, 0, 1.0, " %"),
+        num("Focus X", 50.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        num("Focus Y", 18.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        color("Color R", 85.0f / 255.0f, K::ColorR, "Color"),
+        color("Color G", 244.0f / 255.0f, K::ColorG),
+        color("Color B", 1.0f, K::ColorB),
+        num("Image Opacity", 90.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        num("Scanlines", 55.0f, 0.0f, 100.0f, 0, 1.0, " %"),
+        hidden("Clock", 0.0f, 0.0f, 1.0e6f),
+        hidden("Clip Length", 0.0f, 0.0f, 1.0e6f),
+        num("Glow", 100.0f, 0.0f, 300.0f, 0, 1.0, " %"),
+        num("Open Duration", 0.52f, 0.0f, 5.0f, 2, 0.01, " s"),
+        num("Close Duration", 0.32f, 0.0f, 5.0f, 2, 0.01, " s"),
+        num("Sway", 0.35f, 0.0f, 20.0f, 2, 0.05, " px"),
+        // Which open/close animations play; the durations are their timers.
+        choice("Animate", 0.0f, {"Default", "Only On", "Only Off", "None"}),
+    }});
+    // Animate sits above the two timers it switches.
+    t.back().displayOrder = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+                             15, 16, 17, 21, 18, 19, 20};
     // The axis is fixed by the type; it only rides along to the shader.
     t.push_back({EffectType::FlipHorizontal, "flip_horizontal", "Flip Horizontal",
                  kTransform, 0, "flip.comp.spv", {hidden("Axis", 0.0f, 0.0f, 1.0f)}});

@@ -57,7 +57,6 @@ void AudioSyncPlayer::stop()
         restoreSyncClock();
     }
     m_draftActive = false;
-    m_draftSamples.clear();
 }
 
 void AudioSyncPlayer::pause()
@@ -80,22 +79,22 @@ bool AudioSyncPlayer::playClip(const AudioSampleData& audio, const SyncClip& cli
                                double playFromTime)
 {
     if (!m_engine) return false;
-    // The caller stopped the previous playback: the engine no longer reads
-    // the buffer replaced here.
-    m_clip = audiosync::buildClipPlayback(audio, clip.start, clip.end, clip.deletedRegions,
-                                          static_cast<double>(m_engine->config().sampleRate));
-    if (m_clip.samples.empty()) {
+    m_clip = std::make_shared<audiosync::ClipPlayback>(
+        audiosync::buildClipPlayback(audio, clip.start, clip.end, clip.deletedRegions,
+                                     static_cast<double>(m_engine->config().sampleRate)));
+    if (m_clip->samples.empty()) {
         spdlog::warn("AudioSync::playClip: empty playback buffer for clip {}", clip.id);
         return false;
     }
 
     AudioTrackSource src;
     src.trackId     = 9999;
-    src.samples     = m_clip.samples.data();
-    src.totalFrames = static_cast<int64_t>(m_clip.samples.size());
+    src.sampleBuffer = {m_clip, &m_clip->samples};
+    src.samples     = src.sampleBuffer->data();
+    src.totalFrames = static_cast<int64_t>(m_clip->samples.size());
     src.startFrame  = 0;
     src.channels    = 1;
-    src.sampleRate  = static_cast<uint32_t>(m_clip.rate);
+    src.sampleRate  = static_cast<uint32_t>(m_clip->rate);
     src.volume      = 1.0f;
     src.pan         = 0.0f;
     src.muted       = false;
@@ -106,14 +105,14 @@ bool AudioSyncPlayer::playClip(const AudioSampleData& audio, const SyncClip& cli
     detachSyncClock();
 
     spdlog::info("AudioSync::playClip: setting sources, buffer.size={} totalFrames={}",
-                 m_clip.samples.size(), src.totalFrames);
+                 m_clip->samples.size(), src.totalFrames);
     m_engine->setTrackSources({src});
 
     // Always seek to the correct starting frame before play().
     // pause() does NOT reset the play position, so after a stop
     // the stale position from a previous clip could be past the end
     // of this buffer — producing silence for short clips.
-    const int64_t startAtFrame = playFromTime > clip.start ? m_clip.frameAt(playFromTime) : 0;
+    const int64_t startAtFrame = playFromTime > clip.start ? m_clip->frameAt(playFromTime) : 0;
     m_engine->seekToFrame(startAtFrame);
     m_engine->play();
     return true;
@@ -122,7 +121,7 @@ bool AudioSyncPlayer::playClip(const AudioSampleData& audio, const SyncClip& cli
 double AudioSyncPlayer::clipTime(double fallback) const
 {
     if (!m_engine) return fallback;
-    return m_clip.sourceTimeAt(m_engine->currentFrame(), fallback);
+    return m_clip->sourceTimeAt(m_engine->currentFrame(), fallback);
 }
 
 double AudioSyncPlayer::seekClip(const SyncClip& clip, double timeSec)
@@ -135,7 +134,7 @@ double AudioSyncPlayer::seekClip(const SyncClip& clip, double timeSec)
         }
     }
     if (m_engine)
-        m_engine->seekToFrame(m_clip.frameAt(timeSec));
+        m_engine->seekToFrame(m_clip->frameAt(timeSec));
     return timeSec;
 }
 
@@ -151,7 +150,8 @@ void AudioSyncPlayer::scrub(const AudioSampleData& audioData, double timeSec)
     // Set up a temporary source for scrub
     AudioTrackSource src;
     src.trackId     = 9999;
-    src.samples     = audioData.samples.data();
+    src.sampleLease = audioData.samples.share();
+    src.samples     = src.sampleLease.get();
     src.totalFrames = static_cast<int64_t>(audioData.samples.size());
     src.startFrame  = 0;
     src.channels    = 1;
@@ -176,7 +176,7 @@ void AudioSyncPlayer::scrub(const AudioSampleData& audioData, double timeSec)
 
 bool AudioSyncPlayer::hasPreview(const std::string& key) const
 {
-    return m_previewActive && key == m_previewKey && !m_previewBuffer.empty();
+    return m_previewActive && key == m_previewKey && m_previewBuffer && !m_previewBuffer->empty();
 }
 
 const AudioSampleData* AudioSyncPlayer::mediaAudio(const std::string& path)
@@ -218,15 +218,16 @@ bool AudioSyncPlayer::loadPreview(const std::string& key, const AudioSampleData&
     // Resample the range to the engine rate (linear, like playClip).
     const double ratio = engineRate / srcRate;
     const size_t n = static_cast<size_t>(static_cast<double>(s1 - s0) * ratio);
-    m_previewBuffer.assign(n, 0.0f);
+    auto samples = std::make_shared<std::vector<float>>(n);
     for (size_t j = 0; j < n; ++j) {
         const double pos = static_cast<double>(j) / ratio;
         const size_t i = s0 + static_cast<size_t>(pos);
         const float frac = static_cast<float>(pos - std::floor(pos));
         const float a = data.samples[std::min(i, s1 - 1)];
         const float b = data.samples[std::min(i + 1, s1 - 1)];
-        m_previewBuffer[j] = a + (b - a) * frac;
+        (*samples)[j] = a + (b - a) * frac;
     }
+    m_previewBuffer = std::move(samples);
     m_previewKey = key;
     m_previewFrom = dataStart + static_cast<double>(s0) / srcRate;
     m_previewEnd = dataStart + static_cast<double>(s1) / srcRate;
@@ -240,11 +241,12 @@ bool AudioSyncPlayer::loadPreview(const std::string& key, const AudioSampleData&
 
 void AudioSyncPlayer::installPreview()
 {
-    if (!m_engine || m_previewBuffer.empty()) return;
+    if (!m_engine || !m_previewBuffer || m_previewBuffer->empty()) return;
     AudioTrackSource src;
     src.trackId     = 9999;
-    src.samples     = m_previewBuffer.data();
-    src.totalFrames = static_cast<int64_t>(m_previewBuffer.size());
+    src.sampleBuffer = m_previewBuffer;
+    src.samples     = m_previewBuffer->data();
+    src.totalFrames = static_cast<int64_t>(m_previewBuffer->size());
     src.startFrame  = 0;
     src.channels    = 1;
     src.sampleRate  = static_cast<uint32_t>(m_previewRate);
@@ -255,9 +257,9 @@ void AudioSyncPlayer::installPreview()
 
 bool AudioSyncPlayer::playPreview(double fromSec, double speed)
 {
-    if (!m_previewActive || !m_engine || m_previewBuffer.empty() || speed == 0.0) return false;
+    if (!m_previewActive || !m_engine || !m_previewBuffer || m_previewBuffer->empty() || speed == 0.0) return false;
     installPreview();
-    const auto last = static_cast<int64_t>(m_previewBuffer.size()) - 1;
+    const auto last = static_cast<int64_t>(m_previewBuffer->size()) - 1;
     const auto frame = std::clamp(static_cast<int64_t>((fromSec - m_previewFrom) * m_previewRate), int64_t(0), last);
     m_engine->pause();
     m_engine->setPlaybackSpeed(speed);   // time-stretched; negative = reverse
@@ -268,7 +270,7 @@ bool AudioSyncPlayer::playPreview(double fromSec, double speed)
 
 void AudioSyncPlayer::scrubPreview(double atSec)
 {
-    if (!m_previewActive || !m_engine || m_previewBuffer.empty()) return;
+    if (!m_previewActive || !m_engine || !m_previewBuffer || m_previewBuffer->empty()) return;
     if (atSec < m_previewFrom || atSec >= m_previewEnd) return;
     installPreview();
     m_engine->setPlaybackSpeed(1.0);
@@ -295,7 +297,7 @@ void AudioSyncPlayer::stopPreview()
         m_engine->clearTrackSources();   // before the buffer goes away
         restoreSyncClock();
     }
-    m_previewBuffer.clear();
+    m_previewBuffer.reset();
 }
 
 double AudioSyncPlayer::previewTime() const
@@ -315,7 +317,8 @@ void AudioSyncPlayer::playFile(const AudioSampleData& audioData, int64_t seekFra
     // Build a simple track source — startFrame=0 means file starts at timeline origin
     AudioTrackSource src{};
     src.trackId     = 9998;
-    src.samples     = audioData.samples.data();
+    src.sampleLease = audioData.samples.share();
+    src.samples     = src.sampleLease.get();
     src.totalFrames = static_cast<int64_t>(audioData.samples.size());
     src.startFrame  = 0;
     src.channels    = 1;
@@ -347,12 +350,12 @@ void AudioSyncPlayer::stopFile()
 bool AudioSyncPlayer::playDraft(std::vector<float> samples, uint16_t channels, uint32_t sampleRate)
 {
     if (!m_engine || samples.empty()) return false;
-    m_draftSamples = std::move(samples);
 
     AudioTrackSource source{};
     source.trackId = 9997;
-    source.samples = m_draftSamples.data();
-    source.totalFrames = static_cast<int64_t>(m_draftSamples.size() / channels);
+    source.sampleBuffer = std::make_shared<const std::vector<float>>(std::move(samples));
+    source.samples = source.sampleBuffer->data();
+    source.totalFrames = static_cast<int64_t>(source.sampleBuffer->size() / channels);
     source.startFrame = 0;
     source.channels = channels;
     source.sampleRate = sampleRate;

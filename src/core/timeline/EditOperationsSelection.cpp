@@ -165,15 +165,20 @@ void SnapEngine::buildTargets(const Timeline& timeline,
     // Sort for binary search
     std::sort(m_targets.begin(), m_targets.end(),
               [](const SnapTarget& a, const SnapTarget& b) { return a.tick < b.tick; });
+    m_sortedTargetCount = m_targets.size();
 }
 
 void SnapEngine::clearTargets()
 {
     m_targets.clear();
+    m_sortedTargetCount = 0;
 }
 
 void SnapEngine::addTarget(const SnapTarget& target)
 {
+    if (m_sortedTargetCount == m_targets.size() &&
+        (m_targets.empty() || m_targets.back().tick <= target.tick))
+        ++m_sortedTargetCount;
     m_targets.push_back(target);
 }
 
@@ -188,17 +193,31 @@ SnapEngine::findNearestAttract(int64_t tick, int64_t attractTicks) const
 {
     AttractHit hit;
     if (attractTicks <= 0) return hit;
-    for (const auto& target : m_targets)
-    {
-        int64_t dist = std::abs(tick - target.tick);
-        if (dist < hit.dist)
-        {
-            hit.dist = dist;
+    const auto consider = [&](const SnapTarget& target) {
+        // Unsigned difference is defined even across the signed extremes.
+        const uint64_t dist = tick >= target.tick
+            ? uint64_t(tick) - uint64_t(target.tick)
+            : uint64_t(target.tick) - uint64_t(tick);
+        if (dist < uint64_t(hit.dist)) {
+            hit.dist = static_cast<int64_t>(dist);
             hit.tick = target.tick;
             hit.type = target.type;
         }
+    };
+    // The old scan preferred the first occurrence of an equal distance.
+    // Probe the first duplicate of the predecessor before the successor.
+    const auto end = m_targets.begin() + static_cast<ptrdiff_t>(m_sortedTargetCount);
+    const auto before = [](const SnapTarget& t, int64_t time) { return t.tick < time; };
+    const auto next = std::lower_bound(m_targets.begin(), end, tick, before);
+    if (next != m_targets.begin()) {
+        auto prev = next - 1;
+        if (prev != m_targets.begin() && (prev - 1)->tick == prev->tick)
+            prev = std::lower_bound(m_targets.begin(), prev, prev->tick, before);
+        consider(*prev);
     }
-    hit.found = (hit.dist <= attractTicks);
+    if (next != end) consider(*next);
+    for (auto it = end; it != m_targets.end(); ++it) consider(*it);
+    hit.found = !m_targets.empty() && hit.dist <= attractTicks;
     return hit;
 }
 

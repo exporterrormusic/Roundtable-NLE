@@ -288,7 +288,7 @@ void DropController::wireMediaDropSignals()
                 if (m_ws->mediaPool()) {
                     uint64_t h = m_ws->mediaPool()->open(filePath.toStdString());
                     if (h != 0) {
-                        const auto* info = m_ws->mediaPool()->getInfo(h);
+                        const auto info = m_ws->mediaPool()->getInfo(h);
                         if (info) {
                             fileW = info->width;
                             fileH = info->height;
@@ -540,7 +540,7 @@ void DropController::wireMediaDropSignals()
             if (m_ws->mediaPool() && !isSpineAnimDrop) {
                 auto handle = m_ws->mediaPool()->open(path);
                 if (handle != InvalidMedia) {
-                    const auto* info = m_ws->mediaPool()->getInfo(handle);
+                    const auto info = m_ws->mediaPool()->getInfo(handle);
                     if (info) {
                         spdlog::info("DIAG-DROP mediaDropped '{}': info->duration={:.3f}s, "
                                      "frameCount={}, fps={:.2f}, hasAudio={}, videoIdx={}, audioIdx={}",
@@ -1206,7 +1206,7 @@ void DropController::wireMediaDropSignals()
             if (m_ws->mediaPool()) {
                 auto handle = m_ws->mediaPool()->open(path);
                 if (handle != InvalidMedia) {
-                    const auto* info = m_ws->mediaPool()->getInfo(handle);
+                    const auto info = m_ws->mediaPool()->getInfo(handle);
                     if (info) {
                         spdlog::info("DIAG-DROP mediaDroppedWithRegion '{}': info->duration={:.3f}s, "
                                      "frameCount={}, fps={:.2f}, hasAudio={}",
@@ -1687,7 +1687,7 @@ void DropController::wireMediaDropSignals()
                 if (m_ws->mediaPool()) {
                     uint64_t h = m_ws->mediaPool()->open(filePath.toStdString());
                     if (h != 0) {
-                        const auto* info = m_ws->mediaPool()->getInfo(h);
+                        const auto info = m_ws->mediaPool()->getInfo(h);
                         if (info) {
                             fileW = info->width;
                             fileH = info->height;

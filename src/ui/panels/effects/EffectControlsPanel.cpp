@@ -10,8 +10,10 @@
 #include "audiofx/FxChain.h"
 #include "widgets/ScrubbySpinBox.h"
 #include "Theme.h"
+#include "panels/effects/EffectControlsStyle.h"
 
 #include "timeline/Clip.h"
+#include "timeline/ClipVisibleRange.h"
 #include "timeline/AudioClip.h"
 #include "timeline/ImageClip.h"
 #include "timeline/VideoClip.h"
@@ -210,6 +212,7 @@ void EffectControlsPanel::setClip(Clip* clip, Track* track)
     if (m_splitter) m_splitter->setEnabled(editable);
     if (m_clip == clip) {
         m_track = track;
+        if (m_kfTimeline) m_kfTimeline->setOwnerTrack(track);
         return;
     }
     m_transformEditSpin = nullptr;
@@ -255,11 +258,14 @@ void EffectControlsPanel::setClip(Clip* clip, Track* track)
             .arg(Theme::hex(tc.textPrimary),
                  Theme::hex(badgeColor.darker(200)))
             .arg(Theme::typography().sizeXxs)
-            .arg(Theme::metrics().radiusSm));
+            .arg(Theme::metrics().radiusSm)
+            + effectStyle::scoped(QStringLiteral("QLabel"),
+                  QStringLiteral("font-size: 11px; font-weight: 400; color: #b4b4b4; background: transparent;")));
 
         buildPropertyTree();
         populateFromClip();
 
+        m_kfTimeline->setOwnerTrack(track);
         m_kfTimeline->setClip(clip);
         m_kfTimeline->setPropertyRows(m_propertyRows);
         syncMaskPathTimelineLanes();
@@ -281,6 +287,7 @@ void EffectControlsPanel::setClip(Clip* clip, Track* track)
         m_clipTypeLabel->setStyleSheet(QStringLiteral(
             "QLabel { background: transparent; border: none; }"));
         m_kfTimeline->setClip(nullptr);
+        m_kfTimeline->setOwnerTrack(nullptr);
         m_kfTimeline->setMaskPathLanes({});
 
         // Hide property tree, show empty state
@@ -481,8 +488,9 @@ void EffectControlsPanel::setPlayheadTick(int64_t tick)
 
     // Update keyframe nav buttons for current time
     const int64_t relTick = m_clip
-        ? std::clamp<int64_t>(tick - m_clip->timelineIn(), 0,
-                              std::max<int64_t>(0, m_clip->duration()))
+        ? std::clamp<int64_t>(tick - m_clip->timelineIn(),
+                              visibleLocalRange().first,
+                              visibleLocalRange().second)
         : tick;
     for (auto* row : m_propertyRows) {
         row->updateForTime(relTick);
@@ -533,15 +541,28 @@ int64_t EffectControlsPanel::clipRelativeTick() const noexcept
     // time. Falls back to the cached m_playheadTick when no timeline is set.
     const int64_t playhead = m_timeline ? m_timeline->playheadPosition()
                                         : m_playheadTick;
-    return std::clamp<int64_t>(playhead - m_clip->timelineIn(), 0,
-                               std::max<int64_t>(0, m_clip->duration()));
+    // Includes the part of a cross-dissolve past the cut, where the clip is
+    // still seen: a value edited there keys it there (Premiere).
+    const auto [first, last] = visibleLocalRange();
+    return std::clamp<int64_t>(playhead - m_clip->timelineIn(), first, last);
+}
+
+std::pair<int64_t, int64_t> EffectControlsPanel::visibleLocalRange() const
+{
+    if (!m_clip) return {0, 0};
+    return clipVisibleLocalRange(m_track, *m_clip);
+}
+
+void EffectControlsPanel::noteTimelineChanged()
+{
+    if (m_clip && m_kfTimeline) m_kfTimeline->update();
 }
 
 void EffectControlsPanel::updateMaskPathControls(int64_t clipLocalTime)
 {
     if (!m_clip) return;
-    const int64_t duration = std::max<int64_t>(0, m_clip->duration());
-    const int64_t t = std::clamp<int64_t>(clipLocalTime, 0, duration);
+    const auto [first, last] = visibleLocalRange();
+    const int64_t t = std::clamp<int64_t>(clipLocalTime, first, last);
     for (const auto& controls : m_maskPathControls) {
         auto* masks = maskListFor(controls.effectId);
         if (!masks) continue;
@@ -1520,6 +1541,7 @@ void EffectControlsPanel::selectAudioFx(int index)
 {
     m_selectedAudioFxIndex = index;
     if (index >= 0) {
+        clearKeyframeSelection();   // one Delete target at a time
         m_selectedEffectIndex = -1;
         m_hasSelectedMask = false;
         m_selectedMaskEffectId = 0;
@@ -1559,6 +1581,7 @@ bool EffectControlsPanel::selectMaskById(quint64 effectId, uint64_t maskId)
     if (maskIt == masks->end()) return false;
 
     const int maskIndex = static_cast<int>(maskIt - masks->begin());
+    clearKeyframeSelection();   // one Delete target at a time
     m_hasSelectedMask = true;
     m_selectedMaskEffectId = effectId;
     m_selectedMaskId = maskId;
@@ -1566,11 +1589,8 @@ bool EffectControlsPanel::selectMaskById(quint64 effectId, uint64_t maskId)
     m_opacitySelected = false;
     refreshMaskOwnerHighlight();
 
-    const auto& tc = Theme::colors();
     for (auto* effectHeader : m_effectHeaders) {
-        effectHeader->setStyleSheet(QStringLiteral(
-            "background: %1; border-bottom: 1px solid %2;")
-            .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+        effectHeader->setStyleSheet(effectStyle::header());
     }
     for (auto& section : m_sectionArrows) {
         const QVariant sectionMaskId = section.header->property("maskId");
@@ -1579,10 +1599,7 @@ bool EffectControlsPanel::selectMaskById(quint64 effectId, uint64_t maskId)
             sectionMaskId.toULongLong() == maskId
             && section.header->property("maskEffectId").toULongLong()
                 == effectId;
-        section.header->setStyleSheet(QStringLiteral(
-            "background: %1; border-top: 1px solid %2; border-bottom: 1px solid %2;")
-            .arg(Theme::hex(selected ? tc.accentDim : tc.surface2),
-                 Theme::hex(tc.border)));
+        section.header->setStyleSheet(effectStyle::header(selected, true));
     }
 
     setFocus(Qt::MouseFocusReason);
@@ -1655,6 +1672,17 @@ void EffectControlsPanel::keyPressEvent(QKeyEvent* event)
         return;
     }
     QWidget::keyPressEvent(event);
+}
+
+void EffectControlsPanel::mousePressEvent(QMouseEvent* event)
+{
+    // Premiere: the panel you click owns Ctrl+C / Ctrl+V / Delete. Effect
+    // and mask headers (and the empty area) do not accept the press; left
+    // unaccepted it bubbled up to TimelineWorkspace::mousePressEvent, which
+    // took focus back, so Ctrl+C on a selected effect copied the timeline
+    // clip instead and Ctrl+V pasted the clip.
+    setFocus(Qt::MouseFocusReason);
+    event->accept();
 }
 
 void EffectControlsPanel::copySelectedEffect()
@@ -1812,6 +1840,17 @@ void EffectControlsPanel::cutSelectedKeyframes()
         m_kfTimeline->cutSelectedKeyframes();
 }
 
+void EffectControlsPanel::deleteSelectedKeyframes()
+{
+    if (m_kfTimeline && !(m_track && m_track->isLocked()))
+        m_kfTimeline->deleteSelectedKeyframes("Delete Keyframes");
+}
+
+void EffectControlsPanel::clearKeyframeSelection()
+{
+    if (m_kfTimeline) m_kfTimeline->clearSelection();
+}
+
 void EffectControlsPanel::pasteKeyframes()
 {
     if (m_kfTimeline && !(m_track && m_track->isLocked()))
@@ -1917,8 +1956,6 @@ bool EffectControlsPanel::eventFilter(QObject* watched, QEvent* event)
         m_maskDragSource = nullptr;
 
     if (event->type() == QEvent::MouseButtonPress && w) {
-        const auto& tc = Theme::colors();
-
         if (onMaskHeader
             && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
             m_maskDragSource = maskRoot;
@@ -1955,12 +1992,11 @@ bool EffectControlsPanel::eventFilter(QObject* watched, QEvent* event)
         // Find which effect header was clicked
         for (size_t i = 0; i < m_effectHeaders.size(); ++i) {
             // Reset all headers to default style
-            m_effectHeaders[i]->setStyleSheet(QStringLiteral(
-                "background: %1; border-bottom: 1px solid %2;")
-                .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+            m_effectHeaders[i]->setStyleSheet(effectStyle::header());
         }
         for (size_t i = 0; i < m_effectHeaders.size(); ++i) {
             if (m_effectHeaders[i] == w) {
+                clearKeyframeSelection();   // one Delete target at a time
                 m_selectedEffectIndex = static_cast<int>(i);
                 m_selectedAudioFxIndex = -1;
                 m_hasSelectedMask = false;
@@ -1968,10 +2004,7 @@ bool EffectControlsPanel::eventFilter(QObject* watched, QEvent* event)
                 m_selectedMaskId = 0;
                 for (auto& sec : m_sectionArrows) {
                     if (sec.header->property("maskId").isValid()) {
-                        sec.header->setStyleSheet(QStringLiteral(
-                            "background: %1; border-top: 1px solid %2; border-bottom: 1px solid %2;")
-                            .arg(Theme::hex(tc.surface2),
-                                 Theme::hex(tc.border)));
+                        sec.header->setStyleSheet(effectStyle::header(false, true));
                     }
                 }
                 m_opacitySelected = false;

@@ -151,11 +151,11 @@ const FrameScheduler& MediaPool::scheduler() const noexcept
 
 // ─── Queries ─────────────────────────────────────────────────────────────────
 
-const VideoStreamInfo* MediaPool::getInfo(MediaHandle handle) const
+std::shared_ptr<const VideoStreamInfo> MediaPool::getInfo(MediaHandle handle) const
 {
     std::lock_guard lock(m_mutex);
     auto* entry = findEntry(handle);
-    return entry ? &entry->info : nullptr;
+    return entry ? entry->publishedInfo : nullptr;
 }
 
 std::filesystem::path MediaPool::getPath(MediaHandle handle) const

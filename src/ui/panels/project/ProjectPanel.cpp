@@ -28,6 +28,7 @@
 
 #include "Theme.h"
 #include "Settings.h"
+#include "LibraryFiles.h"
 
 #include <QAbstractButton>
 #include <QButtonGroup>
@@ -76,32 +77,30 @@ ProjectPanel::~ProjectPanel()
 void ProjectPanel::setProjects(const QVector<ProjectInfo>& projects)
 {
     m_allProjects = projects;
-    for (auto& p : m_allProjects)
-        p.isCurrent = (!m_currentProjectName.isEmpty()
-                       && p.name == m_currentProjectName);
-    rebuildTable();
+    setCurrentProjectName(m_currentProjectName, m_currentProjectPath);
+    if (m_sidePanelMode == SidePanelMode::Open)
+        populateOpenList();
 }
 
-void ProjectPanel::setCurrentProjectName(const QString& name)
+void ProjectPanel::setCurrentProjectName(const QString& name, const QString& filePath)
 {
     m_currentProjectName = name;
+    m_currentProjectPath = filePath;
+    const auto key = library::identity(filePath);
     for (auto& p : m_allProjects)
-        p.isCurrent = (!name.isEmpty() && p.name == name);
+        p.isCurrent = !key.isEmpty() && library::identity(p.filePath) == key;
     rebuildTable();
-}
-
-void ProjectPanel::setRecentProjects(const QStringList& paths)
-{
-    m_recentPaths = paths;
 }
 
 QString ProjectPanel::projectFilePath(const QString& name) const
 {
+    QString path;
     for (const auto& p : m_allProjects) {
-        if (p.name == name)
-            return p.filePath;
+        if (p.name != name) continue;
+        if (!path.isEmpty() && !library::sameFile(path, p.filePath)) return {};
+        path = p.filePath;
     }
-    return {};
+    return path;
 }
 
 void ProjectPanel::setProjectsDirectory(const QString& dir)

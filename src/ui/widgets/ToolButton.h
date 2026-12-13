@@ -12,6 +12,7 @@
 #pragma once
 
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include <QPainter>
 #include <QPainterPath>
@@ -45,31 +46,39 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
 
-        const auto& tc = Theme::colors();
+        const bool dual = WorkspaceTheme::enabled(this);
+        const auto& tc = WorkspaceTheme::colors(dual);
 
         // Checked / hover / pressed background
-        if (isChecked()) {
+        if (isChecked() || isDown() || underMouse()) {
+            const QRect background = dual ? rect().adjusted(7, 3, -7, -3)
+                                          : rect().adjusted(2, 2, -2, -2);
+            const int radius = dual ? 3 : 4;
             p.setPen(Qt::NoPen);
-            p.setBrush(tc.accent);
-            p.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 4, 4);
-        } else if (isDown()) {
-            p.setPen(Qt::NoPen);
-            p.setBrush(tc.controlBgActive);
-            p.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 4, 4);
-        } else if (underMouse()) {
-            p.setPen(Qt::NoPen);
-            p.setBrush(tc.surface3);
-            p.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 4, 4);
+            p.setBrush(isChecked() ? (dual ? QColor::fromRgb(0x0066d8) : tc.accent)
+                                   : isDown() ? tc.controlBgActive : tc.surface3);
+            p.drawRoundedRect(background, radius, radius);
         }
 
         // Icon color
-        QColor color = isChecked() ? tc.textBright
-                     : underMouse() ? tc.textPrimary
-                     : tc.textSecondary;
+        QColor color = isChecked() ? (dual ? QColor(Qt::white) : tc.textBright)
+                     : underMouse() ? (dual ? tc.textBright : tc.textPrimary)
+                     : (dual ? QColor::fromRgb(0xb2b2b2) : tc.textSecondary);
 
         qreal cx = width() * 0.5;
         qreal cy = height() * 0.5;
-        qreal s  = qMin(width(), height()) * 0.32;
+        qreal s  = qMin(width(), height()) * (dual ? 0.215 : 0.32);
+
+        if (dual && m_tool == Razor) {
+            p.translate(cx, cy);
+            p.rotate(-45);
+            p.setPen(QPen(color, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(QRectF(-8, -5, 16, 10), 1, 1);
+            p.drawLine(QPointF(-5, 0), QPointF(5, 0));
+            p.drawEllipse(QPointF(0, 0), 1.4, 1.4);
+            return;
+        }
 
         switch (m_tool) {
         case Selection: drawSelection(p, cx, cy, s, color); break;

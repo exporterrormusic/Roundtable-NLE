@@ -16,6 +16,8 @@
 #include "timeline/Timeline.h"
 #include "PathUtils.h"
 #include "FrameTime.h"
+#include "Constants.h"
+#include "formats/ImageSequence.h"
 
 #include <spdlog/spdlog.h>
 
@@ -102,10 +104,8 @@ void setSnapshotExportRange(ExportRenderSnapshot& snapshot,
         ? static_cast<uint32_t>(config.encoderConfig.fpsDen) : 1u;
     int64_t startFrame = config.startFrame;
     int64_t endFrame = config.endFrame;
-    if (endFrame <= startFrame)
+    if (endFrame == 0)
         endFrame = tickToEndFrameIndex(timeline.duration(), fpsNum, fpsDen);
-    if (endFrame <= startFrame)
-        endFrame = startFrame + 1;
     snapshot.rangeStartTick = frameIndexToTick(
         startFrame, fpsNum, fpsDen);
     snapshot.rangeEndTick = frameIndexToTick(
@@ -387,19 +387,30 @@ bool RenderQueue::removeJob(uint32_t jobId)
     return false;
 }
 
-void RenderQueue::start(Timeline* timeline, Compositor* compositor)
+void RenderQueue::start(Timeline* timeline, Compositor* compositor, uint32_t onlyJobId)
 {
     if (m_running.load()) return;
 
     // Join the previous worker if it finished but wasn't joined yet.
     m_worker.join();
 
+    std::vector<uint32_t> batch;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& j : m_jobs) {
+            if (j->status.load() == JobStatus::Queued && (!onlyJobId || j->id == onlyJobId))
+                batch.push_back(j->id);
+        }
+    }
+    if (batch.empty()) return;
     m_timeline   = timeline;
     m_compositor = compositor;
     m_running    = true;
     m_cancelAll  = false;
 
-    m_worker.start("Export render queue", [this](std::stop_token) { workerThread(); });
+    m_worker.start("Export render queue", [this, batch = std::move(batch)](std::stop_token) {
+        workerThread(batch);
+    });
 }
 
 void RenderQueue::cancelJob(uint32_t jobId)
@@ -421,7 +432,8 @@ void RenderQueue::cancelAll()
     m_cancelAll.store(true);
     std::lock_guard<std::mutex> lock(m_mutex);
     for (auto& j : m_jobs)
-        j->cancelRequested.store(true);
+        if (j->status.load() == JobStatus::Running)
+            j->cancelRequested.store(true);
 }
 
 void RenderQueue::waitForAll()
@@ -481,7 +493,7 @@ size_t RenderQueue::pendingCount() const
 struct JobRunContext
 {
     std::unique_ptr<Encoder> encoder;
-    std::unordered_map<std::string, std::unique_ptr<PacketDemuxer>> demuxers;
+    std::unique_ptr<PacketDemuxer> demuxer;
     std::filesystem::path stagedOutputPath;
     // The audio the muxer pulls while it writes the video (declared before
     // the muxer so it outlives it).
@@ -549,11 +561,11 @@ void safeProcessJob(rt::RenderQueue* queue, rt::ExportJob& job,
 
 } // anonymous namespace
 
-void RenderQueue::workerThread()
+void RenderQueue::workerThread(const std::vector<uint32_t>& batch)
 {
     spdlog::info("RenderQueue: Worker started");
 
-    while (!m_cancelAll.load()) {
+    for (const auto id : batch) {
         // Own reference: keeps the job alive even if removeJob erases it
         // from m_jobs while we're processing (fix for the dangling raw
         // pointer into the vector).
@@ -562,7 +574,7 @@ void RenderQueue::workerThread()
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto& j : m_jobs) {
-                if (j->status.load() == JobStatus::Queued) {
+                if (j->id == id && j->status.load() == JobStatus::Queued) {
                     nextJob = j;
                     j->status.store(JobStatus::Running);
                     break;
@@ -570,7 +582,7 @@ void RenderQueue::workerThread()
             }
         }
 
-        if (!nextJob) break; // No more queued jobs
+        if (!nextJob) continue; // Removed before it started.
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_latestFrame.reset();
@@ -582,7 +594,10 @@ void RenderQueue::workerThread()
         JobRunContext ctx;
 
         // Run job through the safe wrapper that catches ALL exceptions.
-        safeProcessJob(this, *nextJob, ctx, m_timeline, m_compositor);
+        if (m_cancelAll.load() || nextJob->cancelRequested.load())
+            nextJob->status = JobStatus::Cancelled;
+        else
+            safeProcessJob(this, *nextJob, ctx, m_timeline, m_compositor);
 
         // SINGLE completion-callback call site: processJob (and the SEH
         // handler) only set status/error — nothing else calls m_completeCb,
@@ -628,6 +643,12 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
     // Audio-only export: no compositor / encoder / frame loop — just mix the
     // timeline audio and write a standalone WAV/MP3/AAC/FLAC file.
     if (job.config.audioOnly) {
+        if (job.config.audioConfig.endTime != 0 &&
+            job.config.audioConfig.endTime <= job.config.audioConfig.startTime) {
+            job.status = JobStatus::Failed;
+            job.error = "Export range is empty or reversed";
+            return;
+        }
         processAudioOnlyJob(job, ctx, renderTimeline);
         return;
     }
@@ -649,6 +670,16 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
         job.error = "RenderQueue: invalid output path, dimensions, or frame rate";
         return;
     }
+    const int64_t startFrame = job.config.startFrame;
+    const int64_t endFrame = job.config.endFrame == 0 && renderTimeline
+        ? tickToEndFrameIndex(renderTimeline->duration(), fpsNum, fpsDen)
+        : job.config.endFrame;
+    if (startFrame < 0 || endFrame <= startFrame) {
+        job.status = JobStatus::Failed;
+        job.error = "Export range is empty or reversed";
+        return;
+    }
+    const int64_t totalFrames = endFrame - startFrame;
     if (!m_frameRenderCb) {
         job.status = JobStatus::Failed;
         job.error = "RenderQueue: no frame-render callback set";
@@ -723,37 +754,47 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
     std::unique_ptr<Encoder>& encoder = ctx.encoder;
     encoder = Encoder::create(job.config.encoderConfig.codec,
                               job.config.encoderConfig.hwAccel);
-    if (!encoder) {
-        spdlog::error("RndQ[{}]: Encoder::create returned null", job.id);
+    auto* images = dynamic_cast<ImageSequence*>(encoder.get());
+    if (images) {
+        if (job.config.preserveAlpha && job.config.encoderConfig.imageFormat == ImageFormat::JPEG) {
+            job.error = "JPEG cannot preserve alpha";
+            job.status = JobStatus::Failed;
+            return;
+        }
+        if (!images->beginStaging(job.config.outputPath, job.id) ||
+            !images->init(job.config.encoderConfig)) {
+            job.error = images->lastError();
+            job.status = JobStatus::Failed;
+            return;
+        }
     }
     spdlog::info("RndQ[{}]: Step 2b — encoder init", job.id);
     const HardwareAccel kRequestedAccel = job.config.encoderConfig.hwAccel;
-    if (!encoder || !encoder->init(job.config.encoderConfig)) {
-        // Fallback: try CPU encoding
-        // Record the fact so ExportPanel can surface a friendly toast.
-        // On NVIDIA Pascal consumer GPUs the most common cause is that
-        // another app (Discord / OBS / a previous export still draining)
-        // is holding the second NVENC session — Pascal hardware caps
-        // consumer encoders at 2 concurrent sessions and the NVENC API
-        // doesn't surface a distinct "session limit" error code, just
-        // a generic init failure.
-        if (kRequestedAccel != HardwareAccel::None) {
-            job.fellBackToCpuEncoder = true;
-            job.fellBackReason = "Hardware encoder unavailable. If another app is "
-                                 "using the GPU encoder (Discord / OBS / screen "
-                                 "recorders) close it and retry for HW encoding. "
-                                 "Continuing this export with CPU encoding (slower).";
+    if (!images && (!encoder || !encoder->init(job.config.encoderConfig))) {
+        if (kRequestedAccel == HardwareAccel::None) {
+            job.error = encoder && !encoder->lastError().empty()
+                ? encoder->lastError() : "Failed to initialize encoder";
+            job.status = JobStatus::Failed;
+            return;
         }
-        // WARNING: CPU encoding is very slow. This is a TEMPORARY LAST RESORT
-        // only — fix the HW encoder path instead.
-        spdlog::error("RndQ[{}]: HW encoder failed — falling back to SLOW CPU encoding", job.id);
+        spdlog::warn("RndQ[{}]: hardware initialization failed, trying software", job.id);
         job.config.encoderConfig.hwAccel = HardwareAccel::None;
         encoder = Encoder::create(job.config.encoderConfig.codec, HardwareAccel::None);
         if (!encoder || !encoder->init(job.config.encoderConfig)) {
             job.status = JobStatus::Failed;
-            job.error = "Failed to initialize encoder";
+            job.error = encoder && !encoder->lastError().empty()
+                ? encoder->lastError() : "Failed to initialize encoder";
             return;
         }
+    }
+    if (kRequestedAccel != HardwareAccel::None && !encoder->isHardwareAccelerated() &&
+        (job.config.encoderConfig.codec == EncoderCodec::H264 ||
+         job.config.encoderConfig.codec == EncoderCodec::H265 ||
+         job.config.encoderConfig.codec == EncoderCodec::AV1)) {
+        // The FFmpeg wrapper can succeed via an internal software fallback.
+        job.fellBackToCpuEncoder = true;
+        job.fellBackReason = "Hardware encoder unavailable for these settings. "
+                             "Continuing this export with CPU encoding (slower).";
     }
     spdlog::info("RndQ[{}]: Step 2c — encoder ready", job.id);
 
@@ -776,20 +817,6 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
 
     // ── Step 3: Frame range ─────────────────────────────────────────
     spdlog::info("RndQ[{}]: Step 3 — frame range", job.id);
-    int64_t startFrame = job.config.startFrame;
-    int64_t endFrame   = job.config.endFrame;
-    if (endFrame <= startFrame && renderTimeline) {
-        // Exact inverse of frameIndexToTick (truncating seconds*fps could
-        // drop the last frame at NTSC rates).
-        endFrame = tickToEndFrameIndex(
-            renderTimeline->duration(),
-            static_cast<uint32_t>(fpsNum), static_cast<uint32_t>(fpsDen));
-    }
-    int64_t totalFrames = endFrame - startFrame;
-    if (totalFrames <= 0) {
-        endFrame = startFrame + 1;
-        totalFrames = 1;
-    }
     spdlog::info("RndQ[{}]: frames [{}, {}) total={}", job.id, startFrame, endFrame, totalFrames);
 
     job.progress.totalFrames = totalFrames;
@@ -816,59 +843,29 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
         }
     }
 
-    // ── Smart Render Analysis ───────────────────────────────────────────
-    // Determine which frames can be passed through (raw packet copy from
-    // source) and which must be composited + re-encoded.
-    // Smart Render passthrough is DISABLED.  It copied raw source packets into
-    // an output stream whose H.264 parameter sets (SPS/PPS) come from the
-    // re-encoder and are written as the mp4 avcC global header (Muxer.cpp).
-    // There is no bitstream filter or per-source extradata reconciliation, so
-    // any passthrough packet whose source SPS/PPS differ from the encoder's
-    // (essentially always — and always when two different source files share
-    // one track) decodes against the wrong parameters: the player shows
-    // unrelated content until the next re-encoded IDR resyncs → the "flickers
-    // to a completely different video" bug.  The analyzer was also blind to
-    // transitions, passing through transition-affected frames at full opacity
-    // (the color-matte "bright first frame" on export).  Re-encoding every
-    // frame is guaranteed correct.  To safely re-enable, this needs: an
-    // h264_mp4toannexb/av_bsf bitstream path, source-extradata handling, a
-    // refusal to mix incompatible/multiple sources, and transition-awareness
-    // in analyzeSmartRender.
+    // Packet copy is only available for complete intra-codec, single-source
+    // plans with a matching stream header. Never mix copied and encoded packets.
     SmartRenderPlan smartPlan;
     const bool intraCodec = job.config.encoderConfig.codec == EncoderCodec::ProRes ||
                             job.config.encoderConfig.codec == EncoderCodec::DNxHR;
-    if (intraCodec && renderTimeline) {
+    // An alpha-bearing ProRes packet is not interchangeable with an opaque
+    // render, even if the requested profile and source format are identical.
+    const bool flattenProRes = job.config.encoderConfig.codec == EncoderCodec::ProRes &&
+        job.config.encoderConfig.proresProfile >= ProResProfile::_4444 && !job.config.preserveAlpha;
+    if (intraCodec && renderTimeline && !flattenProRes) {
         smartPlan = analyzeSmartRender(*renderTimeline, job.config.encoderConfig,
                                        job.config.outputWidth, job.config.outputHeight,
-                                       startFrame, endFrame);
-        // Never mix copied and encoded packets. A partial plan can cross codec
-        // headers or edit/GOP boundaries, so it always falls back in full.
-        if (smartPlan.passthroughCount != totalFrames)
-            smartPlan = {};
+                                       startFrame, endFrame, /*singleSourceOnly=*/true);
     }
 
-    // Open PacketDemuxers for source files used in passthrough.
-    // Key = media path, value = shared demuxer instance.
-    // Owned by ctx for the same SEH-unwind reason as the encoder.
-    auto& demuxers = ctx.demuxers;
+    // Owned by ctx so an SEH unwind also releases the input stream.
     if (smartPlan.passthroughCount > 0) {
-        for (const auto& [frameIdx, pf] : smartPlan.passthroughFrames) {
-            if (demuxers.count(pf.mediaPath) == 0) {
-                auto dmx = std::make_unique<PacketDemuxer>();
-                if (dmx->open(pf.mediaPath)) {
-                    demuxers[pf.mediaPath] = std::move(dmx);
-                } else {
-                    spdlog::warn("SmartRender: Could not open '{}' — those frames will re-encode",
-                                 pf.mediaPath);
-                }
-            }
-        }
-        if (demuxers.size() != 1 ||
-            !demuxers.begin()->second->strictlyMatches(
-                encoder->avCodecContext(), outW, outH, fpsNum, fpsDen)) {
+        ctx.demuxer = std::make_unique<PacketDemuxer>();
+        if (!ctx.demuxer->open(smartPlan.sourcePath) ||
+            !ctx.demuxer->strictlyMatches(encoder->avCodecContext(), outW, outH, fpsNum, fpsDen)) {
             spdlog::info("SmartRender: source parameters are not an exact match; full render");
             smartPlan = {};
-            demuxers.clear();
+            ctx.demuxer.reset();
         }
     }
 
@@ -877,60 +874,84 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
     // per hour at 10 Mbps). The muxer now writes each one as the encoder
     // emits it, pulling the audio mix up to that point, into a staged file
     // that is published only after validation.
-    ctx.stagedOutputPath = makeStagedExportPath(job.config.outputPath, job.id);
-    if (ctx.stagedOutputPath.empty()) {
-        job.status = JobStatus::Failed;
-        job.error = "Could not create a staged export path";
-        encoder->shutdown();
-        return;
+    if (!images) {
+        ctx.stagedOutputPath = makeStagedExportPath(job.config.outputPath, job.id);
+        if (ctx.stagedOutputPath.empty()) {
+            job.status = JobStatus::Failed;
+            job.error = "Could not create a staged export path";
+            encoder->shutdown();
+            return;
+        }
+
+        // Audio consumes the SAME renderTimeline used for duration/video dispatch,
+        // so edits cannot produce queue-time audio under live/current video (or the
+        // reverse). It is mixed block by block while the muxer writes the video.
     }
 
-    // Audio consumes the SAME renderTimeline used for duration/video dispatch,
-    // so edits cannot produce queue-time audio under live/current video (or the
-    // reverse). It is mixed block by block while the muxer writes the video.
     if (job.config.includeAudio && renderTimeline) {
-        ctx.audioStream = std::make_unique<AudioMixStream>(*renderTimeline, job.config.audioConfig);
-        if (!ctx.audioStream->isValid()) ctx.audioStream.reset();
+        // Use the exact same half-open output frame span for picture and sound.
+        // Keep audio-only exports sample-accurate and independent of video fps.
+        auto mix = job.config.audioConfig;
+        mix.startTime = ticksToSeconds(frameIndexToTick(startFrame, fpsNum, fpsDen));
+        mix.endTime = ticksToSeconds(frameIndexToTick(endFrame, fpsNum, fpsDen));
+        if (!images && static_cast<ContainerFormat>(job.config.containerFormat) == ContainerFormat::WebM)
+            mix.sampleRate = 48000;
+        ctx.audioStream = std::make_unique<AudioMixStream>(
+            *renderTimeline, mix, job.renderSnapshot.get());
+        if (!ctx.audioStream->isValid()) {
+            if (!ctx.audioStream->lastError().empty()) {
+                job.error = ctx.audioStream->lastError();
+                job.status = JobStatus::Failed;
+                encoder->shutdown();
+                return;
+            }
+            ctx.audioStream.reset(); // No audible tracks in the selected range.
+        }
     }
     if (ctx.audioStream) {
         AudioMixStream* stream = ctx.audioStream.get();
         ctx.audioSource.sampleRate = stream->sampleRate();
         ctx.audioSource.channels   = stream->channels();
         ctx.audioSource.pull = [stream](float* out, int64_t maxFrames) {
-            return stream->read(out, maxFrames);
+            const auto got = stream->read(out, maxFrames);
+            if (!stream->lastError().empty() ||
+                (got == 0 && stream->position() < stream->totalFrames()))
+                return int64_t{-1};
+            return got;
         };
     }
 
     MuxerConfig mCfg;
-    mCfg.outputPath     = ctx.stagedOutputPath;
-    mCfg.format         = static_cast<ContainerFormat>(job.config.containerFormat);
-    mCfg.videoWidth     = job.config.outputWidth;
-    mCfg.videoHeight    = job.config.outputHeight;
-    mCfg.videoFpsNum    = job.config.encoderConfig.fpsNum;
-    mCfg.videoFpsDen    = job.config.encoderConfig.fpsDen;
-    mCfg.hasAudio       = ctx.audioStream != nullptr;
-    mCfg.audioSampleRate = job.config.audioConfig.sampleRate;
-    mCfg.audioChannels   = static_cast<uint16_t>(job.config.audioConfig.channels);
-    // Map encoder codec to AVCodecID for the container header.
-    // Without this the muxer falls back to H264, which is wrong for H265/AV1.
-    mCfg.videoCodecId = encoder ? encoder->avCodecId() : 0;
-    // The opened codec context, so the muxer copies extradata (SPS/PPS, hvcC,
-    // AV1 seq header) + full codec params into the container's stream. Every
-    // encoder opens with AV_CODEC_FLAG_GLOBAL_HEADER, so the extradata exists
-    // before the first frame; the encoder stays alive until the file is closed.
-    mCfg.videoCodecContext = smartPlan.passthroughCount == totalFrames && demuxers.size() == 1
-        ? demuxers.begin()->second->codecContext()
-        : (encoder ? encoder->avCodecContext() : nullptr);
-    spdlog::info("RndQ[{}]: mux config fps={}/{} codecId={}", job.id,
-                 mCfg.videoFpsNum, mCfg.videoFpsDen, mCfg.videoCodecId);
+    if (!images) {
+        mCfg.outputPath     = ctx.stagedOutputPath;
+        mCfg.format         = static_cast<ContainerFormat>(job.config.containerFormat);
+        mCfg.videoWidth     = job.config.outputWidth;
+        mCfg.videoHeight    = job.config.outputHeight;
+        mCfg.videoFpsNum    = job.config.encoderConfig.fpsNum;
+        mCfg.videoFpsDen    = job.config.encoderConfig.fpsDen;
+        mCfg.hasAudio       = ctx.audioStream != nullptr;
+        mCfg.audioSampleRate = ctx.audioStream ? ctx.audioSource.sampleRate : job.config.audioConfig.sampleRate;
+        mCfg.audioChannels   = static_cast<uint16_t>(job.config.audioConfig.channels);
+        // Map encoder codec to AVCodecID for the container header.
+        // Without this the muxer falls back to H264, which is wrong for H265/AV1.
+        mCfg.videoCodecId = encoder ? encoder->avCodecId() : 0;
+        // The opened codec context, so the muxer copies extradata (SPS/PPS, hvcC,
+        // AV1 seq header) + full codec params into the container's stream. Every
+        // encoder opens with AV_CODEC_FLAG_GLOBAL_HEADER, so the extradata exists
+        // before the first frame; the encoder stays alive until the file is closed.
+        mCfg.videoCodecContext = ctx.demuxer ? ctx.demuxer->codecContext() : encoder->avCodecContext();
+        spdlog::info("RndQ[{}]: mux config fps={}/{} codecId={}", job.id,
+                     mCfg.videoFpsNum, mCfg.videoFpsDen, mCfg.videoCodecId);
 
-    ctx.muxer = std::make_unique<Muxer>();
-    if (!ctx.muxer->beginStream(mCfg, ctx.audioStream ? &ctx.audioSource : nullptr)) {
-        spdlog::error("RenderQueue: could not open the output for job {}", job.id);
-        job.status = JobStatus::Failed;
-        job.error = "Muxing failed — output file not written";
-        encoder->shutdown();
-        return;
+        ctx.muxer = std::make_unique<Muxer>();
+        if (!ctx.muxer->beginStream(mCfg, ctx.audioStream ? &ctx.audioSource : nullptr)) {
+            spdlog::error("RenderQueue: could not open the output for job {}", job.id);
+            job.error = ctx.muxer->lastError().empty() ? "Muxing failed — output file not written"
+                                                       : ctx.muxer->lastError();
+            job.status = JobStatus::Failed;
+            encoder->shutdown();
+            return;
+        }
     }
 
     // Render frame by frame. Packets go to the muxer in the order the encoder
@@ -944,9 +965,12 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
                            const char* emptyPacketError) -> std::string {
         if (!pkt.data || pkt.size <= 0)
             return emptyPacketError;
-        if (!ctx.muxer->writeStreamVideo(pkt))
+        if (!ctx.muxer->writeStreamVideo(pkt)) {
+            if (ctx.audioStream && !ctx.audioStream->lastError().empty())
+                return ctx.audioStream->lastError();
             return "Muxing failed at video packet " + std::to_string(pkt.pts) +
                    (ctx.muxer->lastError().empty() ? "" : ": " + ctx.muxer->lastError());
+        }
         if (packetsWritten++ == 0) firstPacketPts = pkt.pts;
         lastPacketPts = pkt.pts;
         return {};
@@ -984,22 +1008,7 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
     int64_t acceptedVideoFrames = 0;
     int64_t encodedVideoFrames = 0;
 
-    // ── Smart Render passthrough run state ──────────────────────────────
-    // A copied-packet run is only a decodable output GOP if it BEGINS on a
-    // source keyframe and the copied frames are contiguous in source order.
-    // Starting a run on a P/B frame — which happens whenever a clip's
-    // in-point is not GOP-aligned (the common case for long-GOP H.264) —
-    // emits packets that reference frames the output stream never contains,
-    // so the player drops them until the next keyframe.  That is exactly the
-    // "exported clip skips its first frames / jumps into the middle" bug.
-    // We therefore only pass a packet through when it is a keyframe (valid
-    // run start) or it directly continues the current run; otherwise the
-    // frame falls through to composite + re-encode.  This only ever shifts
-    // work from passthrough to re-encode, so it cannot make output worse
-    // than a full re-encode.
-    std::string ptRunMedia;
-    int64_t     ptExpectedSrc = -1;
-    const bool passthroughRequired = smartPlan.passthroughCount == totalFrames;
+    size_t runIndex = 0;
 
     // After an encode call: fail the job if the encoder rejected frame f,
     // else write whatever packets it produced (none while it fills its
@@ -1044,72 +1053,36 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
             break;
         }
 
-        // ── Smart Render Passthrough ────────────────────────────────────
-        // If this frame is passthrough-eligible, copy the raw packet from
-        // source instead of compositing + re-encoding.
-        int64_t frameIdx = f - startFrame;
-        auto ptIt = smartPlan.passthroughFrames.find(frameIdx);
-        if (ptIt != smartPlan.passthroughFrames.end()) {
-            const auto& pf = ptIt->second;
-            auto dmxIt = demuxers.find(pf.mediaPath);
-            if (dmxIt != demuxers.end() && dmxIt->second) {
-                EncodedPacket rawPkt{};
-                if (dmxIt->second->readFrame(pf.sourceFrame, rawPkt)) {
-                    // A passthrough packet may only be emitted if it keeps the
-                    // output GOP decodable: it is a source keyframe (a valid
-                    // run start) OR it contiguously continues the current run
-                    // from the same source file.  Otherwise the emitted stream
-                    // would begin mid-GOP and the player would drop the clip's
-                    // leading frames until the next keyframe.
-                    const bool validStart = rawPkt.isKeyframe;
-                    const bool validContinue =
-                        (pf.mediaPath == ptRunMedia &&
-                         pf.sourceFrame == ptExpectedSrc);
-                    if (validStart || validContinue) {
-                        // Restamp PTS/DTS to output timeline
-                        rawPkt.pts = frameIdx;
-                        rawPkt.dts = frameIdx;
-                        rawPkt.duration = 1;
-
-                        if (!rawPkt.data || rawPkt.size <= 0) {
-                            spdlog::warn("RndQ[{}]: passthrough source returned an "
-                                         "empty packet for frame {}; re-encoding",
-                                         job.id, f);
-                        } else if (const std::string err = writePacket(rawPkt, "");
-                                   !err.empty()) {
-                            job.status = JobStatus::Failed;
-                            job.error = err;
-                            encoder->shutdown();
-                            return;
-                        } else {
-                            ++acceptedVideoFrames;
-                            ptRunMedia    = pf.mediaPath;
-                            ptExpectedSrc = pf.sourceFrame + 1;
-                            updateProgress(f);
-                            continue;
-                        }
-                    }
-                    // Non-keyframe run start (clip in-point not GOP-aligned):
-                    // fall through to re-encode so the leading frames survive.
-                }
-                // Fall through to normal render if read failed
+        const int64_t frameIdx = f - startFrame;
+        if (ctx.demuxer) {
+            const auto& runs = smartPlan.runs;
+            if (runIndex + 1 < runs.size() && runs[runIndex + 1].firstOutput == frameIdx)
+                ++runIndex;
+            const auto& run = runs[runIndex];
+            const auto sourceFrame = run.firstSource + (frameIdx - run.firstOutput);
+            EncodedPacket packet{};
+            // The first packet after each cut must be independently decodable.
+            // Never fall through to re-encoding under the copied codec header.
+            if (!ctx.demuxer->readFrame(sourceFrame, packet) ||
+                (frameIdx == run.firstOutput && !packet.isKeyframe)) {
+                job.error = "Smart rendering source packet validation failed at frame " +
+                            std::to_string(f) + "; no output was published";
+                job.status = JobStatus::Failed;
+                encoder->shutdown();
+                return;
             }
+            packet.pts = packet.dts = frameIdx;
+            packet.duration = 1;
+            if (const auto error = writePacket(packet, "Empty source packet"); !error.empty()) {
+                job.error = error;
+                job.status = JobStatus::Failed;
+                encoder->shutdown();
+                return;
+            }
+            ++acceptedVideoFrames;
+            updateProgress(f);
+            continue;
         }
-        // A proven plan is all-or-nothing. Never silently create a stream that
-        // mixes source codec headers with newly encoded packets if a source
-        // packet fails the final runtime checks.
-        if (passthroughRequired) {
-            job.status = JobStatus::Failed;
-            job.error = "Smart rendering source packet validation failed at frame " +
-                        std::to_string(f) + "; no output was published";
-            encoder->shutdown();
-            return;
-        }
-        // Reaching here means this frame is composited + re-encoded, which
-        // breaks any in-progress passthrough run.  The next passthrough frame
-        // must re-validate from a keyframe before copying resumes.
-        ptRunMedia.clear();
-        ptExpectedSrc = -1;
 
         // Render frame. Composited frames are BGRA; the encoder's swscale
         // converts BGRA→YUV420P directly (SIMD), so we pass the buffer
@@ -1267,13 +1240,25 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
 
         // Encode frame
         const int64_t submissionsBefore = encoder->framesSubmitted();
+        if (images) {
+            if (!images->encodeBgra(encodePixels, f - startFrame,
+                                    job.config.preserveAlpha, cframe->premultipliedAlpha)) {
+                job.error = images->lastError();
+                job.status = JobStatus::Failed;
+                return;
+            }
+            ++acceptedVideoFrames;
+            ++encodedVideoFrames;
+            updateProgress(f);
+            continue;
+        }
         const bool gotPacket = encoder->encodeFrame(encodePixels, f - startFrame);
         if (!collectEncoded(gotPacket, submissionsBefore, f, "Encoder rejected frame "))
             return;
         updateProgress(f);
     }
 
-    if (cancelled) {
+    if (cancelled || m_cancelAll.load() || job.cancelRequested.load()) {
         job.status = JobStatus::Cancelled;
         encoder->shutdown();
         return;
@@ -1306,6 +1291,33 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
             return;
         }
     }
+    if (images) {
+        images->shutdown();
+        if (ctx.audioStream && !writeAudioTrack(job, *ctx.audioStream,
+                images->directory() / "audio.wav", AudioCodec::PCM_S16LE, kRenderProgressShare))
+            return;
+        if (!images->writeManifest(startFrame, job.config.preserveAlpha, !!ctx.audioStream)) {
+            job.error = images->lastError();
+            job.status = JobStatus::Failed;
+            return;
+        }
+        if (m_cancelAll.load() || job.cancelRequested.load()) {
+            job.status = JobStatus::Cancelled;
+            return;
+        }
+        if (!images->publish()) {
+            job.error = images->lastError();
+            job.status = JobStatus::Failed;
+            return;
+        }
+        job.progress.percent = 100.0f;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            job.progress.statusText = "Complete";
+        }
+        job.status = JobStatus::Completed;
+        return;
+    }
     if (packetsWritten == 0) {
         job.status = JobStatus::Failed;
         job.error = "Encoder produced no video packets";
@@ -1324,7 +1336,13 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
                  mCfg.videoFpsNum, mCfg.videoFpsDen);
 
     // The rest of the audio, then the trailer.
+    if (m_cancelAll.load() || job.cancelRequested.load()) {
+        job.status = JobStatus::Cancelled;
+        encoder->shutdown();
+        return;
+    }
     const bool muxOk = ctx.muxer->finishStream();
+    const auto muxError = ctx.muxer->lastError();
     ctx.muxer.reset();
 
     // Safe to release the encoder now that the file is closed.
@@ -1332,8 +1350,10 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
 
     if (!muxOk) {
         spdlog::error("RenderQueue: Muxing failed for job {}", job.id);
+        job.error = ctx.audioStream && !ctx.audioStream->lastError().empty()
+            ? ctx.audioStream->lastError()
+            : (muxError.empty() ? "Muxing failed — output file not written" : muxError);
         job.status = JobStatus::Failed;
-        job.error  = "Muxing failed — output file not written";
         return;
     }
 
@@ -1344,6 +1364,10 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
     if (m_progressCb) m_progressCb(job.id, job.progress);
 
     const auto validationStart = std::chrono::steady_clock::now();
+    ExportAudioExpectation audio;
+    if (ctx.audioStream)
+        audio = {ctx.audioStream->totalFrames(), ctx.audioStream->sampleRate(),
+                 ctx.audioStream->channels()};
     const ExportFileValidation validation = validateExportFile(
         ctx.stagedOutputPath, totalFrames, outW, outH, fpsNum, fpsDen,
         [this, &job](int64_t decoded, int64_t expected) {
@@ -1355,12 +1379,16 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
                     + "/" + std::to_string(expected);
             }
             if (m_progressCb) m_progressCb(job.id, job.progress);
-        });
+        }, audio, [this, &job]() { return m_cancelAll.load() || job.cancelRequested.load(); });
     const double validationSeconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - validationStart).count();
     spdlog::info("RndQ[{}]: strict validation decoded {} frames in {:.2f}s ({:.1f} fps)",
                  job.id, validation.decodedFrames, validationSeconds,
                  validationSeconds > 0.0 ? validation.decodedFrames / validationSeconds : 0.0);
+    if (m_cancelAll.load() || job.cancelRequested.load()) {
+        job.status = JobStatus::Cancelled;
+        return;
+    }
     if (!validation.ok) {
         spdlog::error("RenderQueue: validation failed for job {}: {}",
                       job.id, validation.error);
@@ -1402,6 +1430,77 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
     // Completion callback fires ONCE, in workerThread, after this returns.
 }
 
+bool RenderQueue::writeAudioTrack(ExportJob& job, AudioMixStream& stream,
+                                  const std::filesystem::path& path, AudioCodec codec,
+                                  float startPercent)
+{
+    auto isCancelled = [&]() { return m_cancelAll.load() || job.cancelRequested.load(); };
+    const auto writeFailed = [&](const std::string& detail) {
+        spdlog::error("RndQ[{}]: audio export failed: {}", job.id, detail);
+        job.status = JobStatus::Failed;
+        job.error  = "Failed to write the audio file (the encoder or output path "
+                     "may be unavailable — see the log for details)";
+    };
+
+    AudioFileWriter writer;
+    if (!writer.open(path, codec,
+                     stream.sampleRate(), stream.channels(),
+                     job.config.audioConfig.bitrate)) {
+        writeFailed(writer.lastError());
+        return false;
+    }
+
+    constexpr int64_t kBlockFrames = 1 << 16;   // ~1.4 s at 48 kHz
+    std::vector<float> block(static_cast<size_t>(kBlockFrames) * stream.channels());
+    const int64_t totalFrames = stream.totalFrames();
+    while (stream.position() < totalFrames) {
+        if (isCancelled()) {
+            job.status = JobStatus::Cancelled;
+            return false;
+        }
+        const int64_t framesMixed = stream.read(block.data(), kBlockFrames);
+        if (framesMixed <= 0 || !stream.lastError().empty()) {
+            job.error = stream.lastError().empty() ? "Audio mix ended unexpectedly" : stream.lastError();
+            job.status = JobStatus::Failed;
+            return false;
+        }
+        if (!writer.write(block.data(), framesMixed)) {
+            writeFailed(writer.lastError());
+            return false;
+        }
+        job.progress.percent = startPercent + (99.0f - startPercent) * static_cast<float>(stream.position()) /
+                               static_cast<float>(totalFrames);
+        if (m_progressCb) m_progressCb(job.id, job.progress);
+    }
+
+    {
+        std::lock_guard lock(m_mutex);
+        job.progress.statusText = "Writing audio file...";
+    }
+    if (m_progressCb) m_progressCb(job.id, job.progress);
+    if (!writer.finish()) {
+        writeFailed(writer.lastError());
+        return false;
+    }
+    if (isCancelled()) {
+        job.status = JobStatus::Cancelled;
+        return false;
+    }
+    const auto validation = validateExportFile(
+        path, 0, 0, 0, 0, 0, {},
+        {totalFrames, stream.sampleRate(), stream.channels()}, isCancelled);
+    if (isCancelled()) {
+        job.status = JobStatus::Cancelled;
+        return false;
+    }
+    if (!validation.ok) {
+        job.error = "Audio export validation failed: " + validation.error;
+        job.status = JobStatus::Failed;
+        return false;
+    }
+    return true;
+}
+
 void RenderQueue::processAudioOnlyJob(ExportJob& job, JobRunContext& ctx,
                                       const Timeline* timeline)
 {
@@ -1435,7 +1534,7 @@ void RenderQueue::processAudioOnlyJob(ExportJob& job, JobRunContext& ctx,
 
     // Mix every audio track over the configured range and write it as it is
     // mixed, a block at a time, so memory does not grow with the duration.
-    AudioMixStream stream(*timeline, job.config.audioConfig);
+    AudioMixStream stream(*timeline, job.config.audioConfig, job.renderSnapshot.get());
     if (!stream.isValid()) {
         job.status = JobStatus::Failed;
         job.error  = stream.lastError().empty()
@@ -1454,46 +1553,8 @@ void RenderQueue::processAudioOnlyJob(ExportJob& job, JobRunContext& ctx,
         return;
     }
 
-    const auto writeFailed = [&](const std::string& detail) {
-        spdlog::error("RndQ[{}]: audio-only export failed: {}", job.id, detail);
-        job.status = JobStatus::Failed;
-        job.error  = "Failed to write the audio file (the encoder or output path "
-                     "may be unavailable — see the log for details)";
-    };
-
-    AudioFileWriter writer;
-    if (!writer.open(ctx.stagedOutputPath, job.config.audioConfig.codec,
-                     stream.sampleRate(), stream.channels(),
-                     job.config.audioConfig.bitrate)) {
-        writeFailed(writer.lastError());
+    if (!writeAudioTrack(job, stream, ctx.stagedOutputPath, job.config.audioConfig.codec, 0.0f))
         return;
-    }
-
-    constexpr int64_t kBlockFrames = 1 << 16;   // ~1.4 s at 48 kHz
-    std::vector<float> block(static_cast<size_t>(kBlockFrames) * stream.channels());
-    const int64_t totalFrames = stream.totalFrames();
-    while (stream.position() < totalFrames) {
-        if (isCancelled()) {
-            job.status = JobStatus::Cancelled;
-            return;
-        }
-        const int64_t framesMixed = stream.read(block.data(), kBlockFrames);
-        if (framesMixed <= 0) break;
-        if (!writer.write(block.data(), framesMixed)) {
-            writeFailed(writer.lastError());
-            return;
-        }
-        job.progress.percent = 99.0f * static_cast<float>(stream.position()) /
-                               static_cast<float>(totalFrames);
-        if (m_progressCb) m_progressCb(job.id, job.progress);
-    }
-
-    setStatusText("Writing audio file...");
-    if (m_progressCb) m_progressCb(job.id, job.progress);
-    if (!writer.finish()) {
-        writeFailed(writer.lastError());
-        return;
-    }
 
     std::string publishError;
     if (!publishStagedExport(ctx.stagedOutputPath, job.config.outputPath, publishError)) {

@@ -619,7 +619,7 @@ void OverlayController::updateTransformOverlay()
                     m_ws->compositeService()->registerMediaHandle(imageClip->mediaPath(), handle);
             }
             if (handle != 0) {
-                const auto* mi = m_ws->mediaPool()->getInfo(handle);
+                const auto mi = m_ws->mediaPool()->getInfo(handle);
                 if (mi) {
                     info.srcW = mi->width;
                     info.srcH = mi->height;
@@ -666,7 +666,7 @@ void OverlayController::updateTransformOverlay()
                     m_ws->compositeService()->registerMediaHandle(videoClip->mediaPath(), handle);
             }
             if (handle != 0) {
-                const auto* mi = m_ws->mediaPool()->getInfo(handle);
+                const auto mi = m_ws->mediaPool()->getInfo(handle);
                 if (mi) {
                     info.srcW = mi->width;
                     info.srcH = mi->height;
@@ -764,7 +764,7 @@ void OverlayController::updateTransformOverlay()
             if (m_ws->mediaPool()) {
                 uint64_t h = m_ws->compositeService()->findMediaHandle(vc->mediaPath());
                 if (h != 0) {
-                    const auto* mi2 = m_ws->mediaPool()->getInfo(h);
+                    const auto mi2 = m_ws->mediaPool()->getInfo(h);
                     if (mi2 && mi2->packedAlpha) {
                         if (info.srcH > 1) info.srcH /= 2;
                     }
@@ -1612,6 +1612,14 @@ void OverlayController::wireOverlayToolSignals()
                     return;
                 }
                 if (m_ws->commandStack()) {
+                    // The live preview already wrote the new text into the
+                    // caption. Put the pre-edit state back first: the
+                    // snapshot undo copies "before" inside executeTimelineEdit,
+                    // and a copy that already holds the new text records no
+                    // step (Ctrl+Z then skipped the text edit entirely).
+                    cc->setText(oldVal);
+                    cc->setStyleRuns(oldStyles);
+                    cc->setParagraphStyles(oldParagraphStyles);
                     // Capture the clip ID, never the pointer — the caption can
                     // be deleted while this command is still on the stack.
                     const uint64_t capId = cc->id();
@@ -1691,6 +1699,8 @@ void OverlayController::wireOverlayToolSignals()
                 m_ws->invalidateCompositeCache();
                 if (m_ws->programMonitor()) m_ws->programMonitor()->requestRefresh();
                 scheduleOverlayRefresh();
+                // The timeline names a text clip by its words.
+                if (m_ws->timelinePanel()) m_ws->timelinePanel()->refreshTrackContents();
             };
 
             // If nothing changed (e.g. cancel/commit unchanged), restore
@@ -1707,9 +1717,14 @@ void OverlayController::wireOverlayToolSignals()
             }
 
             // Route through the command stack so Ctrl+Z reverts to the
-            // pre-edit text. The layer is currently "" (cleared on begin),
-            // so execute() sets it to newVal and undo restores oldVal.
+            // pre-edit text. The live preview already wrote the new text into
+            // the layer, so put the pre-edit state back first: the snapshot
+            // undo copies "before" inside executeTimelineEdit, and a copy that
+            // already holds the new text records no step at all.
             if (m_ws->commandStack()) {
+                tl->setText(oldVal);
+                tl->setStyleRuns(oldStyles);
+                tl->setParagraphStyles(oldParagraphStyles);
                 // Capture clip + layer IDs, never the TextLayer pointer — the
                 // graphic clip can be deleted while the command is stacked.
                 const uint64_t gcId = editClipId;

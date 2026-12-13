@@ -1415,10 +1415,14 @@ int64_t AudioFile::readRegionFFmpeg(int64_t startFrame, int64_t numFrames,
         consumeFrame(frame);
     }
 
-    bool endOfFile = false;
+    int readStatus = 0;
     while (!covered) {
-        if (av_read_frame(impl.fmtCtx, packet) < 0) {
-            endOfFile = true;
+        readStatus = av_read_frame(impl.fmtCtx, packet);
+        if (readStatus < 0) {
+            // Some demuxers return EOF even when the underlying AVIO read
+            // failed. Only drain a genuine EOF as a normal short source.
+            if (readStatus == AVERROR_EOF && impl.avioCtx && impl.avioCtx->error < 0)
+                readStatus = impl.avioCtx->error;
             break;
         }
         if (packet->stream_index != impl.audioStreamIdx) {
@@ -1437,7 +1441,7 @@ int64_t AudioFile::readRegionFFmpeg(int64_t startFrame, int64_t numFrames,
         }
     }
 
-    if (endOfFile) {
+    if (readStatus == AVERROR_EOF) {
         avcodec_send_packet(impl.codecCtx, nullptr);
         while (!covered && avcodec_receive_frame(impl.codecCtx, frame) == 0) {
             consumeFrame(frame);
@@ -1446,6 +1450,14 @@ int64_t AudioFile::readRegionFFmpeg(int64_t startFrame, int64_t numFrames,
 
     av_frame_free(&frame);
     av_packet_free(&packet);
+
+    if (readStatus < 0 && readStatus != AVERROR_EOF) {
+        char error[AV_ERROR_MAX_STRING_SIZE]{};
+        av_strerror(readStatus, error, sizeof(error));
+        m_lastError = std::string("FFmpeg audio read failed: ") + error;
+        outSamples.clear();
+        return -1;
+    }
 
     if (covered) {
         // Any gap before the decoded span that covered the end is silence.

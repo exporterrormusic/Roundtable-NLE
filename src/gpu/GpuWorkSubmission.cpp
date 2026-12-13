@@ -161,6 +161,7 @@ void GpuWorkSubmission::destroy()
             auto& s = m_slots[i];
             // waitForAll() above established the exact destruction boundary
             // for every resource referenced by this slot.
+            if (s.completion) s.completion->retire(!s.inFlight);
             s.keepAlive.clear();
             if (s.fence != VK_NULL_HANDLE) {
                 vkDestroyFence(m_device, s.fence, nullptr);
@@ -232,9 +233,13 @@ bool GpuWorkSubmission::beginRecording()
 
     // The previous user of this slot is now complete (or this is the first
     // use). Drop its leases before recording a new command buffer.
+    if (s.completion) {
+        s.completion->retire(true);
+        s.completion.reset();
+    }
     s.keepAlive.clear();
 
-    vkResetCommandBuffer(s.cmdBuffer, 0);
+    if (vkResetCommandBuffer(s.cmdBuffer, 0) != VK_SUCCESS) return false;
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -306,71 +311,89 @@ bool GpuWorkSubmission::submit(VkQueue queue, std::mutex* queueLock)
 // submission's compute dispatches — so the compositor never samples a
 // texture whose convert+copy is still in flight on the compute queue.
 
-bool GpuWorkSubmission::submitWithTimelineWait(
-    VkQueue queue,
-    VkSemaphore externalSemaphore,
-    VkSemaphore waitSem,
-    uint64_t    waitValue,
-    std::mutex* queueLock)
+void GpuWorkSubmission::TimelineWaits::add(VkSemaphore semaphore, uint64_t value)
 {
+    if (!semaphore || !value) return;
+    for (size_t i = 0; i < semaphores.size(); ++i) {
+        if (semaphores[i] == semaphore) {
+            if (value > values[i]) values[i] = value;
+            return;
+        }
+    }
+    semaphores.push_back(semaphore);
+    values.push_back(value);
+}
+
+bool GpuWorkSubmission::Completion::ready()
+{
+    std::lock_guard lock(mutex);
+    return completed || (device && fence &&
+        vkWaitForFences(device, 1, &fence, VK_TRUE, 5'000'000'000ull) == VK_SUCCESS);
+}
+
+void GpuWorkSubmission::Completion::retire(bool finished)
+{
+    std::lock_guard lock(mutex);
+    completed = finished;
+    device = VK_NULL_HANDLE;
+    fence = VK_NULL_HANDLE;
+}
+
+std::shared_ptr<GpuWorkSubmission::Completion> GpuWorkSubmission::lastCompletion()
+{
+    auto& previous = m_slots[(m_currentSlot + kRingSize - 1) % kRingSize];
+    if (!previous.completion) {
+        previous.completion = std::make_shared<Completion>();
+        previous.completion->device = m_device;
+        previous.completion->fence = previous.fence;
+    }
+    return previous.completion;
+}
+
+bool GpuWorkSubmission::submitWithTimelineWait(
+    VkQueue queue, VkSemaphore signal, VkSemaphore waitSem,
+    uint64_t waitValue, std::mutex* /*queueLock*/)
+{
+    TimelineWaits waits;
+    waits.add(waitSem, waitValue);
+    return submitWithTimelineWaits(queue, signal, waits);
+}
+
+bool GpuWorkSubmission::submitWithTimelineWaits(
+    VkQueue queue, VkSemaphore signal, const TimelineWaits& waits)
+{
+    if (!waits.size()) return submit(queue, signal, nullptr);
     Slot& s = slot();
-    if (s.cmdBuffer == VK_NULL_HANDLE || s.fence == VK_NULL_HANDLE)
+    if (!s.cmdBuffer || !s.fence || vkResetFences(m_device, 1, &s.fence) != VK_SUCCESS)
         return false;
 
-    vkResetFences(m_device, 1, &s.fence);
-
-    // ── Signal: dedicated per-frame external semaphore (binary).
-    //    Same as the plain submit() overload — the compositor's
-    //    presenter waits on this semaphore.
-    VkSemaphore signalSemaphores[1]{};
-    uint32_t    signalCount = 0;
-    if (externalSemaphore != VK_NULL_HANDLE) {
-        signalSemaphores[0] = externalSemaphore;
-        signalCount = 1;
-    }
-
-    // ── Wait: producer timeline semaphore at `waitValue`.
-    //    Stage = COMPUTE_SHADER so the wait only blocks the compute
-    //    dispatch (the composite shader); fixed-function stages can
-    //    still queue up speculatively.
-    const bool wantWait = (waitSem != VK_NULL_HANDLE) && (waitValue != 0);
-    VkSemaphore          waitSems[1]   = { waitSem };
-    VkPipelineStageFlags waitStages[1] = { VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT };
-
-    VkTimelineSemaphoreSubmitInfo tlInfo{};
-    tlInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-    if (wantWait) {
-        tlInfo.waitSemaphoreValueCount = 1;
-        tlInfo.pWaitSemaphoreValues    = &waitValue;
-    }
-    // No timeline signal — the external signal semaphore is binary.
-
-    (void)queueLock;
-
+    const uint32_t count = static_cast<uint32_t>(waits.size());
+    std::vector<VkPipelineStageFlags> stages(count, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const uint64_t binaryValue = 0;
+    VkTimelineSemaphoreSubmitInfo timeline{};
+    timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    timeline.waitSemaphoreValueCount = count;
+    timeline.pWaitSemaphoreValues = waits.values.data();
+    timeline.signalSemaphoreValueCount = signal ? 1 : 0;
+    timeline.pSignalSemaphoreValues = signal ? &binaryValue : nullptr;
     rt::GpuSubmission sub{};
-    sub.cmd                  = s.cmdBuffer;
-    sub.queue                = kindForQueue(queue);
-    sub.signalSemaphores     = signalSemaphores;
-    sub.signalSemaphoreCount = signalCount;
-    sub.completionFence      = s.fence;
-    sub.tag                  = "GpuWorkSubmission::submitWithTimelineWait";
-    if (wantWait) {
-        sub.pNext              = &tlInfo;
-        sub.waitSemaphores     = waitSems;
-        sub.waitStages         = waitStages;
-        sub.waitSemaphoreCount = 1;
-    }
-
-    VkResult result = rt::GpuContext::get().scheduler().submit(sub);
-
+    sub.cmd = s.cmdBuffer;
+    sub.queue = kindForQueue(queue);
+    sub.pNext = &timeline;
+    sub.signalSemaphores = signal ? &signal : nullptr;
+    sub.signalSemaphoreCount = timeline.signalSemaphoreValueCount;
+    sub.waitSemaphores = waits.semaphores.data();
+    sub.waitStages = stages.data();
+    sub.waitSemaphoreCount = count;
+    sub.completionFence = s.fence;
+    sub.tag = "GpuWorkSubmission::submitWithTimelineWaits";
+    const auto result = rt::GpuContext::get().scheduler().submit(sub);
     if (result != VK_SUCCESS) {
-        spdlog::error("[GPU-SUBMIT] vkQueueSubmit (timeline wait) failed: "
-                      "VkResult={} slot={} submission={} waitValue={}",
-                      static_cast<int>(result), m_currentSlot,
-                      m_globalSubmissionIndex, waitValue);
+        spdlog::error("[GPU-SUBMIT] timeline waits failed VkResult={} slot={} waits={}",
+                      static_cast<int>(result), m_currentSlot, count);
         return false;
     }
-
     s.inFlight = true;
     s.submissionIndex = m_globalSubmissionIndex;
     advanceSlot();
@@ -386,7 +409,7 @@ bool GpuWorkSubmission::submit(VkQueue queue, VkSemaphore externalSemaphore,
     if (s.cmdBuffer == VK_NULL_HANDLE || s.fence == VK_NULL_HANDLE)
         return false;
 
-    vkResetFences(m_device, 1, &s.fence);
+    if (vkResetFences(m_device, 1, &s.fence) != VK_SUCCESS) return false;
 
     VkSubmitInfo submitInfo{};
     submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -458,6 +481,8 @@ bool GpuWorkSubmission::waitForCompletion(uint64_t timeoutNs)
     VkResult res = vkWaitForFences(m_device, 1, &s.fence, VK_TRUE, timeoutNs);
     if (res == VK_SUCCESS)
         s.inFlight = false;
+    else if (res == VK_ERROR_DEVICE_LOST)
+        GpuContext::get().signalDeviceLost();
     return res == VK_SUCCESS;
 }
 

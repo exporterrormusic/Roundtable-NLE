@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace rt::composite_detail {
@@ -54,12 +55,44 @@ struct LayerPasses
     uint32_t effectPassIdx{UINT32_MAX};
     uint32_t transitionPassIdx{UINT32_MAX};
     uint32_t transitionTargetSlot{UINT32_MAX};
+    /// Target of the incoming half when the clips' blend modes may differ.
+    uint32_t transitionSecondTargetSlot{UINT32_MAX};
 };
 
 /// Set the compositor transform (and motion-blur end transforms) that places
 /// `layer`'s srcW x srcH image in the outW x outH frame.
 void setLayerTransforms(CompositorLayer& compositorLayer, const LayerInfo& layer,
                         uint32_t srcW, uint32_t srcH, uint32_t outW, uint32_t outH);
+
+/// First layer of the echo group that ends at `end`; `end` itself for an
+/// ordinary layer.
+inline size_t echoGroupBegin(const std::vector<LayerInfo>& layers, size_t end)
+{
+    size_t begin = end;
+    if (layers[end].echoGroupEnd)
+        while (begin > 0 && layers[begin - 1].echoMember &&
+               !layers[begin - 1].echoGroupEnd &&
+               layers[begin - 1].clipId == layers[end].clipId)
+            --begin;
+    return begin;
+}
+
+/// The layer on the other side of layer `wi`'s transition (the last copy of
+/// an Echo clip), or SIZE_MAX.
+inline size_t transitionPeerLayer(const std::vector<LayerInfo>& layers, size_t wi)
+{
+    for (size_t i = 0; i < layers.size(); ++i)
+        if (i != wi && layers[i].clipId == layers[wi].wipePeerClipId &&
+            (!layers[i].echoMember || layers[i].echoGroupEnd))
+            return i;
+    return SIZE_MAX;
+}
+
+/// The blend mode a clip's finished picture is drawn with.
+inline int32_t clipBlendMode(const LayerInfo& layer)
+{
+    return layer.echoMember ? layer.groupBlendMode : layer.blendMode;
+}
 
 } // namespace rt::composite_detail
 
@@ -99,12 +132,20 @@ struct CompositeEngine::FrameRecording
 
     // ── Per-layer compositor state the passes update ────────────────────
     std::vector<rt::CompositorLayer> gpuLayers;
+    /// Incoming half of a transition whose clips blend differently; drawn
+    /// right after gpuLayers[i], onto the same backdrop.
+    std::vector<std::optional<rt::CompositorLayer>> transitionSecondHalves;
+    /// gpuLayers[i] is the finished picture of a whole echo group (its
+    /// transition's output), no longer one copy of it.
+    std::vector<bool> echoGroupFinished;
+    size_t echoGroupsFlattened{0};
     std::vector<VkDescriptorImageInfo> temporalPrimarySourceInfos;
     std::vector<VkDescriptorImageInfo> temporalSourceInfos;
     std::vector<std::vector<VkDescriptorImageInfo>> effectMaskInfos;
 
     // ── Outcome ─────────────────────────────────────────────────────────
     bool uploadOk{true};
+    bool passesOk{true};
     bool compOk{false};
     bool readbackOk{false};
     bool nv12ReadbackOk{false};   // the readback is NV12 (export), not BGRA

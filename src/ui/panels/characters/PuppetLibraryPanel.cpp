@@ -9,6 +9,7 @@
 
 #include "panels/characters/PuppetLibraryPanel.h"
 #include "panels/characters/PuppetLibrary.h"
+#include "LibraryFiles.h"
 #include "widgets/MediaDragTreeWidget.h"
 #include "timeline/PngPuppetClip.h"
 #include "Theme.h"
@@ -615,7 +616,8 @@ void PuppetLibraryPanel::buildEditableUI()
         QAction* c = menu.exec(m_charList->viewport()->mapToGlobal(pos));
         if (c == del) {
             if (QMessageBox::question(this, tr("Delete Character"),
-                    tr("Delete puppet \"%1\" and all its images?").arg(item->text()),
+                    tr("Move the puppet folder %1 and its images to %2/.recovery?")
+                        .arg(folder, puppetlib::puppetsRootDir()),
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes)
                 deleteCharacter(folder);
         } else if (c == ren) {
@@ -846,9 +848,9 @@ void PuppetLibraryPanel::onActionRowChanged()
 void PuppetLibraryPanel::createCharacter(const QString& name)
 {
     QString folder = puppetlib::sanitizeFolderName(name);
-    QStringList existing = puppetlib::listPuppetFolders();
     QString base = folder; int n = 2;
-    while (existing.contains(folder)) folder = base + QString::number(n++);
+    while (QFileInfo::exists(QDir(puppetlib::puppetsRootDir()).filePath(folder)))
+        folder = base + QString::number(n++);
 
     PuppetManifest m;
     m.folderName  = folder;
@@ -857,7 +859,10 @@ void PuppetLibraryPanel::createCharacter(const QString& name)
                                                   QStringLiteral("Idle"));
     m.variantOrder << key;
     m.variants.insert(key, PuppetVariant{});
-    if (!puppetlib::save(m)) return;
+    if (!puppetlib::save(m)) {
+        QMessageBox::warning(this, tr("Save failed"), tr("Could not create this puppet."));
+        return;
+    }
 
     m_curFolder = folder;
     m_curOutfit = QStringLiteral("Default");
@@ -875,7 +880,10 @@ void PuppetLibraryPanel::createOutfit(const QString& name)
     if (!m.variants.contains(key)) {
         m.variantOrder << key;
         m.variants.insert(key, PuppetVariant{});
-        if (!puppetlib::save(m)) return;
+        if (!puppetlib::save(m)) {
+            QMessageBox::warning(this, tr("Save failed"), tr("Could not create this outfit. Check its name."));
+            return;
+        }
     }
     m_curOutfit = name;
     m_curAction = QStringLiteral("Idle");
@@ -892,7 +900,10 @@ void PuppetLibraryPanel::createAction(const QString& name)
     if (!m.variants.contains(key)) {
         m.variantOrder << key;
         m.variants.insert(key, PuppetVariant{});
-        if (!puppetlib::save(m)) return;
+        if (!puppetlib::save(m)) {
+            QMessageBox::warning(this, tr("Save failed"), tr("Could not create this action. Check its name."));
+            return;
+        }
     }
     m_curAction = name;
     refreshActions();
@@ -903,7 +914,10 @@ void PuppetLibraryPanel::createAction(const QString& name)
 
 void PuppetLibraryPanel::deleteCharacter(const QString& folder)
 {
-    puppetlib::remove(folder);
+    if (!puppetlib::remove(folder)) {
+        QMessageBox::warning(this, tr("Delete failed"), tr("Could not move this puppet to recovery."));
+        return;
+    }
     if (folder == m_curFolder) { m_curFolder.clear(); m_curOutfit.clear(); m_curAction.clear(); }
     refreshCharacters();
     emit puppetsChanged();
@@ -922,18 +936,10 @@ void PuppetLibraryPanel::deleteOutfit(const QString& outfit)
     }
     if (keys.isEmpty()) return;
 
-    for (const QString& key : keys) {
-        QDir vdir(puppetlib::puppetsRootDir() + QStringLiteral("/") + m_curFolder +
-                  QStringLiteral("/") + key);
-        if (vdir.exists()) vdir.removeRecursively();
-        m.variants.remove(key);
-        m.variantOrder.removeAll(key);
+    if (!puppetlib::removeVariants(m_curFolder, keys)) {
+        QMessageBox::warning(this, tr("Delete failed"), tr("Could not remove this outfit."));
+        return;
     }
-
-    if (m.variantOrder.isEmpty())
-        puppetlib::remove(m_curFolder);
-    else
-        puppetlib::save(m);
 
     if (outfit == m_curOutfit) { m_curOutfit.clear(); m_curAction.clear(); }
     refreshCharacters();
@@ -947,7 +953,10 @@ void PuppetLibraryPanel::deleteAction(const QString& action)
     if (!puppetlib::load(m_curFolder, m)) return;
     const QString key = puppetlib::resolveVariantKey(m, m_curOutfit, action);
     if (key.isEmpty()) return;
-    puppetlib::removeVariant(m_curFolder, key);
+    if (!puppetlib::removeVariant(m_curFolder, key)) {
+        QMessageBox::warning(this, tr("Delete failed"), tr("Could not remove this action."));
+        return;
+    }
     if (action == m_curAction) m_curAction.clear();
     refreshCharacters();
     emit puppetsChanged();
@@ -959,7 +968,10 @@ void PuppetLibraryPanel::renameCharacter(const QString& folder, const QString& n
     if (!puppetlib::load(folder, m)) return;
     if (m.displayName == newName) return;
     m.displayName = newName;
-    puppetlib::save(m);
+    if (!puppetlib::save(m)) {
+        QMessageBox::warning(this, tr("Save failed"), tr("Could not rename this puppet."));
+        return;
+    }
     emit puppetsChanged();
 }
 
@@ -976,8 +988,6 @@ void PuppetLibraryPanel::renameOutfit(const QString& oldName, const QString& new
         const QString newKey = puppetlib::makeVariantKey(newName, a);
         puppetlib::renameVariantKey(m_curFolder, oldKey, newKey);
     }
-    // Drop the now-empty old outfit folder.
-    QDir(puppetlib::puppetsRootDir() + QStringLiteral("/") + m_curFolder).rmdir(oldName);
 
     if (m_curOutfit == oldName) m_curOutfit = newName;
     refreshCharacters();
@@ -1008,16 +1018,23 @@ void PuppetLibraryPanel::setFaceImage(int faceIndex, const QString& sourcePngPat
     const QString key = currentVariantKey();
     if (key.isEmpty() || sourcePngPath.isEmpty()) return;
 
-    const QString dest = puppetlib::importFaceImage(m_curFolder, key, faceIndex, sourcePngPath);
-    if (dest.isEmpty()) return;
-
     PuppetManifest m;
-    if (!puppetlib::load(m_curFolder, m)) return;
+    if (faceIndex < 0 || faceIndex >= puppetlib::kFaceCount || !puppetlib::load(m_curFolder, m)) return;
     auto it = m.variants.find(key);
-    if (it == m.variants.end())
-        it = m.variants.insert(key, PuppetVariant{});
-    it->faces[static_cast<size_t>(faceIndex)] = dest;
-    puppetlib::save(m);
+    if (it == m.variants.end()) return;
+    auto& face = it->faces[static_cast<size_t>(faceIndex)];
+    if (library::sameFile(face, sourcePngPath)) return;
+    const QString dest = puppetlib::importFaceImage(m_curFolder, key, faceIndex, sourcePngPath);
+    if (dest.isEmpty()) {
+        QMessageBox::warning(this, tr("Import failed"), tr("Could not verify or copy this face image."));
+        return;
+    }
+    face = dest;
+    if (!puppetlib::save(m)) {
+        QMessageBox::warning(this, tr("Save failed"),
+            tr("The previous puppet is unchanged. The selected image is at %1.").arg(dest));
+        return;
+    }
 
     // Full cascade refresh (preserves selection) so the Character/Outfit/Action
     // column thumbnails update too — they key off the resting face (index 0),

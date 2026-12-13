@@ -9,6 +9,8 @@
 #include "panels/timeline/DockBehavior.h"
 #include "panels/timeline/TimelineWorkspace.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
+#include <QSplitter>
 
 #include <QApplication>
 #include <QDockWidget>
@@ -33,75 +35,97 @@
 DockTabBarWatcher::DockTabBarWatcher(QMainWindow* host, QObject* parent)
     : QObject(parent), m_host(host)
 {
-    QCoreApplication::instance()->installEventFilter(this);
     connect(qApp, &QApplication::focusChanged, this,
             [this](QWidget*, QWidget* now) { updateFocusedPanel(now); });
-    if (m_host) {
-        for (auto* tabBar : m_host->findChildren<QTabBar*>())
-            watchTabBar(tabBar);
-    }
+    if (m_host) m_host->installEventFilter(this);
+    scanHosts();
 }
 
 void DockTabBarWatcher::setWorkspace(rt::TimelineWorkspace* ws)
 {
-    m_workspace = ws;
+    // The same dock widgets move between the main host and outer columns.
+    // Keep weak references so a focus event during teardown cannot walk
+    // through a partially destroyed TimelineWorkspace.
+    m_docks.clear();
+    if (ws)
+        for (auto* dock : ws->dockWidgets()) m_docks.append(dock);
     updateFocusedPanel(QApplication::focusWidget());
+}
+
+void DockTabBarWatcher::watchColumns(QSplitter* splitter)
+{
+    m_splitter = splitter;
+    if (splitter) splitter->installEventFilter(this);
+    scanHosts();
 }
 
 void DockTabBarWatcher::setDragFilter(QObject* df)
 {
     m_dragFilter = df;
-    if (!m_host || !m_dragFilter) return;
-    for (auto* tabBar : m_host->findChildren<QTabBar*>()) {
-        if (tabBar->property("roundtableDockTabBar").toBool())
-            tabBar->installEventFilter(m_dragFilter);
+    if (!df) return;
+    for (const auto& bar : m_bars)
+        if (bar) bar->installEventFilter(df);
+}
+
+void DockTabBarWatcher::scheduleScan()
+{
+    if (m_scanPending) return;
+    m_scanPending = true;
+    QTimer::singleShot(0, this, [this] {
+        m_scanPending = false;
+        scanHosts();
+    });
+}
+
+void DockTabBarWatcher::scanHosts()
+{
+    if (!m_host) return;
+    m_bars.removeIf([](const auto& bar) { return bar.isNull(); });
+    auto scan = [this](QMainWindow* window) {
+        if (!window) return;
+        if (window != m_host && !window->property("_rtWatchDockTabs").toBool()) {
+            window->setProperty("_rtWatchDockTabs", true);
+            window->installEventFilter(this);
+        }
+        for (auto* bar : window->findChildren<QTabBar*>(QString(), Qt::FindDirectChildrenOnly))
+            watchTabBar(bar);
+    };
+    scan(m_host);
+    if (m_splitter) {
+        for (int i = 0; i < m_splitter->count(); ++i) {
+            auto* column = qobject_cast<QMainWindow*>(m_splitter->widget(i));
+            if (column != m_host) scan(column);
+        }
     }
 }
 
 void DockTabBarWatcher::watchTabBar(QTabBar* tabBar)
 {
     if (!isDockTabBar(tabBar)) return;
+    if (!m_bars.contains(tabBar)) {
+        m_bars.append(tabBar);
+        tabBar->installEventFilter(this);
+        setupTabBar(tabBar);
+    }
     forceSettings(tabBar);
-    tabBar->installEventFilter(this);
-    setupTabBar(tabBar);
     refreshTabBarState(tabBar);
 }
 
 bool DockTabBarWatcher::eventFilter(QObject* watched, QEvent* event)
 {
-    if (event->type() == QEvent::ChildAdded
-        && qobject_cast<QMainWindow*>(watched)) {
-        auto* ce = static_cast<QChildEvent*>(event);
-        if (auto* tabBar = qobject_cast<QTabBar*>(ce->child())) {
-            watchTabBar(tabBar);
-            QPointer<QTabBar> pendingTabBar(tabBar);
-            QTimer::singleShot(0, this, [this, pendingTabBar]() {
-                if (pendingTabBar) watchTabBar(pendingTabBar);
-            });
-        }
+    if (watched == m_splitter || watched == m_host || qobject_cast<QMainWindow*>(watched)) {
+        // Qt creates and recycles its bars while rebuilding the dock tree.
+        // Wait until construction and layout are finished before inspecting it.
+        if (event->type() == QEvent::ChildAdded || event->type() == QEvent::Show ||
+            event->type() == QEvent::LayoutRequest)
+            scheduleScan();
+        return false;
     }
-    if (watched == m_host
-        && (event->type() == QEvent::LayoutRequest
-            || event->type() == QEvent::Show)) {
-        // restoreState() can reparent an existing, initially-empty QTabBar
-        // without delivering another ChildAdded event. Rescan after layout
-        // changes so saved and custom workspaces receive the same chrome.
-        QPointer<QMainWindow> host(m_host);
-        QTimer::singleShot(0, this, [this, host]() {
-            if (!host) return;
-            for (auto* tabBar : host->findChildren<QTabBar*>())
-                watchTabBar(tabBar);
-        });
-    }
-    if (auto* tabBar = qobject_cast<QTabBar*>(watched)) {
+    if (auto* tabBar = qobject_cast<QTabBar*>(watched); isDockTabBar(tabBar)) {
         switch (event->type()) {
-        case QEvent::Paint:
-        case QEvent::LayoutRequest:
         case QEvent::Show:
-        case QEvent::Resize:
         case QEvent::StyleChange:
-            forceSettings(tabBar);
-            refreshTabBarState(tabBar);
+            scheduleScan();
             break;
         case QEvent::MouseButtonPress: {
             auto* me = static_cast<QMouseEvent*>(event);
@@ -129,33 +153,11 @@ bool DockTabBarWatcher::eventFilter(QObject* watched, QEvent* event)
 void DockTabBarWatcher::showTabContextMenu(QTabBar* tabBar, int tabIdx,
                                             const QPoint& globalPos)
 {
-    QString tabTitle = tabBar->tabText(tabIdx);
-    QDockWidget* foundDock = nullptr;
-    if (m_workspace)
-        foundDock = m_workspace->dockForPanel(tabTitle);
-    if (!foundDock) {
-        auto* mw = qobject_cast<QMainWindow*>(tabBar->window());
-        if (!mw) mw = m_host;
-        if (mw) {
-            for (auto* d : mw->findChildren<QDockWidget*>()) {
-                if (d->windowTitle() == tabTitle) {
-                    foundDock = d;
-                    break;
-                }
-            }
-        }
-    }
+    QPointer<QDockWidget> dock = dockForTab(tabBar, tabIdx);
+    if (!dock) return;
     QMenu menu(tabBar);
-    QPointer<QDockWidget> dock = foundDock;
-    QPointer<QTabBar> tb = tabBar;
-    menu.addAction(QObject::tr("Close Tab"), [dock, tb, tabIdx]() {
-        if (dock) {
-            dock->close();
-        } else if (tb) {
-            // Non-dock tab bar (e.g. ProjectBin) — emit the standard
-            // tabCloseRequested signal so the owning widget handles it.
-            emit tb->tabCloseRequested(tabIdx);
-        }
+    menu.addAction(QObject::tr("Close Tab"), [dock]() {
+        if (dock) dock->close();
     });
     menu.exec(globalPos);
 }
@@ -164,12 +166,11 @@ void DockTabBarWatcher::forceSettings(QTabBar* tabBar)
 {
     if (m_configuring) return;
     m_configuring = true;
-    tabBar->setElideMode(Qt::ElideNone);
-    tabBar->setExpanding(false);
-    tabBar->setUsesScrollButtons(true);
-    tabBar->setMaximumWidth(QWIDGETSIZE_MAX);
-    tabBar->setMinimumWidth(0);
-    tabBar->setVisible(true);
+    // Visibility belongs to QMainWindow. In particular, a tab group with
+    // one remaining panel uses the standalone title, not a second header.
+    if (tabBar->elideMode() != Qt::ElideNone) tabBar->setElideMode(Qt::ElideNone);
+    if (tabBar->expanding()) tabBar->setExpanding(false);
+    if (!tabBar->usesScrollButtons()) tabBar->setUsesScrollButtons(true);
     m_configuring = false;
 }
 
@@ -179,7 +180,7 @@ void DockTabBarWatcher::setupTabBar(QTabBar* tabBar)
     if (tabBar->property("_rt_ctx_menu").toBool()) return;
     tabBar->setProperty("_rt_ctx_menu", true);
     tabBar->setProperty("roundtableDockTabBar", true);
-    tabBar->setFixedHeight(rt::Theme::metrics().panelHeaderHeight);
+    rt::WorkspaceTheme::styleDockTabs(tabBar, rt::WorkspaceTheme::enabled(tabBar));
     tabBar->setMovable(true);
     tabBar->setTabsClosable(false);
     if (m_dragFilter)
@@ -200,29 +201,20 @@ void DockTabBarWatcher::setupTabBar(QTabBar* tabBar)
 
 QList<QDockWidget*> DockTabBarWatcher::registeredDocks() const
 {
-    if (m_workspace)
-        return m_workspace->dockWidgets().values();
-    return m_host ? m_host->findChildren<QDockWidget*>() : QList<QDockWidget*>{};
+    if (m_docks.isEmpty())
+        return m_host ? m_host->findChildren<QDockWidget*>() : QList<QDockWidget*>{};
+    QList<QDockWidget*> docks;
+    for (const auto& dock : m_docks)
+        if (dock) docks.append(dock.data());
+    return docks;
 }
 
-bool DockTabBarWatcher::isDockTabBar(QTabBar* tabBar) const
+bool DockTabBarWatcher::isDockTabBar(QTabBar* bar) const
 {
-    if (!tabBar) return false;
-
-    // Qt creates a QMainWindow's dock tab bars as direct children of that
-    // QMainWindow.  Application-owned tabs live inside their panel widgets.
-    // Do not use documentMode here: the production main window deliberately
-    // enables it for dock tabs as well.
-    if (tabBar->parentWidget() == m_host)
-        return true;
-
-    // Reparented/floating dock groups are occasionally wrapped by Qt.  In
-    // that case, only accept a bar when every tab maps to a known dock.
-    if (tabBar->count() == 0) return false;
-    for (int index = 0; index < tabBar->count(); ++index) {
-        if (!dockForTab(tabBar, index)) return false;
-    }
-    return true;
+    if (!bar || !m_host) return false;
+    auto* owner = qobject_cast<QMainWindow*>(bar->parentWidget());
+    return owner && (owner == m_host ||
+        (m_splitter && owner->parentWidget() == m_splitter && m_splitter->indexOf(owner) >= 0));
 }
 
 QDockWidget* DockTabBarWatcher::dockForTab(QTabBar* tabBar, int tabIdx) const
@@ -230,7 +222,7 @@ QDockWidget* DockTabBarWatcher::dockForTab(QTabBar* tabBar, int tabIdx) const
     if (!tabBar || tabIdx < 0 || tabIdx >= tabBar->count()) return nullptr;
     const QString title = tabBar->tabText(tabIdx);
     for (auto* dock : registeredDocks()) {
-        if (dock && dock->windowTitle() == title)
+        if (dock && dock->parentWidget() == tabBar->parentWidget() && dock->windowTitle() == title)
             return dock;
     }
     return nullptr;
@@ -270,17 +262,9 @@ void DockTabBarWatcher::setActiveDock(QDockWidget* dock)
         }
     }
 
-    if (m_host) {
-        for (auto* tabBar : m_host->findChildren<QTabBar*>())
-            refreshTabBarState(tabBar);
-    }
-    // Edge-column and floating tab groups can be reparented outside m_host.
-    for (auto* window : QApplication::topLevelWidgets()) {
-        for (auto* tabBar : window->findChildren<QTabBar*>()) {
-            if (tabBar->property("roundtableDockTabBar").toBool())
-                refreshTabBarState(tabBar);
-        }
-    }
+    const auto bars = m_bars;
+    for (const auto& bar : bars)
+        if (bar) refreshTabBarState(bar);
 }
 
 void DockTabBarWatcher::refreshTabBarState(QTabBar* tabBar)
@@ -289,6 +273,9 @@ void DockTabBarWatcher::refreshTabBarState(QTabBar* tabBar)
     const bool active = dockForTab(tabBar, tabBar->currentIndex()) == m_activeDock;
     if (tabBar->property("panelBarActive").toBool() == active) return;
     tabBar->setProperty("panelBarActive", active);
+    // The compact workspace uses an independent outline. Its selected
+    // tabs look identical across focus changes, so avoid relayout on hover.
+    if (rt::WorkspaceTheme::enabled(tabBar)) return;
     tabBar->style()->unpolish(tabBar);
     tabBar->style()->polish(tabBar);
     tabBar->update();

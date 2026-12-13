@@ -8,6 +8,7 @@
 
 #include "CompositeService.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 #include "command/CommandStack.h"
 #include "command/commands/MarkerCommands.h"
 #include "panels/monitors/ProgramMonitor.h"
@@ -19,6 +20,7 @@
 #include "timeline/Timeline.h"
 #include "widgets/ToolButton.h"
 #include "widgets/ToolGroupButton.h"
+#include "widgets/VUMeter.h"
 
 #include <QAction>
 #include <QDockWidget>
@@ -27,6 +29,8 @@
 #include <QLabel>
 #include <QMainWindow>
 #include <QMenu>
+#include <QPainter>
+#include <QPainterPath>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSlider>
@@ -36,6 +40,143 @@
 #include <memory>
 
 namespace rt {
+
+namespace {
+
+// The standard toolbar uses the original text and platform glyphs. In the
+// optional layout, paint consistent outline icons at the widget's device scale.
+class TimelineToolbarButton final : public QToolButton
+{
+public:
+    enum Glyph { Nest, Snap, Link, Marker, Captions };
+    explicit TimelineToolbarButton(Glyph glyph) : m_glyph(glyph) {}
+
+protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        if (!WorkspaceTheme::enabled(this)) {
+            QToolButton::paintEvent(event);
+            return;
+        }
+        const auto& c = WorkspaceTheme::colors(true);
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        if (!isEnabled()) p.setOpacity(0.45);
+        p.setPen(hasFocus() ? QPen(c.dockTitleActive) : QPen(Qt::NoPen));
+        p.setBrush(isDown() ? c.border : isChecked() ? c.highlight :
+                   underMouse() ? c.surface2 : QColor(Qt::transparent));
+        p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 3, 3);
+        p.translate(QRectF(rect()).center());
+        const auto ink = isChecked() ? QColor::fromRgb(0xdedede)
+                       : underMouse() ? c.textBright : QColor::fromRgb(0xb0b0b0);
+        p.setPen(QPen(ink, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        switch (m_glyph) {
+        case Nest: {
+            QPainterPath back;
+            back.moveTo(-3, -3);
+            back.lineTo(-3, -6);
+            back.lineTo(6, -6);
+            back.lineTo(6, 3);
+            back.lineTo(3, 3);
+            p.drawPath(back);
+            p.drawRect(QRectF(-6, -3, 9, 9));
+            break;
+        }
+        case Snap: {
+            p.setPen(QPen(ink, 3.5));
+            QPainterPath magnet;
+            magnet.moveTo(-5, 4);
+            magnet.lineTo(-5, -1);
+            magnet.cubicTo(-5, -8, 5, -8, 5, -1);
+            magnet.lineTo(5, 4);
+            p.drawPath(magnet);
+            p.setPen(QPen(ink, 3.5));
+            p.drawLine(QPointF(-5, 4), QPointF(-5, 6));
+            p.drawLine(QPointF(5, 4), QPointF(5, 6));
+            break;
+        }
+        case Link:
+            p.rotate(-45);
+            p.drawRoundedRect(QRectF(-8, -3, 9, 6), 3, 3);
+            p.drawRoundedRect(QRectF(-1, -3, 9, 6), 3, 3);
+            p.drawLine(QPointF(-3, 0), QPointF(3, 0));
+            break;
+        case Marker:
+            p.drawPolygon(QPolygonF{{-4, -6}, {4, -6}, {4, 2}, {0, 7}, {-4, 2}});
+            break;
+        case Captions: {
+            QFont caption(QStringLiteral("Segoe UI"));
+            caption.setPixelSize(12);
+            caption.setWeight(QFont::Bold);
+            p.setFont(caption);
+            p.drawText(QRect(-13, -10, 26, 20), Qt::AlignCenter, text());
+            break;
+        }
+        }
+    }
+
+private:
+    Glyph m_glyph;
+};
+
+void setTimelineStyle(QWidget* widget, bool dual, const QString& rules)
+{
+    constexpr auto previous = "_rtTimelineStandardStyle";
+    const auto saved = widget->property(previous);
+    if (dual) {
+        if (!saved.isValid()) widget->setProperty(previous, widget->styleSheet());
+        widget->setStyleSheet(rules);
+    } else if (saved.isValid()) {
+        widget->setStyleSheet(saved.toString());
+        widget->setProperty(previous, QVariant());
+    }
+}
+
+} // namespace
+
+void TimelineWorkspace::refreshTimelineAppearance()
+{
+    if (!m_timelineTimecode || !m_timelinePanel) return;
+    const bool dual = WorkspaceTheme::enabled(this);
+    auto* toolbar = m_timelineTimecode->parentWidget();
+    toolbar->setFixedHeight(dual ? 34 : 30);
+    toolbar->layout()->setContentsMargins(dual ? 10 : 6, 0, dual ? 10 : 6, 0);
+    setTimelineStyle(toolbar, dual, QStringLiteral(
+        "QWidget#timelineToolbar { background: #1e1e1e; border-bottom: 1px solid #303030; }"));
+    m_timelineTimecode->setFixedSize(dual ? QSize(140, 26) : QSize(100, 22));
+    m_timelineTimecode->setAlignment(dual ? Qt::AlignLeft | Qt::AlignVCenter : Qt::AlignCenter);
+    setTimelineStyle(m_timelineTimecode, dual, QStringLiteral(
+        "QLabel { font-family: 'Consolas', monospace; font-size: 16px; font-weight: 400;"
+        " color: #52a8ff; background: transparent; border: none; padding: 0; }"));
+    for (auto* button : toolbar->findChildren<QToolButton*>()) button->update();
+    if (auto* tools = dockForPanel(QStringLiteral("Tools"))) {
+        auto* column = tools->widget();
+        setTimelineStyle(column, dual, QStringLiteral("QWidget { background: #1e1e1e; }"));
+        // Nine 32px tools + 4px inset + the title fit in a 320px dock.
+        // Collapse the fixed spacers on either side of each separator,
+        // preserving the expanding stretch below the mask tool group.
+        auto* layout = column->layout();
+        layout->setContentsMargins(4, dual ? 4 : 6, 4, 0);
+        for (int i = 0; i < layout->count(); ++i) {
+            auto* gap = layout->itemAt(i)->spacerItem();
+            if (gap && gap->sizePolicy().verticalPolicy() == QSizePolicy::Fixed)
+                gap->changeSize(0, dual ? 0 : 3, QSizePolicy::Minimum, QSizePolicy::Fixed);
+        }
+        for (auto* separator : column->findChildren<QFrame*>(QString(), Qt::FindDirectChildrenOnly))
+            separator->setVisible(!dual);
+        for (auto* button : m_toolButtons) {
+            if (!button) continue;
+            button->setFixedHeight(dual ? 32 : 34);
+            button->update();
+        }
+        layout->invalidate();
+        column->updateGeometry();
+        tools->updateGeometry();
+    }
+    m_timelinePanel->refreshTimelineAppearance();
+    if (m_timelineVUMeter) m_timelineVUMeter->update();
+}
 
 void TimelineWorkspace::createCentralWidget()
 {
@@ -239,14 +380,14 @@ QWidget* TimelineWorkspace::createTimelineToolbar()
         .arg(Theme::hex(tc.accent))
         .arg(Theme::hex(tc.accentSubtle));
 
-    auto* btnNest = new QToolButton;
+    auto* btnNest = new TimelineToolbarButton(TimelineToolbarButton::Nest);
     btnNest->setText(QStringLiteral("\u29C9"));
     btnNest->setToolTip(tr("Insert or overwrite sequences as nests or individual clips"));
     btnNest->setCheckable(true);
     btnNest->setStyleSheet(tbIconStyle);
     toolbarLayout->addWidget(btnNest);
 
-    auto* btnSnap = new QToolButton;
+    auto* btnSnap = new TimelineToolbarButton(TimelineToolbarButton::Snap);
     btnSnap->setText(QStringLiteral("\U0001F9F2"));
     btnSnap->setToolTip(tr("Snap in Timeline (N)"));
     btnSnap->setCheckable(true);
@@ -254,7 +395,7 @@ QWidget* TimelineWorkspace::createTimelineToolbar()
     btnSnap->setStyleSheet(tbIconStyle);
     toolbarLayout->addWidget(btnSnap);
 
-    auto* btnLinked = new QToolButton;
+    auto* btnLinked = new TimelineToolbarButton(TimelineToolbarButton::Link);
     btnLinked->setText(QStringLiteral("\U0001F517"));
     btnLinked->setToolTip(tr("Linked Selection"));
     btnLinked->setCheckable(true);
@@ -262,13 +403,13 @@ QWidget* TimelineWorkspace::createTimelineToolbar()
     btnLinked->setStyleSheet(tbIconStyle);
     toolbarLayout->addWidget(btnLinked);
 
-    auto* btnMarker = new QToolButton;
+    auto* btnMarker = new TimelineToolbarButton(TimelineToolbarButton::Marker);
     btnMarker->setText(QStringLiteral("\u2666"));
     btnMarker->setToolTip(tr("Add Marker (M)"));
     btnMarker->setStyleSheet(tbIconStyle);
     toolbarLayout->addWidget(btnMarker);
 
-    auto* btnCC = new QToolButton;
+    auto* btnCC = new TimelineToolbarButton(TimelineToolbarButton::Captions);
     btnCC->setText(QStringLiteral("CC"));
     btnCC->setToolTip(tr("Caption Track Options"));
     btnCC->setStyleSheet(QStringLiteral(

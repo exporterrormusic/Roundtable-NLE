@@ -98,10 +98,10 @@ void SegmentRenderCache::put(int64_t tick, ResolutionTier tier,
     {
         std::lock_guard lk(m_mtx);
         insertMemory_locked(key, configHash, frame);
+        if (m_diskEnabled)
+            enqueueDiskWrite(DiskKey{tick, static_cast<uint8_t>(tier), configHash},
+                             std::move(frame));
     }
-    if (m_diskEnabled)
-        enqueueDiskWrite(DiskKey{tick, static_cast<uint8_t>(tier), configHash},
-                         std::move(frame));
 }
 
 std::shared_ptr<CachedFrame> SegmentRenderCache::get(int64_t tick,
@@ -109,6 +109,8 @@ std::shared_ptr<CachedFrame> SegmentRenderCache::get(int64_t tick,
                                                      uint64_t configHash)
 {
     const Key key{tick, static_cast<uint8_t>(tier)};
+    uint64_t generation;
+    const DiskKey dk{tick, key.tier, configHash};
     {
         std::lock_guard lk(m_mtx);
         auto it = m_entries.find(key);
@@ -119,32 +121,18 @@ std::shared_ptr<CachedFrame> SegmentRenderCache::get(int64_t tick,
             }
             dropEntry_locked(it);   // stale memory entry — fall through to disk
         }
-        if (!m_diskEnabled) return nullptr;
-        if (m_diskIndex.find(DiskKey{tick, static_cast<uint8_t>(tier), configHash})
-                == m_diskIndex.end())
-            return nullptr;
+        if (!m_diskEnabled || !m_diskIndex.contains(dk)) return nullptr;
+        generation = m_generation;
     }
-
-    // In-memory miss but present on disk — read it (IO outside the lock) and
-    // promote into memory so subsequent hits are fast.
-    const DiskKey dk{tick, static_cast<uint8_t>(tier), configHash};
     auto frame = readFrameFromDisk(diskPathFor(dk), dk);
-
     std::lock_guard lk(m_mtx);
+    if (generation != m_generation || !m_diskIndex.contains(dk)) return {};
     if (!frame) {
-        if (m_diskIndex.erase(dk) != 0) {
-            const Key candidateKey{dk.tick, dk.tier};
-            auto countIt = m_diskCandidateCounts.find(candidateKey);
-            if (countIt != m_diskCandidateCounts.end()) {
-                if (countIt->second <= 1)
-                    m_diskCandidateCounts.erase(countIt);
-                else
-                    --countIt->second;
-            }
-        }
-        return nullptr;
+        eraseDiskLocked(dk, true);
+        return {};
     }
-    insertMemory_locked(key, configHash, frame);
+    // Do not replace a newer in-memory result that arrived during the read.
+    if (!m_entries.contains(key)) insertMemory_locked(key, configHash, frame);
     return frame;
 }
 
@@ -156,9 +144,7 @@ bool SegmentRenderCache::hasFresh(int64_t tick, ResolutionTier tier,
     auto it = m_entries.find(key);
     if (it != m_entries.end() && it->second.configHash == configHash)
         return true;
-    return m_diskEnabled
-        && m_diskIndex.find(DiskKey{tick, static_cast<uint8_t>(tier), configHash})
-               != m_diskIndex.end();
+    return m_diskEnabled && m_diskIndex.contains({tick, key.tier, configHash});
 }
 
 bool SegmentRenderCache::hasCandidate(int64_t tick, ResolutionTier tier) const
@@ -173,6 +159,7 @@ void SegmentRenderCache::clear()
 {
     // In-memory only: disk entries persist intentionally (that's the point).
     std::lock_guard lk(m_mtx);
+    ++m_generation;
     m_entries.clear();
     m_lru.clear();
     m_curBytes = 0;
@@ -181,6 +168,7 @@ void SegmentRenderCache::clear()
 void SegmentRenderCache::invalidateRange(int64_t fromTick, int64_t toTick)
 {
     std::lock_guard lk(m_mtx);
+    ++m_generation;
     for (auto it = m_entries.begin(); it != m_entries.end(); ) {
         if (it->first.tick >= fromTick && it->first.tick <= toTick) {
             const auto cur = it++;
@@ -222,19 +210,16 @@ void SegmentRenderCache::enableDiskCache(const std::filesystem::path& dir,
                      rt::pathToUtf8(dir), ec.message());
         return;
     }
-    {
-        std::lock_guard lk(m_mtx);
-        m_diskDir     = dir;
-        m_diskBudget  = budgetBytes;
-        m_diskEnabled = true;
-    }
-    scanDiskCache();
-    if (!m_writerStarted.exchange(true))
+    std::call_once(m_diskInit, [&] {
+        m_diskDir = dir;
+        m_diskBudget = budgetBytes;
+        scanDiskCache();
+        enforceDiskBudget();
+        std::lock_guard lock(m_mtx);
         m_writer.start("SegmentRenderCache writer",
                        [this](std::stop_token stop) { diskWriterLoop(stop); });
-
-    spdlog::info("SegmentRenderCache: disk cache '{}' ({} MB), {} existing frame(s)",
-                 rt::pathToUtf8(dir), budgetBytes / (1024 * 1024), m_diskIndex.size());
+        m_diskEnabled = true;
+    });
 }
 
 std::filesystem::path SegmentRenderCache::diskPathFor(const DiskKey& k) const
@@ -273,6 +258,7 @@ bool SegmentRenderCache::parseDiskName(const std::string& filename, DiskKey& out
     if (std::from_chars(p, sep1, tier).ec != std::errc{}) return false;
     if (std::from_chars(sep1 + 1, sep2, tick).ec != std::errc{}) return false;
     if (std::from_chars(sep2 + 1, end, hash, 16).ec != std::errc{}) return false;
+    if (tier > static_cast<unsigned>(ResolutionTier::Quarter)) return false;
 
     out.tier       = static_cast<uint8_t>(tier);
     out.tick       = tick;
@@ -306,6 +292,7 @@ bool SegmentRenderCache::writeFrameToDisk(const std::filesystem::path& path,
     writePod(os, sz);
     os.write(reinterpret_cast<const char*>(frame.pixels.data()),
              static_cast<std::streamsize>(sz));
+    os.close();
     return static_cast<bool>(os);
 }
 
@@ -328,7 +315,8 @@ std::shared_ptr<CachedFrame> SegmentRenderCache::readFrameFromDisk(
     // Defensive: the file must describe exactly the key we asked for, and a
     // sane pixel count (guards against a truncated/corrupt or colliding file).
     if (tick != k.tick || tier != k.tier || hash != k.configHash) return nullptr;
-    if (sz == 0 || sz > static_cast<uint64_t>(width) * height * 4 * 2) return nullptr;
+    if ((flags & ~3u) || !frame_disk::validLayout(width, height, stride, sz)
+        || !frame_disk::completePayload(is, sz)) return {};
 
     auto frame = std::make_shared<CachedFrame>();
     frame->width              = width;
@@ -347,49 +335,46 @@ std::shared_ptr<CachedFrame> SegmentRenderCache::readFrameFromDisk(
 void SegmentRenderCache::enqueueDiskWrite(const DiskKey& k,
                                           std::shared_ptr<CachedFrame> frame)
 {
-    if (!frame) return;
-    {
-        std::lock_guard lk(m_mtx);
-        if (m_diskIndex.find(k) != m_diskIndex.end()) return;  // already persisted
+    // Called under m_mtx. Keep demand reads independent of file writes.
+    const auto bytes = frame->pixels.size();
+    if (m_diskIndex.contains(k) || bytes > m_diskBudget
+        || !frame_disk::validLayout(frame->width, frame->height,
+                                    frame->stride ? frame->stride : frame->width * 4, bytes))
+        return;
+    for (const auto& item : m_writeQueue)
+        if (item.key == k) return;
+    while (m_writeQueue.size() >= kMaxWriteQueue || m_queuedBytes + bytes > frame_disk::maxQueueBytes) {
+        m_queuedBytes -= m_writeQueue.front().frame->pixels.size();
+        m_writeQueue.pop_front();
     }
-    std::lock_guard wl(m_writerMtx);
-    // Bound pinned RAM: drop the oldest queued write under sustained pressure
-    // (it'll just be re-rendered on demand, like Premiere's media cache).
-    while (m_writeQueue.size() >= kMaxWriteQueue) m_writeQueue.pop_front();
-    m_writeQueue.push_back(PendingWrite{k, std::move(frame)});
+    m_queuedBytes += bytes;
+    m_writeQueue.push_back({k, std::move(frame)});
     m_writerCv.notify_one();
 }
 
 void SegmentRenderCache::diskWriterLoop(std::stop_token stop)
 {
-    // After a stop the wait returns at once, so the queue is drained first.
-    while (true) {
-        PendingWrite job;
-        {
-            std::unique_lock wl(m_writerMtx);
-            m_writerCv.wait(wl, stop, [this] { return !m_writeQueue.empty(); });
-            if (m_writeQueue.empty()) return;   // stopped, everything written
-            job = std::move(m_writeQueue.front());
-            m_writeQueue.pop_front();
-        }
-        if (!job.frame) continue;
+    // Drain the bounded queue at shutdown so completed renders persist.
+    for (;;) {
+        std::unique_lock lock(m_mtx);
+        m_writerCv.wait(lock, stop, [this] { return !m_writeQueue.empty(); });
+        if (m_writeQueue.empty()) return;
+        auto job = std::move(m_writeQueue.front());
+        m_writeQueue.pop_front();
+        m_queuedBytes -= job.frame->pixels.size();
+        if (m_diskIndex.contains(job.key)) continue;
+        lock.unlock();
 
         const auto path = diskPathFor(job.key);
-        if (!writeFrameToDisk(path, job.key, *job.frame)) {
-            spdlog::debug("SegmentRenderCache: disk write failed for {}",
-                          rt::pathToUtf8(path));
-            continue;
-        }
+        frame_disk::StagedFrame staged(path);
+        if (!writeFrameToDisk(staged.path(), job.key, *job.frame)) continue;
         std::error_code ec;
-        const auto fsz = std::filesystem::file_size(path, ec);
-        {
-            std::lock_guard lk(m_mtx);
-            if (m_diskIndex.insert(job.key).second) {
-                const Key key{job.key.tick, job.key.tier};
-                ++m_diskCandidateCounts[key];
-            }
-        }
-        if (!ec) m_diskUsed.fetch_add(static_cast<size_t>(fsz));
+        const auto size = std::filesystem::file_size(staged.path(), ec);
+        if (ec || !staged.commit(path)) continue;
+        lock.lock();
+        if (m_diskIndex.insert(job.key, static_cast<size_t>(size)))
+            ++m_diskCandidateCounts[{job.key.tick, job.key.tier}];
+        lock.unlock();
         enforceDiskBudget();
     }
 }
@@ -397,67 +382,50 @@ void SegmentRenderCache::diskWriterLoop(std::stop_token stop)
 void SegmentRenderCache::scanDiskCache()
 {
     std::error_code ec;
-    size_t used = 0;
-    std::lock_guard lk(m_mtx);
-    m_diskIndex.clear();
-    m_diskCandidateCounts.clear();
+    decltype(m_diskIndex) index;
+    decltype(m_diskCandidateCounts) counts;
     for (std::filesystem::directory_iterator it(m_diskDir, ec), end;
          it != end && !ec; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
-        if (it->path().extension() != ".rtsc") continue;
+        std::error_code err;
+        if (!it->is_regular_file(err) || err || it->is_symlink(err) || err) continue;
         DiskKey k;
-        if (!parseDiskName(pathToUtf8(it->path().filename()), k)) continue;
-        if (m_diskIndex.insert(k).second) {
-            const Key key{k.tick, k.tier};
-            ++m_diskCandidateCounts[key];
-        }
-        std::error_code sec;
-        used += static_cast<size_t>(it->file_size(sec));
+        if (!parseDiskName(pathToUtf8(it->path().filename()), k)
+            || it->path() != diskPathFor(k)) continue;
+        auto bytes = it->file_size(err);
+        if (err) continue;
+        auto mtime = it->last_write_time(err);
+        if (!err && index.insert(k, static_cast<size_t>(bytes), mtime))
+            ++counts[{k.tick, k.tier}];
     }
-    m_diskUsed.store(used);
+    std::lock_guard lock(m_mtx);
+    m_diskIndex = std::move(index);
+    m_diskCandidateCounts = std::move(counts);
+}
+
+void SegmentRenderCache::eraseDiskLocked(const DiskKey& k, bool invalid)
+{
+    const bool readable = m_diskIndex.contains(k);
+    if (invalid) m_diskIndex.invalidate(k);
+    else m_diskIndex.erase(k);
+    if (!readable) return;
+    auto it = m_diskCandidateCounts.find({k.tick, k.tier});
+    if (it != m_diskCandidateCounts.end() && --it->second == 0)
+        m_diskCandidateCounts.erase(it);
 }
 
 void SegmentRenderCache::enforceDiskBudget()
 {
-    if (m_diskUsed.load() <= m_diskBudget) return;
-
-    struct E { std::filesystem::path path; DiskKey key; uintmax_t size;
-               std::filesystem::file_time_type mtime; };
-    std::vector<E> files;
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(m_diskDir, ec), end;
-         it != end && !ec; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
-        if (it->path().extension() != ".rtsc") continue;
-        DiskKey k;
-        if (!parseDiskName(pathToUtf8(it->path().filename()), k)) continue;
-        std::error_code sec, tec;
-        files.push_back({it->path(), k, it->file_size(sec),
-                         std::filesystem::last_write_time(it->path(), tec)});
+    std::unique_lock lock(m_mtx);
+    const auto victims = m_diskIndex.oldestOverBudget(m_diskBudget);
+    lock.unlock();
+    for (const auto& k : victims) {
+        std::error_code ec;
+        std::filesystem::remove(diskPathFor(k), ec);
+        if (ec) continue;
+        std::lock_guard lk(m_mtx);
+        eraseDiskLocked(k);
+        if (m_diskIndex.bytes() <= m_diskBudget - m_diskBudget / 10) break;
     }
-    std::sort(files.begin(), files.end(),
-              [](const E& a, const E& b) { return a.mtime < b.mtime; });  // oldest first
-
-    size_t used = m_diskUsed.load();
-    for (const auto& f : files) {
-        if (used <= m_diskBudget) break;
-        std::error_code rec;
-        if (std::filesystem::remove(f.path, rec)) {
-            used -= std::min<size_t>(used, static_cast<size_t>(f.size));
-            std::lock_guard lk(m_mtx);
-            if (m_diskIndex.erase(f.key) != 0) {
-                const Key key{f.key.tick, f.key.tier};
-                auto countIt = m_diskCandidateCounts.find(key);
-                if (countIt != m_diskCandidateCounts.end()) {
-                    if (countIt->second <= 1)
-                        m_diskCandidateCounts.erase(countIt);
-                    else
-                        --countIt->second;
-                }
-            }
-        }
-    }
-    m_diskUsed.store(used);
 }
 
 } // namespace rt

@@ -6,12 +6,14 @@
  */
 
 #include "panels/project/ProjectBin.h"
+#include <QSignalBlocker>
 #include "PathUtils.h"
 #include "panels/project/ProjectBinInternal.h"
 #include "widgets/MediaDragTreeWidget.h"
 #include "widgets/ThumbnailGrid.h"
 #include "playback/MediaSourceService.h"
 
+#include <QHash>
 #include <QTreeWidgetItem>
 
 #include <algorithm>
@@ -114,6 +116,7 @@ std::vector<std::filesystem::path> ProjectBin::filesOfType(MediaType type) const
 std::vector<BinFolderState> ProjectBin::binFolderState() const
 {
     std::vector<BinFolderState> folders;
+    QHash<QString, int> pathCounts;
     std::function<void(QTreeWidgetItem*, const QString&)> visitBin =
         [&](QTreeWidgetItem* item, const QString& path) {
             BinFolderState folder;
@@ -128,15 +131,10 @@ std::vector<BinFolderState> ProjectBin::binFolderState() const
                     childPath += child->text(0);
                     visitBin(child, childPath);
                 } else {
-                    // Prefer the file path over the per-instance "@<id>" key:
-                    // the path round-trips through syncListView (which writes
-                    // it back to Qt::UserRole), so reparentByKey()'s
-                    // pathKey-fallback matches it on any rebuild. Without
-                    // this, undo of an Explorer import (and any
-                    // applyBinSnapshot-based undo) flattened every bin to
-                    // root back when snapshots re-imported with fresh ids.
+                    // Both project and undo restores preserve per-instance IDs.
+                    // Keep the legacy path for unambiguous media and text for sequences.
                     QString k = child->data(0, Qt::UserRole).toString();
-                    if (k.isEmpty()) k = projectBinItemKey(child);
+                    if (k.isEmpty() || pathCounts.value(k) > 1) k = projectBinItemKey(child);
                     folder.childKeys.push_back(k.toStdString());
                 }
             }
@@ -147,6 +145,14 @@ std::vector<BinFolderState> ProjectBin::binFolderState() const
     for (int i = 0; i < m_listWidget->topLevelItemCount(); ++i) {
         auto* item = m_listWidget->topLevelItem(i);
         if (!item->data(0, Qt::UserRole + 2).toBool()) continue;
+        // Only projects with folders need this index. Count the entire bin
+        // once, including duplicates hidden by filters or a sub-bin tab.
+        if (folders.empty() && m_grid) {
+            for (const auto& entry : m_grid->items()) {
+                if (!entry.isFolder && !entry.filePath.empty())
+                    ++pathCounts[QString::fromStdString(pathToUtf8(entry.filePath))];
+            }
+        }
         visitBin(item, item->text(0));
     }
 
@@ -156,6 +162,7 @@ std::vector<BinFolderState> ProjectBin::binFolderState() const
 void ProjectBin::restoreBinFolders(const std::vector<BinFolderState>& folders)
 {
     if (folders.empty()) return;
+    const QSignalBlocker restoring(m_listWidget);
 
     // Helper to find and reparent an item by key from top-level items.
     // Matches the saved key against the candidate's "@<id>" key (new

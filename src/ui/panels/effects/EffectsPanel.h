@@ -18,6 +18,7 @@
 #include <QTreeWidget>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QLabel>
 #include <QGroupBox>
@@ -42,6 +43,7 @@ class EffectsPanel : public QWidget
 public:
     explicit EffectsPanel(QWidget* parent = nullptr);
     ~EffectsPanel() override;
+    void setDualMonitorAppearance(bool active);
 
     // ── Clip binding ────────────────────────────────────────────────────
     void setClip(Clip* clip, Track* track);
@@ -95,6 +97,8 @@ private:
     QListWidget*  m_browserList{nullptr};
     QTreeWidget*  m_browserTree{nullptr};
     QLineEdit*    m_searchField{nullptr};
+    QWidget*      m_filterRow{nullptr};
+    QToolButton*  m_newBinButton{nullptr};
 
     // Stack
     QGroupBox*    m_stackGroup{nullptr};

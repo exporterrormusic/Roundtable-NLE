@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -146,8 +147,11 @@ struct ShowPipelineState
     [[nodiscard]] int renderFramesFor(const std::string& shotKey, double durationSec) const;
 
     void write(BinaryWriter& w) const;
-    /// Reads a block written by write(); unknown newer fields are skipped.
+    /// Read exactly one length-delimited block. Invalid or unsupported data
+    /// invalidates r and leaves both the live pipeline and the budget intact.
+    /// The one-argument form uses a standalone 256 MiB allocation budget.
     void read(BinaryReader& r);
+    [[nodiscard]] bool read(BinaryReader& r, size_t& remainingBudget);
 };
 
 /// Where the output frame sits after scaling the source and padding it by one

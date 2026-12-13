@@ -289,17 +289,17 @@ void AudioSync::attachGeneratedAudio(const QString& path,
     clip.confidence = scriptLineNumber >= 0 ? 1.0f : 0.0f;
     clip.scriptLineNumber = scriptLineNumber;
     clip.scriptSegment = segment.toStdString();
-    session().clips.push_back(std::move(clip));
+    editSession().clips.push_back(std::move(clip));
 
     if (std::find(session().audioPaths.begin(), session().audioPaths.end(), source) == session().audioPaths.end()) {
-        session().audioPaths.push_back(source);
+        editSession().audioPaths.push_back(source);
         addAudioFileListItem(path);
     }
-    if (session().audioPath.empty()) session().audioPath = source;
-    if (scriptLineNumber >= 0) session().lineAudioFile[scriptLineNumber] = source;
+    if (editSession().audioPath.empty()) editSession().audioPath = source;
+    if (scriptLineNumber >= 0) editSession().lineAudioFile[scriptLineNumber] = source;
 
-    session().audioImported = true;
-    if (scriptLineNumber >= 0) session().syncDone = true;
+    editSession().audioImported = true;
+    if (scriptLineNumber >= 0) editSession().syncDone = true;
     loadAudioSamples();
     populateClipList();
     populateLeftList();

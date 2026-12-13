@@ -4,6 +4,7 @@
 
 #include "panels/timeline/PlayheadLineWidget.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include <QPainter>
 
@@ -26,9 +27,11 @@ void PlayheadLineWidget::paintEvent(QPaintEvent* event)
     }
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    QColor phCol = rt::Theme::colors().playhead;
-    phCol.setAlpha(220);
-    p.setPen(QPen(phCol, 1.5));
+    const bool dual = rt::WorkspaceTheme::enabled(this);
+    QColor phCol = dual ? rt::WorkspaceTheme::colors(true).dockTitleActive
+                        : rt::Theme::colors().playhead;
+    phCol.setAlpha(dual ? 255 : 220);
+    p.setPen(QPen(phCol, dual ? 2.0 : 1.5));
     const double cx = width() / 2.0;
     p.drawLine(QPointF(cx, 0), QPointF(cx, height()));
     --s_paintDepth;

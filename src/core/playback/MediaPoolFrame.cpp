@@ -172,11 +172,14 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     // Callers should do this, but a stale or miscalculated frame number
     // beyond the video's frame count causes a guaranteed decode failure
     // (grey/static output) and wastes 50-100ms on a futile seek.
+    std::shared_ptr<MediaRevision> revision;
     bool singleFrameMedia = false;
     {
         std::lock_guard lock(m_mutex);
         auto* entry = findEntry(handle);
         if (entry) {
+            revision = entry->revision;
+            if (!revision->current.load()) return {};
             singleFrameMedia =
                 entry->info.duration <= 0.0 || entry->info.frameCount <= 1;
             if (entry->info.frameCount > 1 &&
@@ -237,6 +240,7 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
         // Update last-good-frame for playback stale-frame fallback
         if (!scrubMode) {
             std::lock_guard lg(m_lastGoodMtx);
+            if (revision && !revision->current.load()) return {};
             m_lastGoodFrame[handle] = cached;
         }
         return cached;
@@ -252,10 +256,11 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     if (scrubMode && !forceExact && m_diskCache) {
         cached = m_diskCache->get(handle, frameNumber, tier);
         if (cached) {
-            m_cache->put(cached); // Promote back to RAM
+            if (!revision || !revision->publish([&] { m_cache->put(cached); })) return {};
             m_perf.cacheHits.fetch_add(1, std::memory_order_relaxed);
             if (!scrubMode) {
                 std::lock_guard lg(m_lastGoodMtx);
+                if (revision && !revision->current.load()) return {};
                 m_lastGoodFrame[handle] = cached;
             }
             return cached;
@@ -292,6 +297,7 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
                 schedulePrefetch(handle, frameNumber, perfProfile().prefetchAheadFrames, /*urgent=*/true, tier);
                 if (!scrubMode) {
                     std::lock_guard lg(m_lastGoodMtx);
+                    if (revision && !revision->current.load()) return {};
                     m_lastGoodFrame[handle] = cached;
                 }
                 return cached;
@@ -301,6 +307,7 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
                 m_perf.nearbyHits.fetch_add(1, std::memory_order_relaxed);
                 if (!scrubMode) {
                     std::lock_guard lg(m_lastGoodMtx);
+                    if (revision && !revision->current.load()) return {};
                     m_lastGoodFrame[handle] = cached;
                 }
                 return cached;
@@ -331,6 +338,7 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
                 schedulePrefetch(handle, frameNumber, 1, /*urgent=*/true, tier);
                 if (!scrubMode) {
                     std::lock_guard lg(m_lastGoodMtx);
+                    if (revision && !revision->current.load()) return {};
                     m_lastGoodFrame[handle] = cached;
                 }
                 return cached;
@@ -342,6 +350,7 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
                 m_perf.nearbyHits.fetch_add(1, std::memory_order_relaxed);
                 if (!scrubMode) {
                     std::lock_guard lg(m_lastGoodMtx);
+                    if (revision && !revision->current.load()) return {};
                     m_lastGoodFrame[handle] = cached;
                 }
                 return cached;
@@ -438,16 +447,17 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     // sws_scale so another render consumer cannot invalidate those planes or
     // concurrently enter the same cached SwsContext.
     std::unique_lock scrubLock(scrubSlot->mutex);
-    if (scrubSlot->retired)
+    if (scrubSlot->retired || !revision || !revision->current.load())
         return nullptr;
-    // A repeated source frame (24p in a 30p sequence, slow motion): the
-    // decoder already sits past it, so decoding it again means a keyframe
-    // seek and a decode forward. Export decodes never reach the shared
-    // cache, so the slot keeps the last one.
-    if (forceExact && scrubSlot->lastExactFrame &&
-        scrubSlot->lastExactFrame->frameNumber == frameNumber &&
-        scrubSlot->lastExactFrame->tier == tier)
-        return scrubSlot->lastExactFrame;
+    // A repeated source frame (24p in a 30p sequence, slow motion, the two
+    // neighbours Optical Flow reads): the decoder already sits past it, so
+    // decoding it again means a keyframe seek and a decode forward. Export
+    // decodes never reach the shared cache, so the slot keeps the newest few.
+    if (forceExact) {
+        for (const auto& recent : scrubSlot->recentExactFrames)
+            if (recent->frameNumber == frameNumber && recent->tier == tier)
+                return recent;
+    }
     // Opened here, under the lock the decode holds: a still image's decoder
     // is released right after its decode (live file replace), so a request
     // that queued behind that decode must reopen it, not fail.
@@ -460,6 +470,11 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     if (!scrubSlot->state.decoder)
         return nullptr;
     auto& scrubState = scrubSlot->state;
+    const bool freshProbe = revision->needsProbe.load();
+    if (freshProbe) {
+        info = scrubState.decoder->info();
+        packedAlpha = info.packedAlpha;
+    }
 
     // Build a PrefetchTask so we can reuse decodePrefetchFrame/convertDecodedToCache
     PrefetchTask scrubTask;
@@ -498,21 +513,30 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     } else {
         result = decodePrefetchFrame(scrubState, scrubTask);
     }
-    if (forceExact)
-        scrubSlot->lastExactFrame = result;
+    if (forceExact && result) {
+        auto& recent = scrubSlot->recentExactFrames;
+        if (recent.size() >= ScrubDecoderSlot::kRecentExactFrames)
+            recent.pop_front();
+        recent.push_back(result);
+    }
+    scrubLock.unlock();
+    if (freshProbe) acceptFreshProbe(handle, revision, info);
+    if (!revision->current.load()) return {};
     // Don't publish export decodes into the shared caches — keep export
     // side-effect-free so it can't evict playback frames or feed the
     // DiskFrameCache writer queue (which would pin VRAM via lazyReadback).
     if (result && !forceExact) {
-        m_cache->put(result);
-        if (m_diskCache) m_diskCache->putAsync(result);
+        if (!revision->publish([&] {
+            m_cache->put(result);
+            if (m_diskCache) m_diskCache->putAsync(result);
+        })) return {};
     }
 
     // Always-on decode timing (Release-visible)
     {
         auto perfGetT1 = std::chrono::high_resolution_clock::now();
         double ms = std::chrono::duration<double, std::milli>(perfGetT1 - perfGetT0).count();
-        static int s_missLog = 0;
+        static std::atomic<int> s_missLog{0};
         if (++s_missLog % 30 == 0 || ms > 20.0) {
             spdlog::info("[PERF] getFrame CACHE MISS: handle={} frame={} tier={} -> {:.1f}ms (gpuReady={}, {}x{})",
                          handle, frameNumber, static_cast<int>(tier), ms,
@@ -524,6 +548,7 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     // Update last-good-frame so future playback misses can return stale
     if (result && !scrubMode) {
         std::lock_guard lg(m_lastGoodMtx);
+        if (revision && !revision->current.load()) return {};
         m_lastGoodFrame[handle] = result;
     }
 
@@ -603,6 +628,7 @@ std::shared_ptr<CachedFrame> MediaPool::tryGetFrame(
 
     extendInteractivePlaybackWindow(m_interactivePlaybackUntilMs);
 
+    std::shared_ptr<MediaRevision> revision;
     bool isPackedAlpha = false;
     double sourceFps = 0.0;
     int64_t frameCount = 0;
@@ -612,6 +638,8 @@ std::shared_ptr<CachedFrame> MediaPool::tryGetFrame(
         std::lock_guard lock(m_mutex);
         auto* entry = findEntry(handle);
         if (entry) {
+            revision = entry->revision;
+            if (!revision->current.load()) return {};
             isPackedAlpha = entry->packedAlpha;
             sourceFps = entry->info.fps;
             frameCount = entry->info.frameCount;
@@ -651,6 +679,7 @@ std::shared_ptr<CachedFrame> MediaPool::tryGetFrame(
     // this handle — preventing the visual "rewind" flicker.
     auto returnFrame = [&](std::shared_ptr<CachedFrame> f) -> std::shared_ptr<CachedFrame> {
         std::lock_guard lg(m_lastGoodMtx);
+        if (revision && !revision->current.load()) return {};
         auto& lastGood = m_lastGoodFrame[handle];
         if (lastGood && f->frameNumber < lastGood->frameNumber) {
             // Would go backwards — return the last good frame instead.

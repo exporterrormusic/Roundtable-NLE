@@ -254,6 +254,16 @@ void ShortcutController::handleKeyPress(QKeyEvent* event)
             m_ws->effectControlsPanel()->deleteSelectedMask();
             event->accept(); return;
         }
+        // Selected keyframes are the target until a click in another panel
+        // drops them (Premiere's active panel). Focus alone is not enough:
+        // it follows the mouse, and a drag to a clip's first or last frame
+        // ends over the neighbouring panel, so Delete used to remove the
+        // whole clip instead of the keyframes.
+        if (m_ws->effectControlsPanel()
+            && m_ws->effectControlsPanel()->hasSelectedKeyframes()) {
+            m_ws->effectControlsPanel()->deleteSelectedKeyframes();
+            event->accept(); return;
+        }
         // If Essential Graphics panel has focus, delete the selected layer (not the clip)
         if (m_ws->graphicsEditorPanel() && m_ws->graphicsEditorPanel()->isAncestorOf(
                 QApplication::focusWidget())) {

@@ -47,6 +47,7 @@ class QStackedLayout;
 namespace rt {
 
 class AudioEngine;
+class SampleBuffer;
 class AudioPlaybackService;
 class AVSyncClock;
 class ShortcutManager;
@@ -114,7 +115,7 @@ public:
     [[nodiscard]] bool isSequenceLoaded() const noexcept { return m_isSequence; }
 
     /// Get the loaded sequence index (valid only when isSequenceLoaded()).
-    [[nodiscard]] size_t sequenceIndex() const noexcept { return m_sequenceIndex; }
+    [[nodiscard]] size_t sequenceIndex() const noexcept;
 
     /// Load a clip by media handle + pool reference.
     /// Sets up the viewport, scrub bar, and internal transport for the clip.
@@ -385,7 +386,7 @@ private:
     double            m_fps{24.0};
 
     // Decoded audio buffer for playback
-    std::shared_ptr<std::vector<float>> m_audioSamples;
+    std::shared_ptr<const SampleBuffer> m_audioSamples;
     uint32_t          m_audioChannels{0};
     bool              m_audioLoadFailed{false};
     bool              m_audioLoadInFlight{false};

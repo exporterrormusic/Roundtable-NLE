@@ -7,6 +7,7 @@
 #include "panels/effects/MaskTracker.h"
 #include "widgets/ScrubbySpinBox.h"
 #include "Theme.h"
+#include "panels/effects/EffectControlsStyle.h"
 #include "PathUtils.h"
 
 #include "timeline/Clip.h"
@@ -209,7 +210,15 @@ void EffectControlsPanel::buildGenericEffectUI(Effect& fx, size_t effectIdx,
     };
 
     const int64_t now = clipRelativeTick();
-    for (size_t p = 0; p < fx.paramCount() && p < def.params.size(); ++p) {
+    const size_t shown = std::min(fx.paramCount(), def.params.size());
+    std::vector<size_t> order;
+    for (uint8_t p : def.displayOrder)
+        if (p < shown) order.push_back(p);
+    if (order.size() != shown) {             // no (or stale) order: index order
+        order.resize(shown);
+        for (size_t p = 0; p < shown; ++p) order[p] = p;
+    }
+    for (const size_t p : order) {
         auto& param = fx.param(p);
         const ParamDef& pd = def.params[p];
         const QString name = QString::fromStdString(param.name);
@@ -376,9 +385,7 @@ void EffectControlsPanel::buildUltraKeyUI(Effect& fx, size_t effectIdx,
         auto* header = new QWidget(m_propContainer);
         header->setFixedHeight(26);
         header->setCursor(Qt::PointingHandCursor);
-        header->setStyleSheet(QStringLiteral(
-            "background: %1; border-top: 1px solid %2; border-bottom: 1px solid %2;")
-            .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+        header->setStyleSheet(effectStyle::header(false, true));
         auto* hl = new QHBoxLayout(header);
         hl->setContentsMargins(24, 0, 6, 0);
         hl->setSpacing(6);
@@ -844,26 +851,18 @@ void EffectControlsPanel::selectMaskOwner(quint64 effectId)
 
 void EffectControlsPanel::refreshMaskOwnerHighlight()
 {
-    const auto& tc = Theme::colors();
-    auto headerStyle = [&tc](bool selected) {
-        return QStringLiteral("background: %1; border-bottom: 1px solid %2;")
-            .arg(Theme::hex(selected ? tc.accentDim : tc.surface2),
-                 Theme::hex(tc.border));
-    };
     if (m_opacitySection)
-        m_opacitySection->setStyleSheet(headerStyle(m_opacitySelected));
+        m_opacitySection->setStyleSheet(effectStyle::header(m_opacitySelected));
     for (size_t i = 0; i < m_effectHeaders.size(); ++i)
-        m_effectHeaders[i]->setStyleSheet(headerStyle(
+        m_effectHeaders[i]->setStyleSheet(effectStyle::header(
             static_cast<int>(i) == m_selectedEffectIndex));
     for (size_t i = 0; i < m_audioFxHeaders.size(); ++i)
-        m_audioFxHeaders[i]->setStyleSheet(headerStyle(
+        m_audioFxHeaders[i]->setStyleSheet(effectStyle::header(
             static_cast<int>(i) == m_selectedAudioFxIndex));
     if (!m_hasSelectedMask) {
         for (auto& section : m_sectionArrows) {
             if (!section.header->property("maskId").isValid()) continue;
-            section.header->setStyleSheet(QStringLiteral(
-                "background: %1; border-top: 1px solid %2; border-bottom: 1px solid %2;")
-                .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+            section.header->setStyleSheet(effectStyle::header(false, true));
         }
     }
 }
@@ -1494,9 +1493,7 @@ void EffectControlsPanel::buildMaskUI(std::vector<OpacityMask>& maskList,
         header->setObjectName(QStringLiteral("maskHeader"));
         header->setFixedHeight(26);
         header->setCursor(Qt::PointingHandCursor);
-        header->setStyleSheet(QStringLiteral(
-            "background: %1; border-top: 1px solid %2; border-bottom: 1px solid %2;")
-            .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+        header->setStyleSheet(effectStyle::header(false, true));
         auto* hl = new QHBoxLayout(header);
         hl->setContentsMargins(24, 0, 6, 0);
         hl->setSpacing(6);
@@ -1515,10 +1512,7 @@ void EffectControlsPanel::buildMaskUI(std::vector<OpacityMask>& maskList,
         auto* titleLabel = new QLabel(QString::fromStdString(mask.name), header);
         titleLabel->setObjectName(QStringLiteral("maskTitleLabel"));
         titleLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
-        titleLabel->setStyleSheet(QStringLiteral(
-            "color: %1; font-size: %2px; font-weight: bold; background: transparent;")
-            .arg(Theme::hex(tc.textPrimary))
-            .arg(Theme::typography().sizeXs));
+        titleLabel->setStyleSheet(effectStyle::sectionTitle());
         hl->addWidget(titleLabel);
         hl->addStretch();
         header->setToolTip(tr("Drag onto Opacity or an effect to assign this "

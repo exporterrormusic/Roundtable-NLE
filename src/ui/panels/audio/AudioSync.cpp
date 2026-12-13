@@ -125,13 +125,13 @@ AudioSync::AudioSync(QWidget* parent)
             double nS = session().clips[ci].start, nE = session().clips[ci].end;
             int    nM = session().clips[ci].matchState;
             if (m_commandStack) {
-                m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
+                m_commandStack->pushWithoutExecute(clipCommand(
                     "Trim audio clip",
                     [this, ci, nS, nE, nM]() {
                         if (m_destroying.load(std::memory_order_acquire)) return;
                         if (ci < session().clips.size()) {
-                            session().clips[ci].start = nS; session().clips[ci].end = nE;
-                            session().clips[ci].matchState = nM;
+                            editSession().clips[ci].start = nS; editSession().clips[ci].end = nE;
+                            editSession().clips[ci].matchState = nM;
                             if (auto* wf = waveformForClip(static_cast<int>(ci)))
                                 wf->setTrimRange(nS, nE);
                             populateLeftList();
@@ -142,8 +142,8 @@ AudioSync::AudioSync(QWidget* parent)
                     [this, ci, oS, oE, oM]() {
                         if (m_destroying.load(std::memory_order_acquire)) return;
                         if (ci < session().clips.size()) {
-                            session().clips[ci].start = oS; session().clips[ci].end = oE;
-                            session().clips[ci].matchState = oM;
+                            editSession().clips[ci].start = oS; editSession().clips[ci].end = oE;
+                            editSession().clips[ci].matchState = oM;
                             if (auto* wf = waveformForClip(static_cast<int>(ci)))
                                 wf->setTrimRange(oS, oE);
                             populateLeftList();
@@ -204,13 +204,13 @@ void AudioSync::runClipsMutationWithUndo(const std::string& description,
     const bool newSyncDone = session().syncDone;
     auto apply = [this, rebuild](const std::vector<SyncClip>& clips, bool syncDone) {
         if (m_destroying.load(std::memory_order_acquire)) return;
-        session().clips = clips;
-        session().syncDone = syncDone;
+        editSession().clips = clips;
+        editSession().syncDone = syncDone;
         if (rebuild) rebuild();
     };
     if (rebuild) rebuild();
     if (m_commandStack) {
-        m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
+        m_commandStack->pushWithoutExecute(clipCommand(
             description,
             [apply, newClips, newSyncDone]() {
                 apply(newClips, newSyncDone);
@@ -387,7 +387,8 @@ bool AudioSync::eventFilter(QObject* watched, QEvent* event)
                 renameScriptHistoryEntry(foundIdx);
         } else if (chosen == deleteAction) {
             // Remove session and delete history entry
-            m_scriptSessions.erase(key.toStdString());
+            if (m_transcriptionSessionKey == key.toStdString()) detachTranscriptionRun();
+            m_sessions->remove(key.toStdString());
             QString historyPath = rt::userDataDir() + QStringLiteral("/script_history.txt");
             QStringList lines;
             QFile rf(historyPath);
@@ -407,9 +408,12 @@ bool AudioSync::eventFilter(QObject* watched, QEvent* event)
             }
             if (foundIdx >= 0)
                 deleteScriptHistoryEntry(foundIdx);
-            if (m_activeScriptKey == key.toStdString())
+            if (m_sessions->activeKey == key.toStdString()) {
                 clearCurrentSession();
-            populateScriptSessionList();
+                refreshBoundSession();
+            } else {
+                populateScriptSessionList();
+            }
         }
         return true;
     }
@@ -689,7 +693,7 @@ bool AudioSync::loadScript(const std::string& pathOrContent,
 
         // If this exact source was loaded before, update the session with
         // the new script content instead of ignoring the download.
-        if (m_scriptSessions.count(sessionKey)) {
+        if (m_sessions->sessions.count(sessionKey)) {
             spdlog::info("AudioSync: Re-loading URL '{}' — updating existing session",
                          sessionKey);
             m_pendingSessionName.clear();
@@ -698,10 +702,10 @@ bool AudioSync::loadScript(const std::string& pathOrContent,
 
             // Update UI — switchToScript returns early if same session,
             // so refresh manually if this is the active session.
-            if (sessionKey == m_activeScriptKey) {
+            if (sessionKey == m_sessions->activeKey) {
                 // The session was updated in place (clips remapped); the
                 // views below rebuild from it.
-                session().syncDone = false;
+                editSession().syncDone = false;
 
                 // Rebuild the audio file list widget from the restored paths
                 // (it was never cleared, so it would otherwise drift from
@@ -734,46 +738,24 @@ bool AudioSync::loadScript(const std::string& pathOrContent,
             return true;
         }
 
-        // Preserve script source and audio/clip state before clearing
-        // (clearCurrentSession wipes session().audioPaths, session().clips etc., which may
-        // have been restored from the project blob before the async script
-        // download finished).
-        // A stored session keeps its own data; only what was entered while
-        // no session existed for the open key (the scratch session) moves
-        // into the new script's session.
-        ScriptSession carried;
-        if (!m_scriptSessions.count(m_activeScriptKey)) {
-            carried = std::move(m_scratchSession);
-            // A transcription run on the scratch data follows it.
-            if (m_transcriptionSessionKey == m_activeScriptKey)
-                m_transcriptionSessionKey = sessionKey;
-        }
+        // A recording made without a script survives visits to other scripts.
+        // Only a newly created session takes ownership of that recording.
+        auto carried = std::move(m_sessions->edit({}));
+        m_sessions->scratch = ScriptSession{};
+        if (m_transcriptionSessionKey && m_transcriptionSessionKey->empty())
+            m_transcriptionSessionKey = sessionKey;
         QString savedSource = m_lastScriptSource;
-        auto savedAudioPaths = std::move(carried.audioPaths);
-        auto savedAudioPath = std::move(carried.audioPath);
-        auto savedClips = std::move(carried.clips);
-        auto savedAudioSamples = std::move(carried.audioSamples);
-        auto savedLineAudioFile = std::move(carried.lineAudioFile);
-
         clearCurrentSession();
         m_lastScriptSource = savedSource;
-        m_activeScriptKey = sessionKey;
-        m_scriptSessions.try_emplace(sessionKey);   // the new script's session
-
-        session().script = std::make_unique<Script>(std::move(parsed));
-        session().scriptLoaded = true;
-        // The raw text restores the script offline, without re-fetching the
-        // URL on project open.
-        session().rawContent = pathOrContent;
-
-        // Restore audio/clip state that was saved before clearing
-        if (!savedAudioPaths.empty()) {
-            session().audioPaths = std::move(savedAudioPaths);
-            session().audioPath = std::move(savedAudioPath);
-            session().clips = std::move(savedClips);
-            session().audioSamples = std::move(savedAudioSamples);
-            session().lineAudioFile = std::move(savedLineAudioFile);
-            session().audioImported = true;
+        m_sessions->activeKey = sessionKey;
+        // Keep the whole pre-script recording, including words, sync status,
+        // line mappings and pending pipeline settings.
+        auto& entry = m_sessions->add(sessionKey, std::move(carried));
+        entry.script = std::make_unique<Script>(std::move(parsed));
+        entry.scriptLoaded = true;
+        entry.rawContent = pathOrContent;
+        if (!entry.audioPaths.empty()) {
+            entry.audioImported = true;
             if (m_audioStatus)
                 m_audioStatus->setText(QString("%1 file(s)").arg(session().audioPaths.size()));
             // Rebuild audio file list widget (cleared by clearCurrentSession)
@@ -790,7 +772,6 @@ bool AudioSync::loadScript(const std::string& pathOrContent,
         }
 
         // Determine display name
-        auto& entry = session();
         if (!m_pendingSessionName.empty()) {
             // Interactive load — use user-chosen name
             entry.displayName = m_pendingSessionName;
@@ -840,12 +821,12 @@ bool AudioSync::importAudio(const std::string& audioPath)
     m_sampleLoader->forgetFailure(audioPath);   // re-imported: try decoding again
 
     // Repair any legacy size mismatch before appending the new parallel slot.
-    session().allTranscriptionResults.resize(session().audioPaths.size());
+    editSession().allTranscriptionResults.resize(editSession().audioPaths.size());
 
-    session().audioPath = audioPath;
-    session().audioPaths.push_back(audioPath);
-    session().allTranscriptionResults.emplace_back();
-    session().audioImported = true;
+    editSession().audioPath = audioPath;
+    editSession().audioPaths.push_back(audioPath);
+    editSession().allTranscriptionResults.emplace_back();
+    editSession().audioImported = true;
     if (m_audioPathEdit) m_audioPathEdit->setText(QString::fromStdString(audioPath));
     m_audioStatus->setText(QString("%1 file(s)").arg(session().audioPaths.size()));
 
@@ -889,7 +870,7 @@ void AudioSync::startTranscription()
 
     // Preserve existing transcription results — only transcribe new files
     if (session().allTranscriptionResults.size() < session().audioPaths.size()) {
-        session().allTranscriptionResults.resize(session().audioPaths.size());
+        editSession().allTranscriptionResults.resize(editSession().audioPaths.size());
     }
 
     // A file counts as already transcribed if it has stored segments OR has
@@ -932,7 +913,7 @@ void AudioSync::startSingleFileTranscription(size_t index)
         return;
 
     if (session().allTranscriptionResults.size() < session().audioPaths.size())
-        session().allTranscriptionResults.resize(session().audioPaths.size());
+        editSession().allTranscriptionResults.resize(editSession().audioPaths.size());
     beginTranscriptionRun({index});
 }
 
@@ -960,13 +941,11 @@ void AudioSync::beginTranscriptionRun(std::vector<size_t> indices)
     for (size_t index : indices)
         paths.push_back(session().audioPaths[index]);
     const size_t total = paths.size();
-    const std::string firstPath = paths.front();
     if (!m_transcriptionRunner->start(std::move(paths),
             m_transcribeForTesting ? m_transcribeForTesting : whisperTranscribeFunction()))
         return;
     // Results go to this session even if another script is opened mid-run.
-    m_transcriptionSessionKey = m_activeScriptKey;
-    session().audioPath = firstPath;
+    m_transcriptionSessionKey = m_sessions->activeKey;
 
     m_transcribeStatus->setText(QString("Transcribing file 1/%1...").arg(total));
     m_progressBar->setVisible(true);

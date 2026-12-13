@@ -25,6 +25,7 @@ struct LutCube
     int size{0};               ///< dimension (e.g. 33 for 33x33x33)
     std::vector<float> data;   ///< size^3 x 3 floats (RGB), R varies fastest
     uint64_t id{0};            ///< unique per load: the GPU texture cache key
+    uint64_t contentHash{0};   ///< stable across reloads and render snapshots
 };
 
 class LUT : public Effect

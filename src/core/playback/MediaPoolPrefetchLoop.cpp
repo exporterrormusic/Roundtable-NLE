@@ -37,10 +37,12 @@ void MediaPool::startLoopPreDecode(MediaHandle handle, ResolutionTier tier,
     std::filesystem::path path;
     VideoStreamInfo info;
     bool packed = false;
+    std::shared_ptr<MediaRevision> revision;
     {
         std::lock_guard lock(m_mutex);
         auto* entry = findEntry(handle);
         if (!entry) return;
+        revision = entry->revision;
         path   = entry->path;
         info   = entry->info;
         packed = entry->packedAlpha;
@@ -67,12 +69,13 @@ void MediaPool::startLoopPreDecode(MediaHandle handle, ResolutionTier tier,
 
     {
         std::lock_guard lock(m_loopPreDecodeMutex);
-        if (m_loopPreDecodeActive.count(handle) ||
+        if (!revision->current.load() || m_loopPreDecodeActive.count(handle) ||
             m_loopPreDecodeDone.count(handle))
             return;
 
         m_loopPreDecodeActive.insert(handle);
         LoopPreDecodeTask task;
+        task.revision = revision;
         task.priority    = priority;
         task.seq         = ++m_loopPreDecodeSeq;
         task.handle      = handle;
@@ -112,15 +115,16 @@ void MediaPool::loopPreDecodeDispatcher(std::stop_token stop)
         spdlog::info("[PERF] Loop pre-decode: handle={} '{}' starting decode (priority={})",
                      task.handle, pathToUtf8(task.path.filename()), task.priority);
         loopPreDecodeWorker(task.handle, std::move(task.path), task.info,
-                            task.packedAlpha, task.tier, task.startFrameHint);
+                            task.packedAlpha, task.tier, task.startFrameHint, task.revision);
     }
 }
 
 void MediaPool::loopPreDecodeWorker(
     MediaHandle handle, std::filesystem::path path,
     VideoStreamInfo info, bool packedAlpha, ResolutionTier tier,
-    int64_t startFrameHint)
+    int64_t startFrameHint, std::shared_ptr<MediaRevision> revision)
 {
+    if (!revision->current.load()) return;
     auto t0 = std::chrono::high_resolution_clock::now();
 
     // Use hardware decode (NVDEC) when available.  The RTX 4090 supports
@@ -132,10 +136,16 @@ void MediaPool::loopPreDecodeWorker(
         spdlog::warn("Loop pre-decode: failed to open decoder for handle={} '{}'",
                      handle, pathToUtf8(path.filename()));
         std::lock_guard lock(m_loopPreDecodeMutex);
+        if (!revision->current.load()) return;
         m_loopPreDecodeActive.erase(handle);
         return;
     }
 
+    if (revision->needsProbe.load()) {
+        info = decoder.info();
+        packedAlpha = info.packedAlpha;
+        acceptFreshProbe(handle, revision, info);
+    }
     const int64_t frameCount = info.frameCount;
     // Stop 2 frames before EOF to avoid inaccurate container metadata.
     const int64_t safeFrameCount = std::max<int64_t>(1, frameCount - 2);
@@ -179,6 +189,7 @@ void MediaPool::loopPreDecodeWorker(
     int swsDstW = 0, swsDstH = 0;
 
     for (int64_t fi = 0; fi < safeFrameCount; ++fi) {
+        if (!revision->current.load()) break;
         const int64_t f = (startFrame + fi) % std::max<int64_t>(1, frameCount);
         if (!m_prefetchRunning) break;
 
@@ -292,8 +303,10 @@ void MediaPool::loopPreDecodeWorker(
 
         if (cached->pinned && !cached->pixels.empty())
             computeBgraContentBounds(*cached);
-        m_cache->put(cached);
-        if (m_diskCache) m_diskCache->putAsync(cached);
+        if (!revision->publish([&] {
+            m_cache->put(cached);
+            if (m_diskCache) m_diskCache->putAsync(cached);
+        })) break;
         m_perf.prefetchDeliveries.fetch_add(1, std::memory_order_relaxed);
         ++decoded_count;
 
@@ -318,6 +331,7 @@ void MediaPool::loopPreDecodeWorker(
 
     {
         std::lock_guard lock(m_loopPreDecodeMutex);
+        if (!revision->current.load()) return;
         m_loopPreDecodeActive.erase(handle);
         m_loopPreDecodeDone.insert(handle);
     }

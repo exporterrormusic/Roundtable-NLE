@@ -24,6 +24,7 @@
 #include <QSize>
 
 #include <condition_variable>
+#include <stop_token>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -71,7 +72,8 @@ public:
     /// `maxFrames`).  Synchronous with its own decoder: call off the GUI
     /// thread.  Empty if the file can't be decoded.
     [[nodiscard]] static std::vector<QImage> decodeAllFrames(const std::string& path, QSize size,
-                                                             int maxFrames = 600);
+                                                             int maxFrames = 600,
+                                                             std::stop_token stop = {});
 
 private:
     struct Request

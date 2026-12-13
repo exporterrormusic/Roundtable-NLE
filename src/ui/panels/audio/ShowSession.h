@@ -16,6 +16,7 @@
 
 #include <QString>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,16 @@ public:
     /// project; edits need no extra notification.
     [[nodiscard]] virtual ShowPipelineState& pipeline() noexcept = 0;
     [[nodiscard]] virtual const ShowPipelineState& pipeline() const noexcept = 0;
+    /// Reads through a non-const ShowSession must not register as edits.
+    [[nodiscard]] const ShowPipelineState& pipelineView() const noexcept { return pipeline(); }
+
+    /// Changes on project or script replacement, even if a shot key is reused.
+    /// Session providers that never switch may keep the default generation.
+    [[nodiscard]] virtual uint64_t sessionGeneration() const noexcept { return 0; }
+    [[nodiscard]] ShowPipelineState* pipelineForEdit(uint64_t generation) noexcept
+    {
+        return sessionGeneration() == generation ? &pipeline() : nullptr;
+    }
 
     /// Play a take (by SyncClip::id) in the take player and adjust its in/out
     /// points (one undo step).  Returns true if the in/out changed.

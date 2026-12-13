@@ -48,7 +48,7 @@ void ProjectBin::onSearchChanged(const QString& text)
 {
     m_grid->setFilter(text);
     if (m_listView)
-        syncListView();
+        applyListSearch();
 }
 
 void ProjectBin::onZoomChanged(int value)
@@ -68,12 +68,30 @@ void ProjectBin::onZoomChanged(int value)
     }
 }
 
+void ProjectBin::queueSequenceOpen(uint64_t id)
+{
+    if (!m_project) return;
+    QTimer::singleShot(0, this, [this, project = m_project, id] {
+        if (m_project != project) return;
+        for (size_t i = 0; i < project->sequenceCount(); ++i) {
+            if (project->sequence(i)->id() == id) {
+                emit sequenceOpened(i);
+                return;
+            }
+        }
+    });
+}
+
 void ProjectBin::onItemDoubleClicked(int index, const std::filesystem::path& filePath)
 {
     // Check if it's a folder item — navigate into it (only if it's a real bin)
     if (index >= 0 && index < static_cast<int>(m_grid->items().size())) {
         const auto& gridItem = m_grid->items()[index];
         if (gridItem.isFolder) {
+            if (gridItem.sequenceId) {
+                queueSequenceOpen(gridItem.sequenceId);
+                return;
+            }
             // Verify it's an actual bin (not a sequence shown as folder)
             QTreeWidgetItem* container = nullptr;
             for (const auto& seg : m_iconBinPath) {
@@ -105,20 +123,6 @@ void ProjectBin::onItemDoubleClicked(int index, const std::filesystem::path& fil
                 binPath.append(gridItem.folderName);
                 openBinTab(binPath, gridItem.folderName);
                 return;
-            }
-            // Sequence — try to open it. Defer via QTimer::singleShot so the
-            // double-click event finishes before the page switch + timeline
-            // rebuild run; otherwise the open appears to stall until the user
-            // clicks elsewhere (same fix as onListItemDoubleClicked below).
-            if (m_project) {
-                for (size_t si = 0; si < m_project->sequenceCount(); ++si) {
-                    if (QString::fromStdString(m_project->sequence(si)->name()) == gridItem.folderName) {
-                        QTimer::singleShot(0, this, [this, si]() {
-                            emit sequenceOpened(si);
-                        });
-                        return;
-                    }
-                }
             }
             return;
         }
@@ -163,9 +167,9 @@ void ProjectBin::onListItemDoubleClicked(QTreeWidgetItem* item, int /*column*/)
     // nothing happened until the user clicks somewhere else.
     if (item->data(0, Qt::UserRole + 3).toBool()) {
         size_t seqIdx = item->data(0, Qt::UserRole + 4).toULongLong();
-        QTimer::singleShot(0, this, [this, seqIdx]() {
-            emit sequenceOpened(seqIdx);
-        });
+        const auto* target = m_project ? m_project->sequence(seqIdx) : nullptr;
+        if (!target) return;
+        queueSequenceOpen(target->id());
         return;
     }
 

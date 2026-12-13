@@ -24,6 +24,8 @@
 #include "audio/AudioPlaybackService.h"
 #include "playback/AVSyncClock.h"
 #include "timeline/Timeline.h"
+#include "project/Project.h"
+#include <limits>
 #include "timeline/Track.h"
 #include "timeline/AudioClip.h"
 #include "timeline/SequenceClip.h"
@@ -102,7 +104,7 @@ void SourceMonitor::loadClip(uint64_t mediaHandle, MediaPool* pool)
     m_audioOnly   = false;
 
     // Get clip info
-    const auto* info = pool->getInfo(mediaHandle);
+    const auto info = pool->getInfo(mediaHandle);
     if (info)
     {
         m_audioOnly = (info->videoStreamIndex < 0);
@@ -181,6 +183,19 @@ void SourceMonitor::loadClip(uint64_t mediaHandle, MediaPool* pool)
         if (!m_pollTimer->isActive())
             m_pollTimer->start();
     }
+}
+
+size_t SourceMonitor::sequenceIndex() const noexcept
+{
+    if (!m_seqTimelineGetter) return m_sequenceIndex;
+    auto* seq = resolveSequenceTimeline();
+    if (!seq) return std::numeric_limits<size_t>::max();
+    if (auto* owner = seq->owningProject()) {
+        for (size_t i = 0; i < owner->sequenceCount(); ++i)
+            if (owner->sequence(i) == seq) return i;
+        return std::numeric_limits<size_t>::max();
+    }
+    return m_sequenceIndex;
 }
 
 void SourceMonitor::loadSequence(size_t sequenceIndex, const QString& name,

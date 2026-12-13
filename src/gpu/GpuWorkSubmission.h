@@ -25,11 +25,34 @@ class GpuWorkSubmission
 public:
     static constexpr int kRingSize = 3;
 
+    class TimelineWaits {
+    public:
+        void add(VkSemaphore semaphore, uint64_t value);
+        [[nodiscard]] size_t size() const noexcept { return values.size(); }
+        [[nodiscard]] uint64_t value(size_t index) const { return values.at(index); }
+    private:
+        friend class GpuWorkSubmission;
+        std::vector<VkSemaphore> semaphores;
+        std::vector<uint64_t> values;
+    };
+
+    // Deferred readback may run on another thread. Serialize its fence
+    // query with slot reuse so an old request can never inspect a new fence.
+    struct Completion {
+        bool ready();
+        void retire(bool finished);
+        std::mutex mutex;
+        VkDevice device{};
+        VkFence fence{};
+        bool completed{};
+    };
+
     struct Slot {
         VkCommandBuffer cmdBuffer{VK_NULL_HANDLE};
         VkFence         fence{VK_NULL_HANDLE};
         uint64_t        submissionIndex{0};
         bool            inFlight{false};
+        std::shared_ptr<Completion> completion;
 
         // Opaque leases for mutable helper generations and external source
         // images referenced by this command buffer. Released only after this
@@ -90,6 +113,9 @@ public:
                                  VkSemaphore waitSem,
                                  uint64_t    waitValue,
                                  std::mutex* queueLock = nullptr);
+    bool submitWithTimelineWaits(VkQueue queue, VkSemaphore signalSemaphore,
+                                 const TimelineWaits& waits);
+    std::shared_ptr<Completion> lastCompletion();
 
     /// Submit and wait for completion (legacy single-shot usage).
     bool submitAndWait(VkQueue queue, std::mutex* queueLock = nullptr);

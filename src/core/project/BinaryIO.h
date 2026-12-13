@@ -166,13 +166,22 @@ public:
 
     std::string readString()
     {
+        size_t budget = kMaxStringBytes;
+        return readString(budget);
+    }
+
+    // One budget can cover many strings and collections, including those in
+    // subreaders. Charge before allocation and leave the budget intact on error.
+    std::string readString(size_t& remainingBudget)
+    {
         uint32_t len = readU32();
         if (!m_ok) return {};
-        if (len > kMaxStringBytes || !hasRemaining(len)) {
+        if (len > kMaxStringBytes || len > remainingBudget || !hasRemaining(len)) {
             invalidate();
             return {};
         }
         if (len == 0) return {};
+        remainingBudget -= len;
         std::string s(reinterpret_cast<const char*>(m_data + m_pos), len);
         m_pos += len;
         return s;
@@ -192,6 +201,18 @@ public:
             invalidate();
             return 0;
         }
+        return count;
+    }
+
+    uint32_t readBudgetedCount(size_t& remainingBudget, size_t bytesPerItem,
+                               size_t minBytesPerItem, uint32_t maxCount = kMaxCollectionItems)
+    {
+        const auto count = readCount(maxCount, minBytesPerItem);
+        if (bytesPerItem == 0 || count > remainingBudget / bytesPerItem) {
+            invalidate();
+            return 0;
+        }
+        remainingBudget -= count * bytesPerItem;
         return count;
     }
 

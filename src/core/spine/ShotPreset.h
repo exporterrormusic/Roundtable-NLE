@@ -308,6 +308,23 @@ public:
 
     /// Save a preset to disk (creates/overwrites the file for its show+name).
     bool save(const ShotPreset& preset);
+    /// Creation and rename never replace an existing preset at the new key.
+    bool saveNew(const ShotPreset& preset);
+    bool saveRenamed(const std::string& oldKey, const ShotPreset& updated);
+    bool saveDefaults(const std::map<std::string, std::string>& defaults);
+
+    struct LegacyPreset {
+        std::filesystem::path source;
+        std::filesystem::path destination;
+        std::string key;
+    };
+    /// Discovery never migrates. A successful migration archives the original
+    /// under _legacy only after verifying a byte-identical destination.
+    [[nodiscard]] const std::vector<LegacyPreset>& legacyPresets() const noexcept
+    {
+        return m_legacyPresets;
+    }
+    bool migrateLegacyPreset(const std::filesystem::path& source);
 
     /// Human-readable detail for the most recent persistence failure.
     [[nodiscard]] const std::string& lastError() const noexcept { return m_lastError; }
@@ -377,7 +394,7 @@ public:
 
     /// Set or clear the per-show default shot for a character. Empty shotName
     /// clears it. Persists to `_show_defaults.json`.
-    void setShowDefaultShot(const std::string& show,
+    bool setShowDefaultShot(const std::string& show,
                             const std::string& characterName,
                             const std::string& shotName);
 
@@ -385,7 +402,9 @@ public:
     /// in the preset directory. A script line for `displayName` (or its
     /// case-insensitive match) will resolve to `realName`'s default shot.
     /// Pass an empty `displayName` to remove the alias for `realName`.
-    void setAlias(const std::string& realName, const std::string& displayName);
+    bool setAlias(const std::string& realName, const std::string& displayName);
+    /// Browser settings supply read-only fallback names at startup.
+    void useLibraryAlias(const std::string& realName, const std::string& displayName);
 
     /// Return the display name configured for a real character name, or the
     /// real name itself when no alias has been set.
@@ -403,7 +422,7 @@ public:
 
     /// Place a character in the normal, favorite, or hidden COMPOSE group.
     /// This never removes or changes saved shots that use the character.
-    void setCharacterGroup(const std::string& realName, CharacterGroup group);
+    bool setCharacterGroup(const std::string& realName, CharacterGroup group);
 
     /// Return the saved COMPOSE group for a real character name.
     [[nodiscard]] CharacterGroup characterGroup(const std::string& realName) const;
@@ -418,49 +437,65 @@ public:
     }
 
     /// Register a show name (no-op if it already exists, case-insensitive).
-    void addShow(const std::string& show);
+    bool addShow(const std::string& show);
 
     /// Unregister a show name (case-insensitive). Does not touch shots.
-    void removeShow(const std::string& show);
+    bool removeShow(const std::string& show);
 
     /// Rename a registered show (case-insensitive match). Does not touch shots.
-    void renameShow(const std::string& oldName, const std::string& newName);
+    bool renameShow(const std::string& oldName, const std::string& newName);
 
     /// Set (or clear, if path empty) the thumbnail image path for a show.
-    void setShowThumbnail(const std::string& show, const std::string& path);
+    bool setShowThumbnail(const std::string& show, const std::string& path);
 
     /// Thumbnail image path for a show (case-insensitive), or "" if none.
     [[nodiscard]] std::string showThumbnail(const std::string& show) const;
 
 private:
+    bool fail(std::string message);
+    bool validateName(const std::string& show, const std::string& name);
+    bool updateShow(const std::string& oldName, const std::string& newName);
+    bool checkOriginal(const std::filesystem::path& path);
+    bool writeVerified(const std::filesystem::path& path, const std::string& json,
+                       bool preset, bool createOnly = false);
+    std::optional<std::string> readSidecar(const char* name);
+
     /// Generate the file path for a preset (per-show subdir; root = No Show).
     [[nodiscard]] std::filesystem::path pathForPreset(const std::string& show,
                                                       const std::string& name) const;
 
     /// Load/save the alias map from `_aliases.json`.
     void loadAliases();
-    void saveAliases() const;
+    bool saveAliases();
+    bool saveStringMap(const char* filename, const std::map<std::string, std::string>& values);
 
     /// Load/save favorite/hidden character groups from `_character_groups.json`.
     void loadCharacterGroups();
-    void saveCharacterGroups() const;
+    bool saveCharacterGroups();
 
     /// Load/save the registered show list from `_shows.json`.
     void loadShows();
-    void saveShows() const;
+    bool saveShows();
 
     /// Load/save per-show thumbnail paths from `_show_thumbnails.json`.
     void loadShowThumbnails();
-    void saveShowThumbnails() const;
+    bool saveShowThumbnails();
 
     /// Load/save per-show default-shot map from `_show_defaults.json`.
     void loadShowDefaults();
-    void saveShowDefaults() const;
+    bool saveShowDefaults();
+
+    // Never infer ownership from a sanitized key. Only retire or replace
+    // files whose bytes are still those discovered or written by this manager.
+    std::map<std::string, std::filesystem::path> m_paths;
+    std::map<std::filesystem::path, std::string> m_recorded;
+    std::vector<LegacyPreset> m_legacyPresets;
 
     std::filesystem::path                             m_directory;
     std::string                                       m_lastError;
     std::vector<std::pair<std::string, ShotPreset>>   m_presets; ///< name → preset
     std::map<std::string, std::string>                m_aliases; ///< realName → displayName
+    std::map<std::string, std::string>                m_libraryAliases;
     std::map<std::string, CharacterGroup>             m_characterGroups; ///< realName → non-normal group
     std::vector<std::string>                          m_knownShows; ///< registered show names
     std::map<std::string, std::string>                m_showThumbnails; ///< lowercased show → image path

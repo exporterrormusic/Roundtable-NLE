@@ -734,15 +734,7 @@ void PropertiesPanel::populateFromClip()
     case ClipType::TierList:   badgeColor = QColor(110, 90, 192);  break;
     default:                   badgeColor = QColor(150, 150, 150); break;
     }
-    {
-        const auto& bm = Theme::metrics();
-        m_typeLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: %1; font-size: 11px; padding: 1px 6px; "
-                           "border-radius: %2px; background: %3; border: none; }")
-                .arg(Theme::hex(badgeColor.lighter(180)),
-                     QString::number(bm.radiusSm),
-                     Theme::hex(badgeColor.darker(200))));
-    }
+    setTypeBadgeColor(badgeColor);
 
     // Update status bar
     if (m_statusLabel)
@@ -969,7 +961,10 @@ void PropertiesPanel::populateFromGraphic()
     rebuildGfxTextObjectCombo();
     TextLayer* tl = selectedGraphicTextLayer();
     const bool hasText = tl != nullptr;
-    m_gfxTextEdit->setEnabled(hasText && !m_monitorTextEditing);
+    // The words stay per clip: with several text clips selected only the
+    // shared styling below is editable (it applies to all of them).
+    m_gfxTextEdit->setEnabled(hasText && !m_monitorTextEditing
+                              && !gfxMultiEdit());
     m_gfxFontFamilyCombo->setEnabled(hasText);
     if (m_gfxFontStyleCombo) m_gfxFontStyleCombo->setEnabled(hasText);
     m_gfxFontSizeSpin->setEnabled(hasText);

@@ -376,6 +376,15 @@ void ShortcutController::registerKeyboardShortcuts()
             m_ws->timelinePanel()->copyAttributesFromSelection();
         }
     });
+    addActionShortcut(ShortcutManager::kDuplicate, Qt::CTRL | Qt::Key_D, [this]() {
+        if (keyboardFocusConsumesTextKeys()) return;
+        auto* focus = QApplication::focusWidget();
+        if (auto* bin = m_ws->projectBin(); bin && (focus == bin || bin->isAncestorOf(focus))) {
+            bin->duplicateSelection();
+            return;
+        }
+        if (auto* panel = m_ws->timelinePanel()) panel->duplicateSelectedClips();
+    });
     // Shift+Delete: extract (ripple delete)
     auto rippleDelete = [this]() {
         if (!m_ws->timeline() || !m_ws->timelinePanel() || !m_ws->commandStack()) return;

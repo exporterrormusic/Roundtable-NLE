@@ -345,6 +345,8 @@ void TimelineWorkspace::wirePanelFeedbackSignals()
             invalidateCompositeCache();
             scheduleOverlayRefresh();
             if (m_programMonitor) m_programMonitor->requestRefresh();
+            // The timeline names a text clip by its words.
+            if (m_timelinePanel) m_timelinePanel->refreshTrackContents();
         });
         // Track which graphic layer is selected for per-layer transform overlay
         connect(m_GraphicsEditorPanel, &GraphicsEditorPanel::layerSelected,
@@ -418,7 +420,22 @@ void TimelineWorkspace::wirePanelFeedbackSignals()
                 this, [this]() {
             invalidateCompositeCache();
             if (m_programMonitor) m_programMonitor->requestRefresh();
+            // Effect Controls shows the same Color Grading values: keep them live.
+            if (m_effectControlsPanel && m_effectControlsPanel->clip()
+                && m_effectControlsPanel->clip() == m_ColorGradingPanel->clip())
+                m_effectControlsPanel->syncValuesFromClip();
         });
+        // The first edit on a clip without a grade adds the effect; rebuild
+        // the effect lists now instead of on the next reselect. Queued: the
+        // panel is still mid-edit when it announces the new effect.
+        connect(m_ColorGradingPanel, &ColorGradingPanel::effectAdded,
+                this, [this]() {
+            if (m_destroying.load(std::memory_order_acquire)) return;
+            if (m_effectControlsPanel && m_effectControlsPanel->clip()
+                && m_effectControlsPanel->clip() == m_ColorGradingPanel->clip())
+                m_effectControlsPanel->refresh();
+            if (m_propertiesPanel) m_propertiesPanel->refreshEffects();
+        }, Qt::QueuedConnection);
     }
 
     // -- Wire CaptionsPanel edits to refresh timeline + monitor ------------

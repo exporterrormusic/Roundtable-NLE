@@ -208,7 +208,7 @@ public:
             return std::nullopt;
         }
 
-        const auto* info = m_pool->getInfo(handle);
+        const auto info = m_pool->getInfo(handle);
         if (!info) {
             return std::nullopt;
         }

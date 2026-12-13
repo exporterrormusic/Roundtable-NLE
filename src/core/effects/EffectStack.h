@@ -75,7 +75,10 @@ public:
         /// thread never reads the live LUT effect.
         std::shared_ptr<const LutCube> lut;
     };
-    [[nodiscard]] std::vector<EffectSnapshot> evaluate(int64_t time) const;
+    /// `time` is clip-local; `clipLength` (ticks, 0 = unknown) feeds
+    /// EffectFlag::ClipLength effects.
+    [[nodiscard]] std::vector<EffectSnapshot> evaluate(int64_t time,
+                                                       int64_t clipLength = 0) const;
 
     // ── Clone ───────────────────────────────────────────────────────────
     [[nodiscard]] std::unique_ptr<EffectStack> clone() const;

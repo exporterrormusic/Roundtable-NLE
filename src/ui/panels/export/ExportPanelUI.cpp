@@ -429,21 +429,7 @@ void ExportPanel::setupUI()
             m_audioEngine->scrub(frame);
         }
 
-        if (!m_previewCallback || !m_previewImageLabel) return;
-
-        uint32_t renderW = m_widthSpin  ? static_cast<uint32_t>(m_widthSpin->value())  : 1920;
-        uint32_t renderH = m_heightSpin ? static_cast<uint32_t>(m_heightSpin->value()) : 1080;
-
-        auto frame = m_previewCallback(tick, renderW, renderH, true);
-        if (frame && frame->ensurePixels() && frame->width > 0 && frame->height > 0) {
-            uint32_t stride = frame->stride > 0 ? frame->stride : frame->width * 4;
-            QImage img(frame->pixels.data(), static_cast<int>(frame->width),
-                       static_cast<int>(frame->height), static_cast<int>(stride),
-                       QImage::Format_ARGB32);
-            QPixmap pix = QPixmap::fromImage(img).scaled(
-                m_previewImageLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            m_previewImageLabel->setPixmap(pix);
-        }
+        renderPreviewFrame(tick);
     });
     previewLayout->addWidget(m_miniTimeline);
 

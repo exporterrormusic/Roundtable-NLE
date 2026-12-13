@@ -181,6 +181,7 @@ void ComfyPanel::editRenderMask()
     if (!selected || framingMode()) return;
     stopShotPlayback();
     RenderVersion cleaned = *selected; // keep trim, tail pad and render settings
+    const auto session = m_viewSession;
     const auto shotKey = m_shots[static_cast<size_t>(m_selected)].key;
     const QFileInfo source(QString::fromStdString(cleaned.file));
     const QString ffmpeg = findFfmpeg();
@@ -301,6 +302,11 @@ void ComfyPanel::editRenderMask()
         return;
     }
 
+    // The encoder ran inside a modal event loop. Leave the temporary output
+    // uncommitted if another script or project took over in the meantime.
+    if (!currentSession() || session != m_viewSession || m_selected < 0 ||
+        m_selected >= static_cast<int>(m_shots.size()) ||
+        m_shots[static_cast<size_t>(m_selected)].key != shotKey) return;
     const QString base = source.dir().filePath(source.completeBaseName() + QStringLiteral("-masked"));
     QString finalPath = base + QStringLiteral(".mkv");
     for (int version = 2; QFileInfo::exists(finalPath); ++version)

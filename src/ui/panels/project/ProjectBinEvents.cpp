@@ -34,6 +34,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QRegularExpression>
+#include <QToolTip>
 #include <QTreeWidgetItem>
 #include <QUrl>
 
@@ -50,6 +51,20 @@
 #include <vector>
 
 namespace rt {
+
+namespace {
+QTreeWidgetItem* selectedBinRow(QTreeWidget* tree)
+{
+    if (!tree) return nullptr;
+    auto* current = tree->currentItem();
+    if (current && current->isSelected() && !current->isHidden()) return current;
+    // An explicit visible selection can outlive the current index, for
+    // example after filtering one item out of a multiple selection.
+    for (auto* row : tree->selectedItems())
+        if (!row->isHidden()) return row;
+    return nullptr;
+}
+} // namespace
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Bin clipboard — copy / paste / duplicate (Premiere-style, all item types)
@@ -329,23 +344,44 @@ bool ProjectBin::hasSelection() const noexcept
     return m_listWidget && !m_listWidget->selectedItems().isEmpty();
 }
 
+bool ProjectBin::copySequence(size_t index)
+{
+    if (!m_project || !m_project->refreshSequenceReferences()) return false;
+    const auto* source = m_project->sequence(index);
+    if (!source) return false;
+    // The clipboard may outlive its source. Bind every child before cloning
+    // so paste can resolve it by ID after insertions or reject a missing one.
+    m_clipboardSequence = source->clone();
+    m_clipboardItems.clear();
+    return true;
+}
+
+bool ProjectBin::duplicateSequence(size_t index)
+{
+    if (!m_project || !m_project->refreshSequenceReferences()) return false;
+    const auto* source = m_project->sequence(index);
+    if (!source) return false;
+    // Duplicate is independent of the user's clipboard.
+    auto copy = source->clone();
+    const auto taken = [this](const QString& name) {
+        for (size_t i = 0; i < m_project->sequenceCount(); ++i)
+            if (m_project->sequence(i)->name() == name.toStdString()) return true;
+        return false;
+    };
+    QString name = QString::fromStdString(source->name()) + QStringLiteral(" Copy");
+    if (taken(name)) name = nextNumberedName(name, taken);
+    copy->setName(name.toStdString());
+    return changeSequence(m_project->sequenceCount(), std::move(copy), "Duplicate Sequence");
+}
+
 bool ProjectBin::copySelection()
 {
     if (!m_listWidget) return false;
-    auto* selected = m_listWidget->currentItem();
+    auto* selected = selectedBinRow(m_listWidget);
     if (!selected) return false;
 
-    // Sequence → deep clone into the sequence clipboard.
-    if (m_project && selected->data(0, Qt::UserRole + 3).toBool()) {
-        size_t seqIdx = selected->data(0, Qt::UserRole + 4).toULongLong();
-        auto* seq = m_project->sequence(seqIdx);
-        if (!seq) return false;
-        m_clipboardSequence = seq->clone();
-        m_clipboardItems.clear();
-        spdlog::info("ProjectBin: copied sequence '{}' to clipboard",
-                     seq->name());
-        return true;
-    }
+    if (selected->data(0, Qt::UserRole + 3).toBool())
+        return copySequence(selected->data(0, Qt::UserRole + 4).toULongLong());
 
     // Media item or bin folder → snapshot into the item clipboard.
     const auto chosen = m_listWidget->selectedItems();
@@ -374,6 +410,7 @@ bool ProjectBin::pasteClipboard()
 {
     // ── Sequence paste ──
     if (m_clipboardSequence && m_project) {
+        if (!m_project->refreshSequenceReferences()) return false;
         auto dup = m_clipboardSequence->clone();
         auto nameTaken = [this](const QString& cand) {
             for (size_t i = 0; i < m_project->sequenceCount(); ++i) {
@@ -385,30 +422,11 @@ bool ProjectBin::pasteClipboard()
         };
         dup->setName(nextNumberedName(
             QString::fromStdString(dup->name()), nameTaken).toStdString());
-        if (m_commandStack) {
-            size_t newIdx = m_project->sequenceCount();
-            auto shared = std::make_shared<decltype(dup)>(std::move(dup));
-            m_commandStack->execute(std::make_unique<LambdaCommand>(
-                "Paste Sequence",
-                [this, shared]() {
-                    if (m_destroying.load(std::memory_order_acquire)) return;
-                    if (!*shared) return;
-                    m_project->addSequence(std::move(*shared));
-                    syncListView();
-                    emit sequencesChanged();
-                },
-                [this, newIdx]() {
-                    if (m_destroying.load(std::memory_order_acquire)) return;
-                    m_project->removeSequence(newIdx);
-                    syncListView();
-                    emit sequencesChanged();
-                }));
-        } else {
-            m_project->addSequence(std::move(dup));
-            syncListView();
-            emit sequencesChanged();
-        }
-        return true;
+        if (changeSequence(m_project->sequenceCount(), std::move(dup), "Paste Sequence"))
+            return true;
+        QToolTip::showText(mapToGlobal(rect().center()),
+            tr("Cannot paste this sequence. Check that its nested sources still exist in this project."), this);
+        return false;
     }
 
     // ── Media / asset paste ──
@@ -418,7 +436,7 @@ bool ProjectBin::pasteClipboard()
     // selection. Any other selection (or none) pastes at the bin root.
     QString targetBinPath;
     if (m_listWidget) {
-        QTreeWidgetItem* sel = m_listWidget->currentItem();
+        QTreeWidgetItem* sel = selectedBinRow(m_listWidget);
         if (sel && sel->data(0, Qt::UserRole + 2).toBool()) {
             QStringList segs;
             for (QTreeWidgetItem* p = sel; p; p = p->parent())
@@ -500,6 +518,9 @@ bool ProjectBin::pasteClipboard()
 
 bool ProjectBin::duplicateSelection()
 {
+    auto* selected = selectedBinRow(m_listWidget);
+    if (selected && selected->data(0, Qt::UserRole + 3).toBool())
+        return duplicateSequence(selected->data(0, Qt::UserRole + 4).toULongLong());
     if (!copySelection()) return false;
     return pasteClipboard();
 }
@@ -630,8 +651,7 @@ bool ProjectBin::eventFilter(QObject* obj, QEvent* event)
             if (de->mimeData()->hasUrls()) {
                 for (const QUrl& url : de->mimeData()->urls()) {
                     if (url.isLocalFile()) {
-                        std::filesystem::path p(url.toLocalFile().toStdString());
-                        createSequenceFromMedia(p);
+                        createSequenceFromMedia(utf8ToPath(url.toLocalFile().toStdString()));
                         break;
                     }
                 }
@@ -644,8 +664,7 @@ bool ProjectBin::eventFilter(QObject* obj, QEvent* event)
                 QByteArray mediaData = de->mimeData()->data("application/x-roundtable-media");
                 QStringList paths = QString::fromUtf8(mediaData).split('\n', Qt::SkipEmptyParts);
                 if (!paths.isEmpty()) {
-                    std::filesystem::path p(paths.first().trimmed().toStdString());
-                    createSequenceFromMedia(p);
+                    createSequenceFromMedia(utf8ToPath(paths.first().trimmed().toStdString()));
                 }
                 de->acceptProposedAction();
                 return true;
@@ -656,7 +675,7 @@ bool ProjectBin::eventFilter(QObject* obj, QEvent* event)
     // ── List widget: Copy / Paste / Delete for sequences ──
     if ((obj == m_listWidget || obj == m_listWidget->viewport()) && event->type() == QEvent::KeyPress && m_project) {
         auto* ke = static_cast<QKeyEvent*>(event);
-        auto* selected = m_listWidget->currentItem();
+        auto* selected = selectedBinRow(m_listWidget);
         bool isSeq = selected && selected->data(0, Qt::UserRole + 3).toBool();
         size_t seqIdx = isSeq
             ? selected->data(0, Qt::UserRole + 4).toULongLong()
@@ -685,6 +704,11 @@ bool ProjectBin::eventFilter(QObject* obj, QEvent* event)
                 return true;
         }
 
+        if (isSeq && ke->key() == Qt::Key_D && ke->modifiers() == Qt::ControlModifier) {
+            duplicateSequence(seqIdx);
+            return true;
+        }
+
         // Ctrl+V — paste the clipboard as an independent duplicate
         if (ke->matches(QKeySequence::Paste) && hasClipboard()) {
             pasteClipboard();
@@ -693,6 +717,7 @@ bool ProjectBin::eventFilter(QObject* obj, QEvent* event)
 
         // Delete / Backspace — handle deletion
         if (ke->key() == Qt::Key_Delete || ke->key() == Qt::Key_Backspace) {
+            if (!selected) return true;
             // ── Helpers for "propagate delete into timeline" (like Premiere Pro) ──
             struct TimelineRef { size_t seqIdx; size_t trackIdx; uint64_t clipId; };
             auto findTimelineRefs =
@@ -809,6 +834,27 @@ bool ProjectBin::eventFilter(QObject* obj, QEvent* event)
                 };
 
             auto allSelected = m_listWidget->selectedItems();
+
+            if (allSelected.size() > 1 && std::all_of(allSelected.begin(), allSelected.end(),
+                    [](auto* item) { return item->data(0, Qt::UserRole + 3).toBool(); })) {
+                // Preflight the whole group before touching history. Removing
+                // from the end keeps each remaining index valid.
+                std::vector<size_t> indices;
+                for (auto* item : allSelected) {
+                    const auto index = item->data(0, Qt::UserRole + 4).toULongLong();
+                    if (!m_project->canRemoveSequence(index)) {
+                        QToolTip::showText(mapToGlobal(rect().center()),
+                            tr("A selected sequence is used in a nested clip."), this);
+                        return true;
+                    }
+                    indices.push_back(index);
+                }
+                std::sort(indices.rbegin(), indices.rend());
+                if (m_commandStack) m_commandStack->beginMacro("Delete Sequences");
+                for (const auto index : indices) deleteSequence(index);
+                if (m_commandStack) m_commandStack->endMacro();
+                return true;
+            }
 
             // Multi-select: mass-delete selected items
             if (allSelected.size() > 1) {
@@ -943,33 +989,8 @@ bool ProjectBin::eventFilter(QObject* obj, QEvent* event)
                 return true;
             }
 
-            // Single selection: sequence
-            if (isSeq && m_project->sequenceCount() > 1) {
-                if (m_commandStack) {
-                    auto extracted = m_project->extractSequence(seqIdx);
-                    if (!extracted) return false;
-                    auto shared = std::make_shared<std::unique_ptr<Timeline>>(std::move(extracted));
-                    m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
-                        "Delete Sequence",
-                        [this, seqIdx]() {
-                            if (m_destroying.load(std::memory_order_acquire)) return;
-                            m_project->removeSequence(seqIdx);
-                            syncListView();
-                            emit sequencesChanged();
-                        },
-                        [this, seqIdx, shared]() {
-                            if (m_destroying.load(std::memory_order_acquire)) return;
-                            m_project->insertSequence(seqIdx, std::move(*shared));
-                            syncListView();
-                            emit sequencesChanged();
-                        }));
-                    syncListView();
-                    emit sequencesChanged();
-                } else {
-                    m_project->removeSequence(seqIdx);
-                    syncListView();
-                    emit sequencesChanged();
-                }
+            if (isSeq) {
+                deleteSequence(seqIdx);
                 return true;
             }
 

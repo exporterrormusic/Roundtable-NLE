@@ -25,12 +25,18 @@
 
 namespace rt {
 
+class Project;
+
 /// A Sequence (timeline) containing tracks, markers, and playback state.
 class Timeline
 {
 public:
     Timeline();
     ~Timeline();
+
+    /// Only live project sequences have an owner. Clones, snapshots and
+    /// extracted sequences are detached until inserted into a project.
+    [[nodiscard]] Project* owningProject() const noexcept { return m_owner; }
 
     // ── Track management ────────────────────────────────────────────────
     Track* addVideoTrack(const std::string& name = "");
@@ -124,6 +130,9 @@ public:
     void restoreFrom(const Timeline& snapshot);
 
 private:
+    friend class Project;
+    void setOwningProject(Project* owner) noexcept { m_owner = owner; }
+    Project* m_owner{nullptr};
     friend struct ModelDeltaAccess;   // undo rebuilds the layout in place
 
     uint64_t                           m_id;

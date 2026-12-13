@@ -41,11 +41,12 @@ struct CachedFrame;
 class FramePresenter
 {
 public:
-    /// Returns true if the frame was actually displayed.
+    /// True means the sink accepted this frame. A GUI sink may still
+    /// coalesce it with a later frame before viewport submission.
     using PresentCallback = std::function<
         bool(const std::shared_ptr<CachedFrame>& frame)>;
 
-    /// Called after each successful present (for UI update signals).
+    /// Called after each accepted callback (for UI update signals).
     using PresentNotify = std::function<void(int64_t tick)>;
 
     FramePresenter();

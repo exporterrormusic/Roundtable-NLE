@@ -141,6 +141,7 @@ bool SourceMonitor::eventFilter(QObject* watched, QEvent* event)
 void SourceMonitor::startSourceDrag(SourceDragMode mode)
 {
     if (!m_hasClip) return;
+    if (m_isSequence && m_seqTimelineGetter && !resolveSequenceTimeline()) return;
 
     auto region = sourceRegion();
     auto* mimeData = new QMimeData;
@@ -148,7 +149,7 @@ void SourceMonitor::startSourceDrag(SourceDragMode mode)
     if (m_isSequence) {
         // Sequence drag-out: encode sequence index + in/out
         mimeData->setData("application/x-roundtable-sequence",
-                          QByteArray::number(qulonglong(m_sequenceIndex)));
+                          QByteArray::number(qulonglong(sequenceIndex())));
         mimeData->setData("application/x-roundtable-sequence-duration",
                           QByteArray::number(qlonglong(m_clipDuration)));
         mimeData->setData("application/x-roundtable-source-in",

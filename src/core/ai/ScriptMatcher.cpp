@@ -611,6 +611,11 @@ Script Script::load(const std::string& pathOrContent)
         }
     }
 
+    return fromContent(content);
+}
+
+Script Script::fromContent(const std::string& content)
+{
     // Content-based detection
     std::string trimmed = trim(content);
     if (trimmed.size() > 0 && (trimmed[0] == '{' || trimmed[0] == '[')) {
@@ -844,6 +849,9 @@ std::string ScriptMatcher::metaphone(const std::string& word)
 ScriptMatcher::ScriptMatcher(const Script& script)
     : m_script(script)
 {
+    m_dialogue.reserve(m_script.lines.size());
+    for (const auto& line : m_script.lines)
+        m_dialogue.push_back(normalize(line.dialogue));
 }
 
 std::pair<const ScriptLine*, float>
@@ -854,9 +862,9 @@ ScriptMatcher::matchSegment(const std::string& segmentText) const
 
     std::string segClean = normalize(segmentText);
 
-    for (const auto& line : m_script.lines) {
-        std::string dialogueClean = normalize(line.dialogue);
-        float score = sequenceRatio(segClean, dialogueClean);
+    for (size_t j = 0; j < m_script.lines.size(); ++j) {
+        const auto& line = m_script.lines[j];
+        float score = sequenceRatio(segClean, m_dialogue[j]);
 
         if (score > bestScore) {
             bestScore = score;
@@ -891,7 +899,7 @@ ScriptMatcher::matchAllSegments(const std::vector<SegmentInput>& segments,
             if (!allowRetakes && usedLines.count(static_cast<int>(j)))
                 continue;
 
-            std::string dialogueClean = normalize(m_script.lines[j].dialogue);
+            const auto& dialogueClean = m_dialogue[j];
             float score = sequenceRatio(segClean, dialogueClean);
 
             // Sequential bias
@@ -983,52 +991,50 @@ std::vector<LineTake> findLineTakes(const std::vector<TimedWord>& words,
     // recording (free start/end in W). Every local maximum of the final
     // column is one read of the line. Match +2, mismatch -1, gap -1.
     std::vector<LineTake> candidates;
-    std::vector<int> score;
-    std::vector<uint8_t> dir;   // 0 diag, 1 up (extra recording word), 2 left (missing script word)
+    // Only these summaries of a traceback are used by the take detector.
+    // Propagate them along the winning path, preserving diagonal/up/left
+    // tie order. Storage is linear in recording and dialogue length.
+    struct Cell {
+        int score = 0;
+        int hits = 0;
+        int first = -1;
+        int last = -1;
+    };
+    std::vector<Cell> row;
+    std::vector<Cell> ends(static_cast<size_t>(n) + 1);
     for (const auto& line : lines) {
         const auto S = tokenize(line.dialogue);
         const int m = static_cast<int>(S.size());
         if (m == 0) continue;
-        const size_t cols = static_cast<size_t>(m) + 1;
-        score.assign(static_cast<size_t>(n + 1) * cols, 0);
-        dir.assign(score.size(), 0);
-        auto at = [cols](int i, int j) { return static_cast<size_t>(i) * cols + static_cast<size_t>(j); };
-        for (int j = 1; j <= m; ++j) { score[at(0, j)] = -j; dir[at(0, j)] = 2; }
+        row.assign(static_cast<size_t>(m) + 1, Cell{});
+        for (int j = 1; j <= m; ++j) row[j].score = -j;
         for (int i = 1; i <= n; ++i) {
-            dir[at(i, 0)] = 1;   // score 0: a take may start anywhere
+            Cell diagonal{};
             for (int j = 1; j <= m; ++j) {
-                int best = score[at(i - 1, j - 1)] + (W[i - 1] == S[j - 1] ? 2 : -1);
-                uint8_t d = 0;
-                if (score[at(i - 1, j)] - 1 > best) { best = score[at(i - 1, j)] - 1; d = 1; }
-                if (score[at(i, j - 1)] - 1 > best) { best = score[at(i, j - 1)] - 1; d = 2; }
-                score[at(i, j)] = best;
-                dir[at(i, j)] = d;
+                const Cell up = row[j];
+                const Cell& left = row[j - 1];
+                const bool match = W[i - 1] == S[j - 1];
+                Cell best = diagonal;
+                best.score += match ? 2 : -1;
+                if (match) {
+                    if (!best.hits) best.first = i - 1;
+                    ++best.hits;
+                    best.last = i - 1;
+                }
+                if (up.score - 1 > best.score) { best = up; --best.score; }
+                if (left.score - 1 > best.score) { best = left; --best.score; }
+                diagonal = up;
+                row[j] = best;
             }
+            ends[i] = row[m];
         }
 
         const int minHits = std::min(m, 2);
         for (int i = 1; i <= n; ++i) {
-            const int s = score[at(i, m)];
+            const auto [s, hits, first, last] = ends[i];
             if (s <= 0) continue;
-            if (i > 1 && score[at(i - 1, m)] >= s) continue;   // not a local max
-            if (i < n && score[at(i + 1, m)] > s) continue;
-
-            int hits = 0, first = -1, last = -1;
-            for (int ti = i, tj = m; ti > 0 && tj > 0; ) {
-                const uint8_t d = dir[at(ti, tj)];
-                if (d == 0) {
-                    if (W[ti - 1] == S[tj - 1]) {
-                        ++hits;
-                        first = ti - 1;
-                        if (last < 0) last = ti - 1;
-                    }
-                    --ti; --tj;
-                } else if (d == 1) {
-                    --ti;
-                } else {
-                    --tj;
-                }
-            }
+            if (i > 1 && ends[i - 1].score >= s) continue;
+            if (i < n && ends[i + 1].score > s) continue;
             const float coverage = static_cast<float>(hits) / static_cast<float>(m);
             if (hits < minHits || coverage < minCoverage || first < 0) continue;
 

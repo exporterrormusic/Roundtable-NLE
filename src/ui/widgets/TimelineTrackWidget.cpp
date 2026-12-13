@@ -6,6 +6,7 @@
 #include "widgets/TimelineTrackWidget.h"
 #include "widgets/TimelineClipWidget.h"
 #include "Theme.h"
+#include "WorkspaceTheme.h"
 
 #include "timeline/TimelineLayoutEngine.h"
 #include "timeline/Track.h"
@@ -17,10 +18,12 @@
 
 #ifdef ROUNDTABLE_HAS_SPINE
 #include "timeline/SpineClip.h"
+#include "timeline/GraphicClip.h"
 #include "spine/AnimationVideoCache.h"
 #endif
 
 #include <QPainter>
+#include <QPaintEvent>
 #include <QMouseEvent>
 #include <QToolTip>
 #include <QHelpEvent>
@@ -34,6 +37,29 @@
 #include <utility>
 
 namespace rt {
+
+namespace {
+/// What a text clip says, for its timeline name: the words of its text
+/// objects (topmost first, line breaks folded), as Premiere names a graphic
+/// after its text. Empty when the clip has no text or the user named it
+/// (any label other than the "Text"/"Graphic" the app gives new clips).
+QString graphicTextName(const Clip& clip)
+{
+    if (clip.clipType() != ClipType::Graphic) return {};
+    const std::string& label = clip.label();
+    if (!label.empty() && label != "Text" && label != "Graphic") return {};
+    const auto& gc = static_cast<const GraphicClip&>(clip);
+    QStringList parts;
+    for (size_t i = gc.layerCount(); i > 0; --i) {
+        const GraphicLayer* layer = gc.layer(i - 1);
+        if (!layer || layer->layerType() != GraphicLayerType::Text) continue;
+        const QString words = QString::fromStdString(
+            static_cast<const TextLayer*>(layer)->text()).simplified();
+        if (!words.isEmpty()) parts << words;
+    }
+    return parts.join(QStringLiteral("  ·  "));
+}
+} // namespace
 
 
 TimelineTrackWidget::TimelineTrackWidget(QWidget* parent)
@@ -68,6 +94,7 @@ void TimelineTrackWidget::setTrack(const Track* track, size_t trackIndex)
     if (m_track != track) {
         m_draggedSet.clear();
         m_ghostDragActive = false;
+        m_razorTick = -1;
     }
     m_track = track;
     m_trackIndex = trackIndex;
@@ -153,6 +180,7 @@ void TimelineTrackWidget::setSnapIndicatorTick(int64_t tick)
 
 void TimelineTrackWidget::setHoverEdgeTick(int64_t tick)
 {
+    if (m_hoverEdgeTick == tick) return;
     m_hoverEdgeTick = tick;
     update();
 }
@@ -176,14 +204,23 @@ void TimelineTrackWidget::setEditPointTick(int64_t tick, EditPointSide side)
 
 void TimelineTrackWidget::setRazorTick(int64_t tick)
 {
-    if (m_razorTick != tick) {
-        m_razorTick = tick;
-        update();
+    if (m_razorTick == tick) return;
+    const auto previous = std::exchange(m_razorTick, tick);
+    if (!m_engine) return;
+
+    // Keep the two strips disjoint even when the mouse jumps across a row.
+    // Allow for the 4 px arrowhead on either side and antialiasing.
+    QRegion dirty;
+    for (const auto time : {previous, tick}) {
+        if (time < 0) continue;
+        const double x = m_engine->timeToPixelX(time);
+        if (x >= 0 && x <= width())
+            dirty += QRect(qRound(x) - 6, 0, 13, height());
     }
+    if (!dirty.isEmpty()) update(dirty);
 }
 
-void TimelineTrackWidget::setWaveformCache(
-    const std::unordered_map<uint64_t, std::vector<float>>* cache)
+void TimelineTrackWidget::setWaveformCache(const TimelineWaveformCache* cache)
 {
     m_waveformCache = cache;
 }
@@ -193,12 +230,6 @@ double TimelineTrackWidget::waveformClipFractionAtPixel(
 {
     if (!(clipWidth > 0.0)) return 0.0;
     return std::clamp((pixelX - clipLeft) / clipWidth, 0.0, 1.0);
-}
-
-void TimelineTrackWidget::setThumbnailCache(
-    const std::unordered_map<uint64_t, QPixmap>* cache)
-{
-    m_thumbnailCache = cache;
 }
 
 void TimelineTrackWidget::setAnimVideoCache(const AnimationVideoCache* cache)
@@ -233,9 +264,12 @@ bool TimelineTrackWidget::event(QEvent* event)
                         .arg(f, 2, 10, QChar('0'));
                 };
 
-                QString name = clip->label().empty()
-                    ? TimelineClipWidget::typeName(clip->clipType())
-                    : QString::fromStdString(clip->label());
+                QString name = graphicTextName(*clip);
+                if (name.isEmpty())
+                    name = clip->label().empty()
+                        ? TimelineClipWidget::typeName(clip->clipType())
+                        : QString::fromStdString(clip->label());
+                name = name.toHtmlEscaped();
                 QString tip = QString("<b>%1</b><br>"
                                       "In: %2 &nbsp; Out: %3<br>"
                                       "Duration: %4<br>"
@@ -265,20 +299,6 @@ void TimelineTrackWidget::paintEvent(QPaintEvent* event)
         return;
     }
 
-    // Unconditional one-shot diagnostic for every track widget
-    static std::set<std::string> s_loggedTracks;
-    if (m_track && s_loggedTracks.find(m_track->name()) == s_loggedTracks.end()) {
-        s_loggedTracks.insert(m_track->name());
-        spdlog::info("PAINT-FIRST: track='{}' visible={} size={}x{} pos=({},{}) "
-                     "parent={} parentVisible={} clips={} engine={}",
-                     m_track->name(), isVisible(), width(), height(),
-                     x(), y(),
-                     (parentWidget() ? "yes" : "no"),
-                     (parentWidget() ? parentWidget()->isVisible() : false),
-                     m_track->clipCount(),
-                     (m_engine ? "yes" : "no"));
-    }
-
     if (!m_engine || !m_track) { --s_paintDepth; return; }
 
     auto paintT0 = std::chrono::steady_clock::now();
@@ -286,7 +306,8 @@ void TimelineTrackWidget::paintEvent(QPaintEvent* event)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    const auto& tc = Theme::colors();
+    const bool dual = WorkspaceTheme::enabled(this);
+    const auto& tc = WorkspaceTheme::colors(dual);
     const QRect dirtyRect = event->rect();
 
     // ── Divider track: flat near-black separator bar, no clips ──────────
@@ -307,6 +328,7 @@ void TimelineTrackWidget::paintEvent(QPaintEvent* event)
     // Track background
     QColor bgColor = (m_track->type() == TrackType::Video)
                          ? tc.trackBg : tc.trackBgAlt;
+    if (dual) bgColor = QColor::fromRgb(0x191919);
     // Caption (subtitle) track gets a clearly distinct tint (blended ~35%
     // toward the accent) so it never looks like just another video track.
     if (m_track->isCaptionTrack()) {
@@ -315,21 +337,18 @@ void TimelineTrackWidget::paintEvent(QPaintEvent* event)
                          (bgColor.green() * 65 + a.green() * 35) / 100,
                          (bgColor.blue()  * 65 + a.blue()  * 35) / 100);
     }
-    painter.fillRect(dirtyRect, bgColor);
+    painter.fillRect(rect(), bgColor);
 
     // Bottom border (only if dirty rect touches the bottom edge)
     if (dirtyRect.bottom() >= height() - 2) {
         // Caption track gets a thick accent separator so it reads as a
         // distinct, pinned region clearly divided from the video tracks below.
-        if (m_track->isCaptionTrack()) {
+        if (m_track->isCaptionTrack())
             painter.setPen(QPen(tc.accent, 2));
-            painter.drawLine(dirtyRect.left(), height() - 1,
-                             dirtyRect.right(), height() - 1);
-        } else {
-            painter.setPen(tc.trackDivider);
-            painter.drawLine(dirtyRect.left(), height() - 1,
-                             dirtyRect.right(), height() - 1);
-        }
+        else
+            painter.setPen(dual ? QColor::fromRgb(0x303030) : tc.trackDivider);
+        // Keep antialiased end caps at the track edges, even on strip paints.
+        painter.drawLine(0, height() - 1, width() - 1, height() - 1);
     }
 
     // Locked overlay — drawn after clips (see below)
@@ -347,8 +366,16 @@ void TimelineTrackWidget::paintEvent(QPaintEvent* event)
     // a clip starts past the right edge.
     const size_t clipCount = m_track->clipCount();
     if (clipCount > 0 && m_engine) {
-        // Convert dirty region left edge to timeline tick for binary search.
-        int64_t leftTick = m_engine->pixelXToTime(dirtyRect.left());
+        // event->rect() spans the space between the old and new blade. Merge
+        // only overlapping columns, allowing a pixel for antialiased strokes.
+        // Qt still clips the actual paint to the original damage region.
+        QRegion columns;
+        for (const QRect& part : event->region())
+            columns += QRect(part.left() - 1, 0, part.width() + 2, height());
+        // Neighboring selection glows, badges and offline hatching may
+        // extend into a dirty strip. Refine this bound per clip below.
+        const int margin = std::max(32, height());
+        const int64_t leftTick = m_engine->pixelXToTime(dirtyRect.left() - margin);
 
         // Binary search: find first clip whose timelineOut >= leftTick.
         size_t lo = 0, hi = clipCount;
@@ -361,18 +388,32 @@ void TimelineTrackWidget::paintEvent(QPaintEvent* event)
                 hi = mid;
         }
 
+        // Build once per paint because transition edits can change endpoints
+        // in place. Preserve transition order, including one-sided fades.
+        TransitionIndex transitions;
+        for (size_t i = 0; i < m_track->transitionCount(); ++i) {
+            const auto* transition = m_track->transition(i);
+            if (!transition) continue;
+            int64_t from, to;
+            transition->getRange(from, to);
+            if (m_engine->timeToPixelX(to) < dirtyRect.left() - 8 ||
+                m_engine->timeToPixelX(from) > dirtyRect.right() + 8) continue;
+            if (transition->leftClipId) transitions[transition->leftClipId].push_back(i);
+            if (transition->rightClipId && transition->rightClipId != transition->leftClipId)
+                transitions[transition->rightClipId].push_back(i);
+        }
         for (size_t i = lo; i < clipCount; ++i)
         {
             const auto* clip = m_track->clip(i);
             if (!clip) continue;
 
             double clipLeft = m_engine->timeToPixelX(clip->timelineIn());
-            if (clipLeft > dirtyRect.right() + 1) break;
+            if (clipLeft > dirtyRect.right() + margin) break;
 
             // Skip dragged clips on the first pass — they're re-painted
             // last so they always appear ABOVE any clip they overlap.
             if (m_draggedSet.count(i) > 0) continue;
-            paintClip(painter, i);
+            paintClip(painter, i, transitions, columns, dual);
         }
 
         // Second pass: dragged clips on top so the move preview is
@@ -384,8 +425,8 @@ void TimelineTrackWidget::paintEvent(QPaintEvent* event)
                 const auto* clip = m_track->clip(i);
                 if (!clip) continue;
                 double clipLeft = m_engine->timeToPixelX(clip->timelineIn());
-                if (clipLeft > dirtyRect.right() + 1) continue;
-                paintClip(painter, i);
+                if (clipLeft > dirtyRect.right() + margin) continue;
+                paintClip(painter, i, transitions, columns, dual);
             }
         }
     }
@@ -708,9 +749,10 @@ void TimelineTrackWidget::paintEvent(QPaintEvent* event)
     --s_paintDepth;
 }
 
-void TimelineTrackWidget::paintClip(QPainter& painter, size_t clipIndex)
+void TimelineTrackWidget::paintClip(QPainter& painter, size_t clipIndex,
+                                    const TransitionIndex& transitions, const QRegion& columns, bool dual)
 {
-    const auto& tc = Theme::colors();
+    const auto& tc = WorkspaceTheme::colors(dual);
     const Clip* clip = m_track->clip(clipIndex);
     if (!clip) return;
 
@@ -737,6 +779,13 @@ void TimelineTrackWidget::paintClip(QPainter& painter, size_t clipIndex)
     const bool rightEdgeOffscreen = qRect.right() > width() + kPaintMargin;
     if (qRect.left() < -kPaintMargin)  qRect.setLeft(-kPaintMargin);
     if (rightEdgeOffscreen)            qRect.setRight(width() + kPaintMargin);
+    // A selected border extends 4 px. Three 18 px badges can overhang
+    // the left edge of a short clip, and offline stripes span its height.
+    const int fringe = clip->isOffline() ? std::max(32, height()) : 4;
+    const int leftFringe = qRect.width() > 30 && qRect.width() < 60
+        ? std::max(32, fringe) : fringe;
+    if (!columns.intersects(qRect.adjusted(-leftFringe, 0, fringe, 0).toAlignedRect()))
+        return;
 
     bool selected = m_selectedSet.count(clipIndex) > 0;
 
@@ -783,14 +832,26 @@ void TimelineTrackWidget::paintClip(QPainter& painter, size_t clipIndex)
         style.borderColor = customColor.lighter(140);
     }
 
-    QString label = TimelineClipWidget::displayLabel(
-        clip->clipType(), QString::fromStdString(clip->label()));
+    if (dual) {
+        style.topLabel = true;
+        style.borderRadius = 1.0f;
+        style.borderColor = QColor::fromRgb(0x191919);
+        style.selectedBorderWidth = 1.5f;
+        style.selectedBorderColor = QColor::fromRgb(0xf0f0f0);
+        style.textColor = QColor::fromRgb(0xf8fbff);
+    }
+
+    // A text clip shows its words (as much as fits), not "G Text".
+    QString label = graphicTextName(*clip);
+    if (label.isEmpty())
+        label = TimelineClipWidget::displayLabel(
+            clip->clipType(), QString::fromStdString(clip->label()));
 
     TimelineClipWidget::paint(painter, qRect, style, label, selected, clip->isEnabled());
 
     // ── Per-clip render status bar (thin line at top — Premiere Pro style) ──
-    // Yellow=needs render, Green=rendered, Red=error
-    if (qRect.width() > 6) {
+    // In Dual Monitors the ruler carries normal render status. Keep clip errors visible.
+    if (qRect.width() > 6 && (!dual || clip->renderStatus() == 2)) {
         QColor statusColor;
         switch (clip->renderStatus()) {
         case 1:  statusColor = tc.success; break;
@@ -907,14 +968,13 @@ void TimelineTrackWidget::paintClip(QPainter& painter, size_t clipIndex)
 
     // ── Draw transition indicators (diagonal gradient overlays) ─────────
     const uint64_t clipId = clip->id();
-    for (size_t trI = 0; trI < m_track->transitionCount(); ++trI) {
+    const auto attached = transitions.find(clipId);
+    if (attached != transitions.end()) for (const auto trI : attached->second) {
         const Transition* trans = m_track->transition(trI);
         if (!trans) continue;
 
-        // Only draw if this transition involves this clip
         bool isLeft  = (trans->leftClipId == clipId);
         bool isRight = (trans->rightClipId == clipId);
-        if (!isLeft && !isRight) continue;
 
         int64_t tStart, tEnd;
         trans->getRange(tStart, tEnd);
@@ -1015,25 +1075,26 @@ void TimelineTrackWidget::paintClip(QPainter& painter, size_t clipIndex)
         auto it = m_waveformCache->find(clip->id());
         if (it != m_waveformCache->end())
         {
-            const auto& peaks = it->second;
-            if (!peaks.empty())
+            const auto& peaks = *it->second;
+            if (peaks.size() != 0)
             {
                 painter.save();
                 painter.setClipRect(qRect.adjusted(1, 1, -1, -1));
 
-                const double centerY = qRect.center().y();
-                const double halfH   = qRect.height() * 0.40; // 80% of clip height
+                // Keep the label clear of the waveform. Only the vertical
+                // drawing bounds change, never the time or peak sampling.
+                const double labelHeight = dual && qRect.width() >= style.minWidthForLabel &&
+                    !label.isEmpty() ? qMin(17.0, qRect.height() * 0.55) : 0.0;
+                const double centerY = qRect.center().y() + labelHeight / 2;
+                const double halfH = (qRect.height() - labelHeight) * 0.40;
                 const int peakCount  = static_cast<int>(peaks.size());
 
                 const double clipLeft = layoutRect.x;
                 const double clipWidth = layoutRect.width;
                 const double clipRight = clipLeft + clipWidth;
-                const int firstPixel = std::max(
-                    0, static_cast<int>(std::floor(std::max(clipLeft, 0.0))));
-                const int pastLastPixel = std::min(
-                    width(), static_cast<int>(std::ceil(
-                                 std::min(clipRight, static_cast<double>(width())))));
-                const int visiblePixelCount = std::max(0, pastLastPixel - firstPixel);
+                const int clipStart = static_cast<int>(std::floor(std::max(clipLeft, 0.0)));
+                const int clipEnd = static_cast<int>(std::ceil(
+                    std::min(clipRight, static_cast<double>(width()))));
 
                 // Map the clip's source window into peak indices.
                 // Peaks cover the entire file at 480-frame windows (48 kHz).
@@ -1052,35 +1113,39 @@ void TimelineTrackWidget::paintClip(QPainter& painter, size_t clipIndex)
                     return sourceTick / kPeakWindowFrames;
                 };
 
-                QColor wfCol = tc.waveformFg; wfCol.setAlpha(180);
+                QColor wfCol = dual ? QColor::fromRgb(0x294e88) : tc.waveformFg;
+                wfCol.setAlpha(dual ? 240 : 180);
                 painter.setPen(QPen(wfCol, 1.0));
 
                 // Batch all waveform lines into a single drawLines() call
                 // instead of per-pixel drawLine() for ~5x paint speedup.
                 QVector<QLineF> wfLines;
-                wfLines.reserve(visiblePixelCount);
+                for (const QRect& band : columns) {
+                    const int firstPixel = std::max(band.left(), clipStart);
+                    const int pastLastPixel = std::min(band.right() + 1, clipEnd);
+                    if (firstPixel >= pastLastPixel) continue;
+                    wfLines.reserve(wfLines.size() + pastLastPixel - firstPixel);
+                    double peakB = sourcePeakAtPixel(static_cast<double>(firstPixel));
+                    for (int x = firstPixel; x < pastLastPixel; ++x)
+                    {
+                        const double peakA = peakB;
+                        peakB = sourcePeakAtPixel(static_cast<double>(x + 1));
+                        const double lowPeak = std::min(peakA, peakB);
+                        const double highPeak = std::max(peakA, peakB);
+                        int p0 = static_cast<int>(std::clamp(
+                            std::floor(lowPeak), 0.0, static_cast<double>(peakCount - 1)));
+                        int p1 = static_cast<int>(std::clamp(
+                            std::ceil(highPeak), 1.0, static_cast<double>(peakCount)));
+                        if (p1 <= p0) p1 = std::min(p0 + 1, peakCount);
 
-                for (int x = firstPixel; x < pastLastPixel; ++x)
-                {
-                    const double peakA = sourcePeakAtPixel(static_cast<double>(x));
-                    const double peakB = sourcePeakAtPixel(static_cast<double>(x + 1));
-                    const double lowPeak = std::min(peakA, peakB);
-                    const double highPeak = std::max(peakA, peakB);
-                    int p0 = static_cast<int>(std::clamp(
-                        std::floor(lowPeak), 0.0, static_cast<double>(peakCount - 1)));
-                    int p1 = static_cast<int>(std::clamp(
-                        std::ceil(highPeak), 1.0, static_cast<double>(peakCount)));
-                    if (p1 <= p0) p1 = std::min(p0 + 1, peakCount);
+                        const float maxPeak = peaks.maximum(p0, p1);
 
-                    float maxPeak = 0.0f;
-                    for (int pi = p0; pi < p1 && pi < peakCount; ++pi)
-                        maxPeak = std::max(maxPeak, peaks[pi]);
+                        double amp = static_cast<double>(maxPeak) * halfH;
+                        if (amp < 0.5) continue; // skip tiny values
 
-                    double amp = static_cast<double>(maxPeak) * halfH;
-                    if (amp < 0.5) continue; // skip tiny values
-
-                    const double xPos = static_cast<double>(x);
-                    wfLines.append(QLineF(xPos, centerY - amp, xPos, centerY + amp));
+                        const double xPos = static_cast<double>(x);
+                        wfLines.append(QLineF(xPos, centerY - amp, xPos, centerY + amp));
+                    }
                 }
 
                 if (!wfLines.isEmpty())

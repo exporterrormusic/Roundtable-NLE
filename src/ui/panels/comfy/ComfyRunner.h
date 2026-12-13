@@ -13,8 +13,8 @@
  * A workflow VALIDATION error (HTTP 400) would fail every shot the same way,
  * so it stops the batch instead.
  *
- * Restart = kill whatever process tree listens on the server's port (plus
- * the one this runner launched) and relaunch the .bat.
+ * Only a process tree launched by this instance may be restarted.
+ * Local and remote attachments retry on the existing server.
  */
 
 #pragma once
@@ -32,6 +32,7 @@
 #include <QStringDecoder>
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -176,6 +177,8 @@ private:
     /// (update_absolute(step + 1)), one ahead of the console.
     bool           m_consoleDrivesStep{false};
     void waitForServer(bool wantAlive, int timeoutSec, Done then);
+    bool ownsServer() const;
+    void retireServer();
     void killServer(Done then);
     void restartServer(Done then);
 
@@ -183,12 +186,15 @@ private:
     QNetworkReply* get(const QString& path);
     QNetworkReply* postJson(const QString& path, const QJsonObject& body);
     void fireAndForget(const QString& path, const QJsonObject& body);
+    void cancelPrompt(const QString& url, const QString& id);
+    void unloadIfIdle();
     void upload(const QString& localPath, const QString& remoteName, Done then,
                 bool referenceImage = false);
 
     // Batch
     void nextJob();
     void runCurrentJob();
+    void uploadCurrent();
     void submitCurrent();
     void verifyH3Cutout(std::function<void()> then);
     /// Before a prompt that uses Roundtable's own nodes is queued: ask the
@@ -216,7 +222,13 @@ private:
     [[nodiscard]] RenderJob& current() { return m_jobs[static_cast<size_t>(m_index)]; }
 
     QNetworkAccessManager* m_net{nullptr};
+    QPointer<QNetworkReply> m_historyReply;
+    QPointer<QNetworkReply> m_downloadReply;
     QPointer<QProcess>     m_server;          ///< ComfyUI launched by us
+    struct ServerJob;
+    std::unique_ptr<ServerJob> m_serverJob;
+    QString                m_serverUrl;
+    bool                   m_attached{false};
     QString                m_serverLauncher;
     bool                   m_warming{false};
     QTimer*                m_pollTimer{nullptr};
@@ -233,7 +245,6 @@ private:
     bool                   m_running{false};
     bool                   m_stopRequested{false};
     QString                m_promptId;
-    bool                   m_sweptLeftovers{false}; ///< this batch asked the server to clear old batches' files
     QSet<QString>          m_verifiedNodes;   ///< Roundtable node types this server is known to have
     QString                m_batchId;         ///< prefix of every artifact key in this batch
     QString                m_clientId;

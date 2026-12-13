@@ -130,6 +130,10 @@ public:
     size_t addHistoryListener(HistoryListener listener);
     void removeHistoryListener(size_t id);
 
+    /// During both callbacks above, reports the command that triggered this
+    /// notification (including undo). False outside notifications and on clear.
+    [[nodiscard]] bool audioSessionChange() const noexcept { return m_audioSessionChange; }
+
     /// Maximum undo depth
     [[nodiscard]] size_t maxDepth() const noexcept { return m_maxDepth; }
     void setMaxDepth(size_t depth) noexcept { m_maxDepth = depth; }
@@ -169,6 +173,7 @@ private:
     std::deque<std::unique_ptr<Command>> m_redoStack;
     size_t                               m_maxDepth;
     ChangeCallback                       m_callback;
+    bool                                 m_audioSessionChange{false};
 
     // Macro recording state
     int                                   m_macroDepth{0};
@@ -178,8 +183,7 @@ private:
     bool                                  m_mergeSealed{false};
 
     void trimToMaxDepth();
-    void notifyChange();
-    void notifyHistory(HistoryEvent event);
+    void notifyChange(HistoryEvent event, bool audioSessionOnly);
 
     std::vector<std::pair<size_t, HistoryListener>> m_historyListeners;
     size_t m_nextHistoryListenerId{1};

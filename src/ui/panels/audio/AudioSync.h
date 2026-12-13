@@ -92,6 +92,7 @@
 #include "audiosync/SyncClip.h"
 #include "ai/Transcriber.h"    // For TranscriptionResult
 #include "ai/ShotPipeline.h"   // ShowPipelineState (per-session)
+#include "panels/audio/AudioSessionStore.h"
 #include "panels/audio/AudioSampleLoader.h"
 #include "panels/audio/AudioSyncPlayer.h"
 #include "panels/audio/ShowSession.h"
@@ -147,29 +148,7 @@ struct VoiceImportedAudioTrack {
 
 // ─── Script session data ─────────────────────────────────────────────────────
 
-/// A stored session corresponds to one loaded script and all data attached to it.
-struct ScriptSession
-{
-    std::unique_ptr<Script>                 script;
-    std::vector<SyncClip>                   clips;
-    std::string                             audioPath;
-    std::vector<std::string>                audioPaths;
-    std::unordered_map<std::string, AudioSampleData> audioSamples;
-    bool                                    scriptLoaded{false};
-    bool                                    audioImported{false};
-    bool                                    transcriptionDone{false};
-    bool                                    syncDone{false};
-    std::string                             displayName;
-    std::string                             sourceUrl;
-    std::string                             rawContent;    ///< Raw script text for offline restore
-    std::unordered_map<int, std::string>    lineAudioFile;
-    mutable std::unordered_map<std::string, QColor> characterColors;
-    std::vector<TranscriptionResult>        allTranscriptionResults;
-    std::unordered_map<std::string, std::string> shotOverrides; ///< see AudioSync::session().shotOverrides
-    ShowPipelineState                       pipeline;      ///< see AudioSync::session().pipeline
-};
-
-// ─── AudioSync panel ────────────────────────────────────────────────────────
+class Command;
 
 class AudioSync : public QWidget, public ShowSession
 {
@@ -234,11 +213,24 @@ public:
     /// Restore audio paths from QSettings (supplemental).
     void restoreAudioPaths(const QString& projectName);
 
+    /// Switch documents without discarding the previous project's live edits.
+    void bindAudioSessions(std::shared_ptr<AudioSessionStore> store);
+    [[nodiscard]] std::shared_ptr<AudioSessionStore> audioSessions() const { return m_sessions; }
+    [[nodiscard]] bool hasUnsavedChanges() const { return m_sessions->hasUnsavedChanges(); }
+    [[nodiscard]] uint64_t sessionRevision() const { return m_sessions->revision(); }
+    [[nodiscard]] uint64_t sessionGeneration() const noexcept override { return m_generation; }
+
     /// Serialize AudioSync state to a binary blob for .rtp file storage.
     [[nodiscard]] std::vector<uint8_t> serializeToBlob() const;
 
-    /// Restore AudioSync state from a binary blob loaded from .rtp file.
-    void deserializeFromBlob(const std::vector<uint8_t>& blob);
+    /// Validate all binary records without opening scripts or media.
+    [[nodiscard]] static bool validateBlob(const std::vector<uint8_t>& blob);
+    [[nodiscard]] static std::unique_ptr<DecodedAudioSync> decodeBlob(
+        const std::vector<uint8_t>& blob);
+    void installDecodedBlob(std::unique_ptr<DecodedAudioSync> decoded);
+
+    /// Failure or an absent blob leaves the current session untouched.
+    bool deserializeFromBlob(const std::vector<uint8_t>& blob);
 
     // ── Accessors (for testing) ─────────────────────────────────────────
 
@@ -377,7 +369,7 @@ public:
     bool setTakeInOut(int clipId, double start, double end) override;
     /// Framing / per-shot settings of the active script session. Saved with
     /// the project (AudioSync blob v8); edits need no extra notification.
-    [[nodiscard]] ShowPipelineState& pipeline() noexcept override { return session().pipeline; }
+    [[nodiscard]] ShowPipelineState& pipeline() noexcept override { return m_sessions->writablePipeline(); }
     [[nodiscard]] const ShowPipelineState& pipeline() const noexcept override { return session().pipeline; }
 
     /// Return the subset of script characters that have no default shot configured.
@@ -746,16 +738,14 @@ private:
     // Setup Panel (collapsible, below smart bar)
     QWidget*      m_setupPanel{nullptr};
 
-    // Script session management. Every loaded script's data lives in its
-    // session; the open one is m_scriptSessions[m_activeScriptKey].
-    std::unordered_map<std::string, ScriptSession> m_scriptSessions;
-    std::string m_activeScriptKey;   // key into m_scriptSessions, empty = none
-    /// Holds what is entered while no session exists for the open key
-    /// (audio imported before any script); moves into the first session.
-    ScriptSession m_scratchSession;
-    /// The open script's data: its session, else the scratch session.
-    [[nodiscard]] ScriptSession& session() noexcept;
-    [[nodiscard]] const ScriptSession& session() const noexcept;
+    std::shared_ptr<AudioSessionStore> m_sessions = std::make_shared<AudioSessionStore>();
+    uint64_t m_generation{1};
+    mutable std::unordered_map<std::string, QColor> m_characterColors;
+    [[nodiscard]] const ScriptSession& session() const noexcept { return m_sessions->current(); }
+    [[nodiscard]] ScriptSession& editSession() { return m_sessions->edit(m_sessions->activeKey); }
+    std::unique_ptr<Command> clipCommand(std::string description, std::function<void()> apply,
+                                         std::function<void()> undo);
+    void refreshBoundSession();
     /// The open script's data as the core sync algorithms take it.
     [[nodiscard]] audiosync::SyncSource syncSource() const;
     [[nodiscard]] static audiosync::SyncSource syncSourceOf(const ScriptSession& data);

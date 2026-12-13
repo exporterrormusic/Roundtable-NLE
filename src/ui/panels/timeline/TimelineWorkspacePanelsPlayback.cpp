@@ -231,16 +231,8 @@ void TimelineWorkspace::wirePlaybackSignals()
     if (m_scopesPanel) {
         connect(m_programMonitor, &ProgramMonitor::frameDisplayed,
                 this, [this](int64_t /*tick*/) {
-            auto* dockScopes = dockForPanel("Scopes");
-            if (dockScopes && !dockScopes->isVisible()) return;
-
-            auto frame = m_programMonitor->lastDisplayedFrame();
-            if (!frame) return;
-            if (!frame->ensurePixels()) return;
-            if (frame->pixels.empty() || frame->width == 0 || frame->height == 0) return;
-            m_scopesPanel->feedFrame(frame->pixels.data(),
-                                     static_cast<int>(frame->width),
-                                     static_cast<int>(frame->height));
+            if (m_scopesPanel && m_scopesPanel->isVisible())
+                m_scopesPanel->feedDisplayedFrame(m_programMonitor->lastDisplayedFrame());
         });
     }
 

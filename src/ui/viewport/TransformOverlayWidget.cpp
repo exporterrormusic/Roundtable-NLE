@@ -3,6 +3,7 @@
  */
 
 #include "viewport/TransformOverlayWidget.h"
+#include "ToolCursors.h"
 #include "viewport/OverlayMath.h"
 #include "timeline/KeyframeTrack.h"
 #include "timeline/Position2D.h"
@@ -23,7 +24,6 @@
 #include <QWheelEvent>
 #include <QPolygonF>
 #include <QCoreApplication>
-#include <QGuiApplication>
 #include <QApplication>
 
 #include <algorithm>
@@ -69,7 +69,7 @@ TransformOverlayWidget::TransformOverlayWidget(VulkanViewport* viewport,
     // (WA_TranslucentBackground with alpha=0) pass input through to the
     // native QWindow underneath.
     if (m_vulkanVp) {
-        connect(m_vulkanVp, &VulkanViewport::nativeLeftDoubleClicked,
+        connect(m_vulkanVp.data(), &VulkanViewport::nativeLeftDoubleClicked,
                 this, [this](const QPointF& globalPosition,
                              Qt::KeyboardModifiers modifiers) {
             const QPointF overlayPosition = QPointF(
@@ -91,7 +91,7 @@ TransformOverlayWidget::TransformOverlayWidget(VulkanViewport* viewport,
 TransformOverlayWidget::~TransformOverlayWidget()
 {
     qApp->removeEventFilter(this);
-    clearCursorOverride();  // never leave a dangling app override cursor
+    if (m_vulkanVp) m_vulkanVp->setViewportCursor(Qt::ArrowCursor);
     // m_inlineTextEdit is a parent-less top-level widget — delete it
     // explicitly so it doesn't leak when the overlay is destroyed.
     if (m_inlineTextEdit) {
@@ -110,19 +110,7 @@ void TransformOverlayWidget::setEditTool(uint8_t tool) noexcept
     // selected mask here: Effect Controls selects the path, then activates
     // Selection so its vertices/body move without moving the owning clip.
     m_editTool = tool;
-    // Immediately apply the correct cursor when switching tools.
-    if (tool == 7)  // zoom tool
-        applyCursor(zoomCursor());
-    else if (tool == 9)  // Pen Mask tool
-        applyCursor(penCursor());
-    else if (tool == 10 || tool == 11)  // Ellipse / Rectangle Mask tools
-        applyCursor(Qt::CrossCursor);
-    else if (tool == 6)  // text/type tool — I-beam like Premiere Pro
-        applyCursor(Qt::IBeamCursor);
-    else if (tool == 8)  // eyedropper
-        applyCursor(Qt::CrossCursor);
-    else
-        applyCursor(Qt::ArrowCursor);
+    applyToolCursor();
 }
 
 void TransformOverlayWidget::setMasks(std::vector<OpacityMask>* masks) noexcept
@@ -139,17 +127,22 @@ void TransformOverlayWidget::setMasks(std::vector<OpacityMask>* masks) noexcept
     update();
 }
 
-void TransformOverlayWidget::enterEvent(QEnterEvent* /*event*/)
+void TransformOverlayWidget::enterEvent(QEnterEvent* event)
 {
-    // Re-apply tool cursor when mouse enters overlay area.
-    if (m_editTool == 7)
-        applyCursor(zoomCursor());
-    else if (m_editTool == 9)
-        applyCursor(penCursor());
-    else if (m_editTool == 6)
-        applyCursor(Qt::IBeamCursor);
-    else if (m_editTool == 8 || isShapeMaskTool())
-        applyCursor(Qt::CrossCursor);
+    if (!m_drag) applyToolCursor();
+    QWidget::enterEvent(event);
+}
+
+void TransformOverlayWidget::leaveEvent(QEvent* event)
+{
+    if (!m_drag) applyCursor(Qt::ArrowCursor);
+    QWidget::leaveEvent(event);
+}
+
+void TransformOverlayWidget::hideEvent(QHideEvent* event)
+{
+    applyCursor(Qt::ArrowCursor);
+    QWidget::hideEvent(event);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -168,8 +161,8 @@ void TransformOverlayWidget::setTransformOverlay(const TransformOverlayInfo& inf
         return;
     }
     m_overlay = info;
-    if (!info.visible)
-        clearCursorOverride();  // no selection → no special cursor
+    if (!info.visible && !m_drag)
+        applyToolCursor();
     update();
 }
 
@@ -194,7 +187,7 @@ void TransformOverlayWidget::clearTransformOverlay()
     m_maskOwnerFollowsPrimary = false;
     m_secondaryOverlays.clear();
     m_drag.reset();
-    applyCursor(Qt::ArrowCursor);
+    applyToolCursor();
     update();
 }
 
@@ -316,149 +309,36 @@ void TransformOverlayWidget::applyCursor(Qt::CursorShape shape)
 
 void TransformOverlayWidget::applyCursor(const QCursor& cursor)
 {
-    // Per-window setCursor on a createWindowContainer'd Vulkan QWindow
-    // races with Qt's own cursor handling on every mouse-move, making the
-    // cursor flicker.  The application OVERRIDE cursor is authoritative —
-    // Qt forces it regardless of native-window quirks, with no race.
-    //
-    // "Plain arrow" means: no special affordance → drop any override.
-    // Anything else (scale / rotate / zoom / pen) → install or swap a
-    // single override (stack depth stays 0 or 1, so it's always balanced).
-    const bool wantSpecial =
-        !(cursor.shape() == Qt::ArrowCursor && cursor.pixmap().isNull());
+    // Opaque pixels receive events here, transparent pixels on the embedded
+    // Vulkan window. Neither surface owns an application override cursor.
+    if (this->cursor() != cursor) setCursor(cursor);
+    if (m_vulkanVp && (isVisible() || cursor.shape() == Qt::ArrowCursor))
+        m_vulkanVp->setViewportCursor(cursor);
+}
 
-    if (wantSpecial) {
-        if (m_haveCursorOverride)
-            QGuiApplication::changeOverrideCursor(cursor);
-        else {
-            QGuiApplication::setOverrideCursor(cursor);
-            m_haveCursorOverride = true;
-        }
-    } else {
-        clearCursorOverride();
+void TransformOverlayWidget::applyToolCursor()
+{
+    using ToolCursors::Kind;
+    Kind kind;
+    switch (m_editTool) {
+    case 6: applyCursor(Qt::IBeamCursor); return;
+    case 7: kind = Kind::ZoomIn; break;
+    case 8: kind = Kind::Eyedropper; break;
+    case 9: kind = Kind::Pen; break;
+    case 10: kind = Kind::Ellipse; break;
+    case 11: kind = Kind::Rectangle; break;
+    default: applyCursor(Qt::ArrowCursor); return;
     }
+    applyCursor(ToolCursors::get(kind, devicePixelRatioF()));
 }
 
-void TransformOverlayWidget::clearCursorOverride()
+Qt::CursorShape TransformOverlayWidget::scaleCursor(int handle) const
 {
-    if (m_haveCursorOverride) {
-        QGuiApplication::restoreOverrideCursor();
-        m_haveCursorOverride = false;
-    }
-}
-
-QCursor TransformOverlayWidget::rotateCursor()
-{
-    // Premiere-style curved arrow rotation cursor.
-    // 32×32 pixmap, arc with a single filled arrowhead at one end.
-    constexpr int SZ = 32;
-    constexpr float CX = SZ / 2.0f;
-    constexpr float CY = SZ / 2.0f;
-    constexpr float R  = 7.0f;  // arc radius (shrunk 30% from 10)
-
-    QPixmap pix(SZ, SZ);
-    pix.fill(Qt::transparent);
-
-    QPainter p(&pix);
-    p.setRenderHint(QPainter::Antialiasing, true);
-
-    // Arc spanning ~270° (from 45° to 315°)
-    QRectF arcRect(CX - R, CY - R, R * 2, R * 2);
-    int startAngle16 = 45 * 16;
-    int spanAngle16  = 270 * 16;
-
-    // Arrowhead at the start of the arc (45° position) — single filled triangle
-    constexpr float PI = 3.14159265f;
-    float a = 45.0f * PI / 180.0f;
-    float ex = CX + R * std::cos(a);
-    float ey = CY - R * std::sin(a);
-    // Tangent direction (CCW arc at this point)
-    float tx =  std::sin(a);
-    float ty =  std::cos(a);
-    float arrLen = 5.0f;
-    float arrHalf = 2.8f; // half-width of arrowhead base
-    // Tip of arrowhead along tangent
-    QPointF tip(ex + arrLen * tx, ey - arrLen * ty);
-    // Perpendicular to tangent
-    float px2 = -ty, py2 = -tx; // rotated 90° to get perpendicular in Qt coords
-    QPointF base1(ex + arrHalf * px2, ey - arrHalf * py2);
-    QPointF base2(ex - arrHalf * px2, ey + arrHalf * py2);
-
-    // Lambda to draw the full shape with a given pen + brush style
-    auto drawShape = [&](const QPen& pen, const QBrush& brush) {
-        p.setPen(pen);
-        p.setBrush(Qt::NoBrush);
-        p.drawArc(arcRect, startAngle16, spanAngle16);
-
-        // Filled arrowhead triangle
-        p.setBrush(brush);
-        QPolygonF arrow;
-        arrow << tip << base1 << base2;
-        p.drawPolygon(arrow);
-    };
-
-    // Black outline pass
-    drawShape(QPen(Qt::black, 4.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin),
-              QBrush(Qt::black));
-
-    // White inner pass
-    drawShape(QPen(Qt::white, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin),
-              QBrush(Qt::white));
-
-    p.end();
-    return QCursor(pix, SZ / 2, SZ / 2);
-}
-
-QCursor TransformOverlayWidget::penCursor()
-{
-    // A plain crosshair makes the exact point placement unambiguous. The old
-    // diagonal nib obscured its hot spot during tight Bezier work.
-    return QCursor(Qt::CrossCursor);
-}
-
-QCursor TransformOverlayWidget::zoomCursor()
-{
-    // Magnifying glass zoom cursor matching Premiere Pro's zoom tool.
-    // 32×32 pixmap, hot-spot at the lens center (12, 12).
-    constexpr int SZ = 32;
-    QPixmap pix(SZ, SZ);
-    pix.fill(Qt::transparent);
-
-    QPainter p(&pix);
-    p.setRenderHint(QPainter::Antialiasing, true);
-
-    // Lens circle: center (12, 12), radius 7
-    constexpr float CX = 12.0f;
-    constexpr float CY = 12.0f;
-    constexpr float R  = 7.0f;
-
-    // Handle: line from (18, 18) to (28, 28)
-    QPointF handleStart(CX + R * 0.85f, CY + R * 0.85f);
-    QPointF handleEnd(28.0f, 28.0f);
-
-    // Black outline
-    p.setPen(QPen(Qt::black, 4.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.setBrush(Qt::NoBrush);
-    p.drawEllipse(QPointF(CX, CY), R, R);
-    p.drawLine(handleStart, handleEnd);
-
-    // White inner
-    p.setPen(QPen(Qt::white, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.setBrush(Qt::NoBrush);
-    p.drawEllipse(QPointF(CX, CY), R, R);
-    p.drawLine(handleStart, handleEnd);
-
-    // Plus cross in center of lens
-    constexpr float CROSS = 4.0f;
-    p.setPen(QPen(Qt::black, 2.5, Qt::SolidLine, Qt::RoundCap));
-    p.drawLine(QPointF(CX - CROSS, CY), QPointF(CX + CROSS, CY));
-    p.drawLine(QPointF(CX, CY - CROSS), QPointF(CX, CY + CROSS));
-    p.setPen(QPen(Qt::white, 1.0, Qt::SolidLine, Qt::RoundCap));
-    p.drawLine(QPointF(CX - CROSS, CY), QPointF(CX + CROSS, CY));
-    p.drawLine(QPointF(CX, CY - CROSS), QPointF(CX, CY + CROSS));
-
-    p.end();
-    return QCursor(pix, static_cast<int>(CX), static_cast<int>(CY));
+    // Use the displayed diagonal so rotation and reflection follow the box.
+    QPointF corners[4];
+    computeOverlayCorners(corners);
+    const QPointF diagonal = corners[(handle + 2) % 4] - corners[handle];
+    return diagonal.x() * diagonal.y() < 0 ? Qt::SizeBDiagCursor : Qt::SizeFDiagCursor;
 }
 
 void TransformOverlayWidget::setSafeAreasVisible(bool visible)

@@ -26,6 +26,7 @@
 #include <QUrl>
 #include <QUrlQuery>
 #include <QUuid>
+#include <qt_windows.h>
 
 #include <spdlog/spdlog.h>
 
@@ -38,6 +39,12 @@ namespace {
 
 constexpr int kMaxPollFailures = 6;          // ~12 s of no answer → server is gone
 constexpr int kMaxAttempts = 3;              // retries always preserve quality
+
+bool localServer(const QString& url)
+{
+    const auto host = QUrl(url).host();
+    return QHostAddress(host).isLoopback() || host.compare("localhost", Qt::CaseInsensitive) == 0;
+}
 
 QString fmtDuration(qint64 ms)
 {
@@ -76,6 +83,38 @@ QString describeValidationError(const QJsonObject& body)
 }
 
 } // namespace
+
+// Put cmd.exe in the job at creation, before it can spawn Python. Closing our
+// handle ends only that tree, even if its wrapper exited or the port was reused.
+struct ComfyRunner::ServerJob
+{
+    HANDLE handle = CreateJobObjectW(nullptr, nullptr);
+    STARTUPINFOEXW info{};
+    std::vector<unsigned char> storage;
+
+    ~ServerJob()
+    {
+        if (info.lpAttributeList) DeleteProcThreadAttributeList(info.lpAttributeList);
+        if (handle) CloseHandle(handle);
+    }
+
+    bool prepare()
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!handle || !SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            return false;
+        SIZE_T bytes = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        if (!bytes) return false;
+        storage.resize(bytes);
+        auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes)) return false;
+        info.lpAttributeList = list;
+        return UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                         &handle, sizeof(handle), nullptr, nullptr);
+    }
+};
 
 QString ComfyRunner::serverCommandFromLauncher(const QString& launcherPath)
 {
@@ -163,13 +202,34 @@ QString ComfyRunner::renderingStatus(const RenderJob& job) const
 ComfyRunner::~ComfyRunner()
 {
     ++m_generation;
-    // A ComfyUI we launched holds ~20 GB of VRAM; don't leave it behind.
-    if (m_server && m_server->state() != QProcess::NotRunning) {
-        QProcess::execute(QStringLiteral("taskkill"),
-                          {QStringLiteral("/PID"), QString::number(m_server->processId()),
-                           QStringLiteral("/T"), QStringLiteral("/F")});
-        m_server->waitForFinished(5000);
+    retireServer();
+}
+
+bool ComfyRunner::ownsServer() const
+{
+    return m_server && m_serverJob && m_server->state() == QProcess::Running
+        && m_serverUrl == m_config.url && !m_attached;
+}
+
+void ComfyRunner::retireServer()
+{
+    QProcess* process = m_server;
+    m_server = nullptr;
+    m_serverUrl.clear();
+    if (process) {
+        process->disconnect(this);
+        // QProcess's destructor waits for exit. Let the event loop drain it.
+        process->setParent(nullptr);
+        if (process->state() == QProcess::NotRunning) {
+            process->deleteLater();
+        } else {
+            connect(process, &QProcess::finished, process, &QObject::deleteLater);
+            connect(process, &QProcess::errorOccurred, process, [process](QProcess::ProcessError error) {
+                if (error == QProcess::FailedToStart) process->deleteLater();
+            });
+        }
     }
+    m_serverJob.reset();
 }
 
 double ComfyRunner::secondsPerFrame() const noexcept
@@ -200,6 +260,45 @@ void ComfyRunner::fireAndForget(const QString& path, const QJsonObject& body)
 {
     QNetworkReply* reply = postJson(path, body);
     connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+}
+
+void ComfyRunner::cancelPrompt(const QString& url, const QString& id)
+{
+    if (id.isEmpty()) return;
+    // A late /prompt response may belong to an earlier server configuration.
+    QNetworkRequest request{QUrl(url + QStringLiteral("/queue"))};
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setTransferTimeout(10000);
+    const QJsonObject removal{{QStringLiteral("delete"), QJsonArray{id}}};
+    auto* reply = m_net->post(request, QJsonDocument(removal).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+    // Older servers ignore prompt_id on /interrupt. Never send that request
+    // on a shared connection, or after another prompt has taken its place.
+    if (!ownsServer() || m_config.url != url) return;
+    auto* queue = get(QStringLiteral("/queue"));
+    connect(queue, &QNetworkReply::finished, this, [this, queue, id, server = m_server]() {
+        queue->deleteLater();
+        if (!ownsServer() || m_server != server || queue->error() != QNetworkReply::NoError) return;
+        const auto jobs = QJsonDocument::fromJson(queue->readAll()).object().value("queue_running").toArray();
+        if (jobs.size() == 1 && jobs.first().toArray().at(1).toString() == id)
+            fireAndForget(QStringLiteral("/interrupt"), QJsonObject{{QStringLiteral("prompt_id"), id}});
+    });
+}
+
+void ComfyRunner::unloadIfIdle()
+{
+    if (!ownsServer()) return;
+    auto* queue = get(QStringLiteral("/queue"));
+    connect(queue, &QNetworkReply::finished, this, [this, queue, server = m_server, gen = m_generation]() {
+        queue->deleteLater();
+        if (gen != m_generation || !ownsServer() || m_server != server || m_running
+            || queue->error() != QNetworkReply::NoError) return;
+        const auto jobs = QJsonDocument::fromJson(queue->readAll()).object();
+        for (const auto name : {"queue_running", "queue_pending"})
+            if (!jobs.value(name).isArray() || !jobs.value(name).toArray().isEmpty()) return;
+        fireAndForget(QStringLiteral("/free"), QJsonObject{{QStringLiteral("unload_models"), true},
+                                                           {QStringLiteral("free_memory"), false}});
+    });
 }
 
 void ComfyRunner::upload(const QString& localPath, const QString& remoteName, Done then,
@@ -309,9 +408,9 @@ void ComfyRunner::ensureServer(Done then, bool onlyIfRunning)
     const qint64 gen = m_generation;
     checkAlive([this, then, gen, onlyIfRunning](bool alive, const QString& entry) {
         if (gen != m_generation) return;
-        const bool owned = m_server && m_server->state() != QProcess::NotRunning;
-        const QString host = QUrl(m_config.url).host();
-        const bool local = QHostAddress(host).isLoopback() || host.compare("localhost", Qt::CaseInsensitive) == 0;
+        const bool owned = ownsServer();
+        const bool local = localServer(m_config.url);
+        if (alive && !owned) m_attached = true;
         const bool knownEntry = alive && local && QDir::isAbsolutePath(entry);
         const QString wanted = launcherEntryPoint(m_config.launcher);
         const bool wrongEntry = knownEntry && !wanted.isEmpty() && QFileInfo(entry) != QFileInfo(wanted);
@@ -326,8 +425,7 @@ void ComfyRunner::ensureServer(Done then, bool onlyIfRunning)
                 reject(QStringLiteral("Set an existing launcher for the selected engine in SETTINGS."));
                 return;
             }
-            if (wrongEntry && QFileInfo(entry) != QFileInfo(launcherEntryPoint(m_config.otherLauncher))
-                && (!owned || QFileInfo(entry) != QFileInfo(launcherEntryPoint(m_serverLauncher)))) {
+            if (!owned || (wrongEntry && QFileInfo(entry) != QFileInfo(launcherEntryPoint(m_serverLauncher)))) {
                 reject(QStringLiteral("Another ComfyUI installation is listening at %1 (%2). Check the launcher or URL.")
                      .arg(m_config.url, entry));
                 return;
@@ -357,14 +455,13 @@ void ComfyRunner::ensureServer(Done then, bool onlyIfRunning)
             return;
         }
         if (alive) { then(true, {}); return; }
-        // A ComfyUI we launched is still loading (e.g. "Start ComfyUI now"
-        // then RENDER): wait for it.  Launching a second one used to discard
-        // the first QProcess, which kills only cmd.exe — the orphaned python
-        // then crashes on its next print (broken stdout pipe, Errno 22) and
-        // custom node packs fail to import ("Node '…' not found").
-        if (m_server && m_server->state() != QProcess::NotRunning) {
+        if (owned) {
             emit log(QStringLiteral("ComfyUI is still starting…"));
             waitForServer(true, m_config.serverStartTimeoutSec, then);
+            return;
+        }
+        if (!local || m_attached) {
+            then(onlyIfRunning, QStringLiteral("ComfyUI is not running at %1").arg(m_config.url));
             return;
         }
         if (onlyIfRunning) then(true, {}); else startServer(then);
@@ -376,6 +473,7 @@ void ComfyRunner::launchServer(const QString& url, const QString& launcher, cons
     if (m_running) return;
     if (m_warming) { emit log(QStringLiteral("ComfyUI is still starting…")); return; }
     m_warming = true;
+    m_attached = false;
     emit serverStartupChanged();
     m_config.url = url;
     m_config.launcher = launcher;
@@ -395,35 +493,18 @@ void ComfyRunner::startServer(Done then)
         then(false, QStringLiteral("ComfyUI is not running and no launcher (.bat) is set"));
         return;
     }
-    if (m_server && m_server->state() != QProcess::NotRunning) {
-        // Never just delete a running QProcess: that ends cmd.exe but orphans
-        // the python server with a dead stdout. End the whole tree, without
-        // blocking the UI thread: continue once it has exited, or after 5 s.
-        QProcess::startDetached(QStringLiteral("taskkill"),
-                                {QStringLiteral("/PID"), QString::number(m_server->processId()),
-                                 QStringLiteral("/T"), QStringLiteral("/F")});
-        QProcess* old = m_server;
-        const qint64 gen = m_generation;
-        auto resumed = std::make_shared<bool>(false);
-        auto resume = [this, old, then, gen, resumed]() {
-            if (*resumed) return;
-            *resumed = true;
-            if (gen != m_generation) return;
-            if (m_server == old) {   // drop it so the retry does not kill again
-                m_server->disconnect(this);
-                m_server->deleteLater();
-                m_server = nullptr;
-            }
-            startServer(then);
-        };
-        connect(old, &QProcess::finished, this, [resume](int, QProcess::ExitStatus) { resume(); });
-        QTimer::singleShot(5000, this, resume);
+    if (!localServer(m_config.url) || m_attached || (m_server && m_server->state() != QProcess::NotRunning)) {
+        then(false, QStringLiteral("Cannot launch a local server for %1").arg(m_config.url));
         return;
     }
-    if (m_server) {
-        m_server->disconnect(this);
-        m_server->deleteLater();
+    retireServer();
+    m_serverJob = std::make_unique<ServerJob>();
+    if (!m_serverJob->prepare()) {
+        m_serverJob.reset();
+        then(false, QStringLiteral("Could not create the ComfyUI process group"));
+        return;
     }
+    m_serverUrl = m_config.url;
     emit log(QStringLiteral("Starting ComfyUI: %1").arg(QDir::toNativeSeparators(m_config.launcher)));
     m_server = new QProcess(this);
     m_serverLauncher = m_config.launcher;
@@ -456,12 +537,27 @@ void ComfyRunner::startServer(Done then)
     m_serverDecoder.resetState();
     m_serverLineBuf.clear();
     connect(m_server, &QProcess::readyRead, this, &ComfyRunner::onServerOutput);
-    m_server->start();
-    if (!m_server->waitForStarted(10000)) {
+    m_server->setCreateProcessArgumentsModifier([job = m_serverJob.get()](QProcess::CreateProcessArguments* args) {
+        job->info.StartupInfo = *args->startupInfo;
+        job->info.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+        args->startupInfo = &job->info.StartupInfo;
+        args->flags |= EXTENDED_STARTUPINFO_PRESENT;
+    });
+    const qint64 gen = m_generation;
+    auto* process = m_server.data();
+    connect(process, &QProcess::errorOccurred, this, [this, gen, then](QProcess::ProcessError error) {
+        if (gen == m_generation && error == QProcess::FailedToStart)
+            then(false, QStringLiteral("could not run %1").arg(m_config.launcher));
+    });
+    connect(process, &QProcess::started, this, [this, gen, then]() {
+        if (gen == m_generation) waitForServer(true, m_config.serverStartTimeoutSec, then);
+    });
+    QTimer::singleShot(10000, this, [this, process, gen, then]() {
+        if (gen != m_generation || process != m_server || process->state() != QProcess::Starting) return;
+        retireServer();
         then(false, QStringLiteral("could not run %1").arg(m_config.launcher));
-        return;
-    }
-    waitForServer(true, m_config.serverStartTimeoutSec, then);
+    });
+    process->start();
 }
 
 void ComfyRunner::onServerOutput()
@@ -507,8 +603,9 @@ void ComfyRunner::waitForServer(bool wantAlive, int timeoutSec, Done then)
     clock->start();
     auto tick = std::make_shared<std::function<void()>>();
     const qint64 gen = m_generation;
-    *tick = [this, wantAlive, timeoutSec, then, clock, tick, gen]() {
-        if (gen != m_generation) return;
+    *tick = [this, wantAlive, timeoutSec, then, clock, weak = std::weak_ptr(tick), gen]() {
+        auto tick = weak.lock();
+        if (!tick || gen != m_generation) return;
         checkAlive([this, wantAlive, timeoutSec, then, clock, tick, gen](bool alive, const QString&) {
             if (gen != m_generation) return;
             if (alive == wantAlive) { then(true, {}); return; }
@@ -529,59 +626,28 @@ void ComfyRunner::waitForServer(bool wantAlive, int timeoutSec, Done then)
 
 void ComfyRunner::killServer(Done then)
 {
-    // Every process listening on the port, plus the tree we launched.
-    // Asynchronous: PowerShell takes seconds to start, and this used to wait
-    // for it (up to 20 s) and then for each taskkill on the UI thread.
-    const int port = QUrl(m_config.url).port(8188);
-    auto* ps = new QProcess(this);
-    auto finished = std::make_shared<bool>(false);
-    auto proceed = [this, ps, then, finished]() {
-        if (*finished) return;
-        *finished = true;
-        QSet<QString> pids;
-        for (const QString& tok : QString::fromLocal8Bit(ps->readAllStandardOutput())
-                                      .split(QRegularExpression(QStringLiteral("\\s+")),
-                                             Qt::SkipEmptyParts))
-            if (tok.toLongLong() > 0) pids.insert(tok);
-        ps->deleteLater();
-        if (m_server && m_server->state() != QProcess::NotRunning)
-            pids.insert(QString::number(m_server->processId()));
-        for (const QString& pid : pids) {
-            emit log(QStringLiteral("Stopping ComfyUI (PID %1)").arg(pid));
-            QProcess::startDetached(QStringLiteral("taskkill"),
-                                    {QStringLiteral("/PID"), pid, QStringLiteral("/T"),
-                                     QStringLiteral("/F")});
-        }
-        if (pids.isEmpty()) {
-            checkAlive([then](bool alive, const QString&) {
-                then(!alive, alive ? QStringLiteral("Could not identify the process listening on the ComfyUI port.") : QString());
-            });
-            return;
-        }
-        waitForServer(false, 60, then);   // polls until the port is free
-    };
-    connect(ps, &QProcess::finished, this, [proceed](int, QProcess::ExitStatus) { proceed(); });
-    connect(ps, &QProcess::errorOccurred, this, [proceed](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) proceed();   // still end our own tree
-    });
-    QTimer::singleShot(20000, ps, [ps]() { ps->kill(); });   // -> finished -> proceed
-    ps->start(QStringLiteral("powershell"),
-              {QStringLiteral("-NoProfile"), QStringLiteral("-Command"),
-               QStringLiteral("(Get-NetTCPConnection -LocalPort %1 -State Listen -ErrorAction SilentlyContinue).OwningProcess")
-                   .arg(port)});
+    if (!ownsServer()) {
+        then(false, QStringLiteral("Cannot restart a ComfyUI server started outside this instance"));
+        return;
+    }
+    emit log(QStringLiteral("Stopping ComfyUI (PID %1)").arg(m_server->processId()));
+    retireServer();
+    waitForServer(false, 10, then);
 }
 
 void ComfyRunner::restartServer(Done then)
 {
-    if (m_config.launcher.isEmpty() || !QFileInfo::exists(m_config.launcher)) {
-        emit log(QStringLiteral("Cannot restart ComfyUI: no launcher (.bat) set — retrying on the running server"));
+    m_verifiedNodes.clear();
+    if (!ownsServer() || !QFileInfo(m_config.launcher).isFile()) {
+        // A crashed child is relaunched by ensureServer after a fresh probe.
+        // A shared endpoint must never be restarted, even with a launcher set.
         then(true, {});
         return;
     }
     const qint64 gen = m_generation;
-    m_verifiedNodes.clear();   // a restarted server may load different node packs
-    killServer([this, then, gen](bool, const QString&) {
+    killServer([this, then, gen](bool ok, const QString& error) {
         if (gen != m_generation) return;
+        if (!ok) { then(false, error); return; }
         // Let the driver actually release the VRAM before relaunching.
         QTimer::singleShot(3000, this, [this, then, gen]() {
             if (gen != m_generation) return;
@@ -637,7 +703,7 @@ void ComfyRunner::start(const Config& config, std::vector<RenderJob> jobs)
     m_done = m_failed = 0;
     m_uploadedWide.clear();
     m_verifiedNodes.clear();
-    m_sweptLeftovers = false;
+    m_attached = false;
     m_uploadedCloseUp.clear();
     ++m_generation;
     m_pollTimer->setInterval(std::max(20, m_config.pollIntervalMs));
@@ -678,8 +744,10 @@ void ComfyRunner::stop()
     if (!m_running) return;
     m_stopRequested = true;
     m_pollTimer->stop();
-    fireAndForget(QStringLiteral("/interrupt"), {});
+    cancelPrompt(m_config.url, m_promptId);
     ++m_generation;
+    if (m_downloadReply) m_downloadReply->abort();
+    if (m_historyReply) m_historyReply->abort();
     if (m_index >= 0 && m_index < static_cast<int>(m_jobs.size()) &&
         current().state == RenderJob::State::Running) {
         current().state = RenderJob::State::Pending;
@@ -725,15 +793,17 @@ bool ComfyRunner::cancelCurrent()
     if (index < 0) return false;
     m_pollTimer->stop();
     ++m_generation;   // drop the shot's pending callbacks (upload, queue, poll, download)
+    if (m_downloadReply) m_downloadReply->abort();
+    if (m_historyReply) m_historyReply->abort();
     const qint64 gen = m_generation;
     const QString promptId = m_promptId;
-    m_promptId.clear();
 
     RenderJob& job = current();
     job.state = RenderJob::State::Skipped;
     job.status = QStringLiteral("Stopped");
     job.step = job.steps = 0;
     releaseArtifacts(job);
+    m_promptId.clear();
     emit jobChanged(index);
     emit log(QStringLiteral("%1: render stopped; going on with the queue").arg(job.label));
 
@@ -741,11 +811,7 @@ bool ComfyRunner::cancelCurrent()
         nextJob();
         return true;
     }
-    // Interrupt only this prompt (an older server ignores the id and
-    // interrupts whatever runs, which is this prompt) and drop it in case it
-    // is still waiting in ComfyUI's queue.
-    fireAndForget(QStringLiteral("/interrupt"), QJsonObject{{QStringLiteral("prompt_id"), promptId}});
-    fireAndForget(QStringLiteral("/queue"), QJsonObject{{QStringLiteral("delete"), QJsonArray{promptId}}});
+    cancelPrompt(m_config.url, promptId);
     waitForPromptGone(promptId, 60, [this, gen]() {
         if (gen == m_generation) nextJob();
     });
@@ -755,8 +821,9 @@ bool ComfyRunner::cancelCurrent()
 void ComfyRunner::waitForPromptGone(const QString& promptId, int triesLeft, std::function<void()> then)
 {
     QNetworkReply* reply = get(QStringLiteral("/queue"));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, promptId, triesLeft, then]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, promptId, triesLeft, then, gen = m_generation]() {
         reply->deleteLater();
+        if (gen != m_generation) return;
         bool present = false;
         if (reply->error() == QNetworkReply::NoError) {
             const QJsonObject queue = QJsonDocument::fromJson(reply->readAll()).object();
@@ -765,8 +832,8 @@ void ComfyRunner::waitForPromptGone(const QString& promptId, int triesLeft, std:
                     if (item.toArray().at(1).toString() == promptId) present = true;
         }
         if (!present || triesLeft <= 1) { then(); return; }
-        QTimer::singleShot(500, this, [this, promptId, triesLeft, then]() {
-            waitForPromptGone(promptId, triesLeft - 1, then);
+        QTimer::singleShot(500, this, [this, promptId, triesLeft, then, gen]() {
+            if (gen == m_generation) waitForPromptGone(promptId, triesLeft - 1, then);
         });
     });
 }
@@ -774,6 +841,13 @@ void ComfyRunner::waitForPromptGone(const QString& promptId, int triesLeft, std:
 void ComfyRunner::releaseArtifacts(RenderJob& job)
 {
     if (!job.hasArtifacts) return;
+    // The current prompt may already be writing even before we receive its id.
+    // Preserve raw frames on cancellation or if finishing/downloading fails.
+    if (job.generated || (m_index >= 0 && &job == &current())) {
+        fireAndForget(QStringLiteral("/roundtable_batch/keep"),
+                      QJsonObject{{QStringLiteral("artifact_key"), job.artifactKey}});
+        return;
+    }
     job.hasArtifacts = false;
     fireAndForget(QStringLiteral("/roundtable_batch/release"),
                   QJsonObject{{QStringLiteral("artifact_key"), job.artifactKey}});
@@ -783,8 +857,7 @@ void ComfyRunner::releaseAfterEarlyEnd()
 {
     for (auto& job : m_jobs)
         releaseArtifacts(job);
-    fireAndForget(QStringLiteral("/free"), QJsonObject{{QStringLiteral("unload_models"), true},
-                                                       {QStringLiteral("free_memory"), false}});
+    unloadIfIdle();
 }
 
 void ComfyRunner::nextJob()
@@ -854,56 +927,47 @@ void ComfyRunner::runCurrentJob()
             return;
         }
 
-        if (!m_sweptLeftovers) {
-            // Files a crashed or killed batch left on the server are never
-            // reused (every batch has its own id): clear them before this one
-            // adds its own. Shots marked "keep" stay.
-            m_sweptLeftovers = true;
-            fireAndForget(QStringLiteral("/roundtable_batch/sweep"),
-                          QJsonObject{{QStringLiteral("batch_id"), m_batchId}});
-        }
-
         if (m_stage >= 2) {
             submitCurrent();
             return;
         }
 
-        // Reference images once per batch (they stay in ComfyUI's input folder).
-        auto uploadRefs = std::make_shared<std::function<void()>>();
-        *uploadRefs = [this, gen, uploadRefs]() {
-            if (gen != m_generation) return;
-            const bool closeUp = current().closeUp;
-            QString& uploaded = closeUp ? m_uploadedCloseUp : m_uploadedWide;
-            const QString& local = closeUp ? m_config.closeUpReference : m_config.wideReference;
-            if (!uploaded.isEmpty() || local.isEmpty()) {
-                // Driving clip next.
-                if (!QFileInfo(current().drivingVideo).isReadable()) {
-                    failCurrent(QStringLiteral("cannot read the shot's driving clip %1").arg(current().drivingVideo),
-                                /*retry=*/false);
-                    return;
-                }
-                setStatus(QStringLiteral("Uploading driving clip…"));
-                const QString remote = QFileInfo(current().drivingVideo).fileName();
-                upload(current().drivingVideo, remote, [this, gen](bool ok, const QString& nameOrErr) {
-                    if (gen != m_generation) return;
-                    if (!ok) { failCurrent(QStringLiteral("upload failed: ") + nameOrErr); return; }
-                    current().remoteVideo = nameOrErr;
-                    submitCurrent();
-                });
-                return;
-            }
-            setStatus(QStringLiteral("Uploading reference image…"));
-            const QString remote = (closeUp ? QStringLiteral("rt_ref_closeup_") : QStringLiteral("rt_ref_wide_"))
-                                 + QFileInfo(local).completeBaseName() + QStringLiteral(".png");
-            upload(local, remote, [this, gen, uploadRefs, closeUp](bool ok, const QString& nameOrErr) {
-                if (gen != m_generation) return;
-                if (!ok) { stopBatch(QStringLiteral("Reference image upload failed: ") + nameOrErr); return; }
-                (closeUp ? m_uploadedCloseUp : m_uploadedWide) = nameOrErr;
-                (*uploadRefs)();
-            }, true);
-        };
-        (*uploadRefs)();
+        uploadCurrent();
     });
+}
+
+void ComfyRunner::uploadCurrent()
+{
+    const qint64 gen = m_generation;
+    const bool closeUp = current().closeUp;
+    QString& uploaded = closeUp ? m_uploadedCloseUp : m_uploadedWide;
+    const QString& local = closeUp ? m_config.closeUpReference : m_config.wideReference;
+    if (!uploaded.isEmpty() || local.isEmpty()) {
+        // Driving clip next.
+        if (!QFileInfo(current().drivingVideo).isReadable()) {
+            failCurrent(QStringLiteral("cannot read the shot's driving clip %1").arg(current().drivingVideo),
+                        /*retry=*/false);
+            return;
+        }
+        setStatus(QStringLiteral("Uploading driving clip…"));
+        const QString remote = QFileInfo(current().drivingVideo).fileName();
+        upload(current().drivingVideo, remote, [this, gen](bool ok, const QString& nameOrErr) {
+            if (gen != m_generation) return;
+            if (!ok) { failCurrent(QStringLiteral("upload failed: ") + nameOrErr); return; }
+            current().remoteVideo = nameOrErr;
+            submitCurrent();
+        });
+        return;
+    }
+    setStatus(QStringLiteral("Uploading reference image…"));
+    const QString remote = (closeUp ? QStringLiteral("rt_ref_closeup_") : QStringLiteral("rt_ref_wide_"))
+                         + QFileInfo(local).completeBaseName() + QStringLiteral(".png");
+    upload(local, remote, [this, gen, closeUp](bool ok, const QString& nameOrErr) {
+        if (gen != m_generation) return;
+        if (!ok) { stopBatch(QStringLiteral("Reference image upload failed: ") + nameOrErr); return; }
+        (closeUp ? m_uploadedCloseUp : m_uploadedWide) = nameOrErr;
+        uploadCurrent();
+    }, true);
 }
 
 void ComfyRunner::submitCurrent()
@@ -1041,6 +1105,7 @@ void ComfyRunner::queuePrompt(const QJsonObject& prompt, const QJsonObject& sour
 {
     RenderJob& job = current();
     if (m_stage) job.hasArtifacts = true;
+    m_promptId.clear();
     setStatus(QStringLiteral("Queueing…"));
     job.step = job.steps = 0;
     job.stepNode.clear();
@@ -1063,17 +1128,14 @@ void ComfyRunner::queuePrompt(const QJsonObject& prompt, const QJsonObject& sour
     }
     QNetworkReply* reply = postJson(QStringLiteral("/prompt"), body);
     const qint64 gen = m_generation;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, gen]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, url = m_config.url]() {
         reply->deleteLater();
         const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QJsonObject body = QJsonDocument::fromJson(reply->readAll()).object();
         if (gen != m_generation) {
             // Stopped while the prompt was being sent: take it back off the server.
             const QString stale = body.value(QLatin1String("prompt_id")).toString();
-            if (!stale.isEmpty()) {
-                fireAndForget(QStringLiteral("/queue"), QJsonObject{{QStringLiteral("delete"), QJsonArray{stale}}});
-                fireAndForget(QStringLiteral("/interrupt"), QJsonObject{{QStringLiteral("prompt_id"), stale}});
-            }
+            cancelPrompt(url, stale);
             return;
         }
         if (http == 400) {
@@ -1110,17 +1172,21 @@ void ComfyRunner::pollCurrent()
     job.elapsedMs = m_jobClock.elapsed();
     if (job.elapsedMs > m_config.jobTimeoutSec * 1000LL) {
         m_pollTimer->stop();
-        fireAndForget(QStringLiteral("/interrupt"), {});
+        cancelPrompt(m_config.url, m_promptId);
         failCurrent(QStringLiteral("timed out after %1").arg(fmtDuration(job.elapsedMs)));
         return;
     }
     job.status = renderingStatus(job);
     emit jobChanged(m_index);
 
+    if (m_historyReply) return;
     QNetworkReply* reply = get(QStringLiteral("/history/") + m_promptId);
+    m_historyReply = reply;
     const qint64 gen = m_generation;
     connect(reply, &QNetworkReply::finished, this, [this, reply, gen]() {
         reply->deleteLater();
+        if (reply != m_historyReply) return;
+        m_historyReply = nullptr;
         if (gen != m_generation || !m_pollTimer->isActive()) return;
         if (reply->error() != QNetworkReply::NoError) {
             if (++m_pollFailures >= kMaxPollFailures) {
@@ -1220,20 +1286,45 @@ void ComfyRunner::downloadOutput(const QJsonObject& outputs)
     q.addQueryItem(QStringLiteral("filename"), found.value(QLatin1String("filename")).toString());
     q.addQueryItem(QStringLiteral("subfolder"), found.value(QLatin1String("subfolder")).toString());
     q.addQueryItem(QStringLiteral("type"), found.value(QLatin1String("type")).toString(QStringLiteral("output")));
+    auto file = std::make_shared<QSaveFile>(dest);
+    if (!file->open(QIODevice::WriteOnly)) {
+        failCurrent(QStringLiteral("cannot save %1").arg(dest), /*retry=*/false);
+        return;
+    }
     QNetworkReply* reply = get(QStringLiteral("/view?") + q.toString(QUrl::FullyEncoded));
-    setStatus(QStringLiteral("Downloading…"));
+    m_downloadReply = reply;
+    reply->setReadBufferSize(512 * 1024);
     const qint64 gen = m_generation;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, dest]() {
+    const auto drain = [reply, file]() {
+        while (reply->bytesAvailable() > 0) {
+            const QByteArray chunk = reply->read(128 * 1024);
+            if (chunk.isEmpty() || file->write(chunk) != chunk.size()) {
+                file->cancelWriting();
+                return false;
+            }
+        }
+        return true;
+    };
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, gen, drain]() {
+        if (gen != m_generation || !drain()) reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, dest, file, drain]() {
         reply->deleteLater();
+        if (m_downloadReply == reply) m_downloadReply = nullptr;
         if (gen != m_generation) return;
+        if (file->error() != QFileDevice::NoError) {
+            failCurrent(QStringLiteral("cannot save %1").arg(dest), /*retry=*/false);
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             failCurrent(QStringLiteral("download failed: ") + reply->errorString());
             return;
         }
-        const QByteArray video = reply->readAll();
-        QSaveFile file(dest);
-        if (video.isEmpty() || !file.open(QIODevice::WriteOnly) ||
-            file.write(video) != video.size() || !file.commit()) {
+        const auto size = reply->header(QNetworkRequest::ContentLengthHeader);
+        const auto type = reply->header(QNetworkRequest::ContentTypeHeader).toString().toLower();
+        if (!drain() || file->pos() == 0 || (size.isValid() && size.toLongLong() != file->pos())
+            || type.startsWith("text/") || type.startsWith("application/json")
+            || QFileInfo::exists(dest) || !file->commit()) {
             failCurrent(QStringLiteral("cannot save %1").arg(dest), /*retry=*/false);
             return;
         }
@@ -1265,12 +1356,15 @@ void ComfyRunner::downloadOutput(const QJsonObject& outputs)
         }
         nextJob();
     });
+    setStatus(QStringLiteral("Downloading…"));
 }
 
 void ComfyRunner::failCurrent(const QString& why, bool retry)
 {
     if (!m_running || m_stopRequested) return;
     m_pollTimer->stop();
+    ++m_generation;
+    if (m_historyReply) m_historyReply->abort();
     RenderJob& job = current();
     if (!retry) {
         // Nothing a fresh server would change: skip the shot, keep the models loaded.
@@ -1332,8 +1426,7 @@ void ComfyRunner::finishBatch()
     m_running = false;
     emit log(QStringLiteral("Batch finished: %1 rendered, %2 failed").arg(m_done).arg(m_failed));
     // Give the VRAM back to editing while nothing renders.
-    fireAndForget(QStringLiteral("/free"), QJsonObject{{QStringLiteral("unload_models"), true},
-                                                       {QStringLiteral("free_memory"), false}});
+    unloadIfIdle();
     emit finished(m_done, m_failed, false);
 }
 

@@ -19,6 +19,7 @@
 
 #include "command/CommandStack.h"
 #include "command/commands/ClipCommands.h"
+#include "edit/EditSession.h"
 #include "project/Project.h"
 #include "playback/PlaybackController.h"
 #include "timeline/EditOperations.h"
@@ -118,12 +119,16 @@ void TimelineWorkspace::applyShotSwitch(uint64_t groupId, const std::string& new
 void TimelineWorkspace::nestSequence(size_t sequenceIndex, const QString& sequenceName)
 {
     if (!m_timeline || !m_project || !m_commandStack) return;
+    const auto parent = m_project->activeSequenceIndex();
+    if (m_project->sequence(parent) != m_timeline ||
+        !m_project->canNestSequence(parent, sequenceIndex)) return;
 
     // Find first targeted video track
     Track* targetTrack = nullptr;
     for (size_t i = 0; i < m_timeline->trackCount(); ++i) {
         Track* t = m_timeline->track(i);
-        if (t && t->type() == TrackType::Video && t->isTargeted()) {
+        if (t && t->type() == TrackType::Video && t->isTargeted() &&
+            !t->isLocked() && !t->isDivider() && !t->isCaptionTrack()) {
             targetTrack = t;
             break;
         }
@@ -135,11 +140,11 @@ void TimelineWorkspace::nestSequence(size_t sequenceIndex, const QString& sequen
 
     // Get the nested sequence's duration (fallback to 5 seconds)
     const Timeline* nestedSeq = m_project->sequence(sequenceIndex);
-    int64_t dur = nestedSeq ? nestedSeq->duration() : (48000 * 5);
+    int64_t dur = nestedSeq->duration();
     if (dur <= 0) dur = 48000 * 5;
 
     auto clip = std::make_unique<SequenceClip>();
-    clip->setSequenceIndex(sequenceIndex);
+    clip->setSequenceReference(sequenceIndex, nestedSeq->id());
     clip->setSequenceName(sequenceName.toStdString());
     clip->setLabel(sequenceName.toStdString());
     clip->setTimelineIn(playhead);
@@ -147,7 +152,7 @@ void TimelineWorkspace::nestSequence(size_t sequenceIndex, const QString& sequen
     clip->setDuration(dur);
 
     auto cmd = std::make_unique<AddClipCommand>(targetTrack, std::move(clip));
-    m_commandStack->execute(std::move(cmd));
+    executeTimelineEdit(m_commandStack, m_timeline, std::move(cmd));
 
     applyEditImpact();
 }

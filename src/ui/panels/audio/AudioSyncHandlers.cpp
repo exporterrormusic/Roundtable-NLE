@@ -264,12 +264,14 @@ void AudioSync::fetchScriptFromUrl(const QString& url)
     m_loadScriptBtn->setEnabled(false);
 
     struct FetchState {
+        uint64_t generation{};
         int attemptIndex = 0;
         QNetworkAccessManager* manager = nullptr;
     };
     // shared_ptr ensures FetchState outlives any in-flight lambda that
     // captures it — avoids the raw delete / deleteLater() ordering race.
     auto state = std::make_shared<FetchState>();
+    state->generation = sessionGeneration();
 
     // Capture the original URL for session key purposes
     QString originalUrl = url;
@@ -278,7 +280,9 @@ void AudioSync::fetchScriptFromUrl(const QString& url)
     // even after fetchScriptFromUrl returns (avoids dangling references to
     // local variables urlsToTry and tryNextUrl).
     auto sharedTryNextUrl = std::make_shared<std::function<void()>>();
-    *sharedTryNextUrl = [this, state, urlsToTry, sharedTryNextUrl, docId, isGoogleDocs, originalUrl]() {
+    // Keep the next attempt alive in the reply, never in its own closure.
+    *sharedTryNextUrl = [this, state, urlsToTry, retry = std::weak_ptr(sharedTryNextUrl),
+                         isGoogleDocs, originalUrl]() {
         if (state->attemptIndex >= static_cast<int>(urlsToTry.size())) {
             m_loadScriptBtn->setEnabled(true);
             return;
@@ -299,11 +303,15 @@ void AudioSync::fetchScriptFromUrl(const QString& url)
         auto* reply = state->manager->get(request);
         reply->setProperty("attemptIndex", state->attemptIndex);
         connect(reply, &QNetworkReply::finished, this,
-                [this, reply, state, urlsToTry, sharedTryNextUrl, isGoogleDocs, originalUrl, isTitlePage]() {
+                [this, reply, state, urlsToTry, sharedTryNextUrl = retry.lock(),
+                 isGoogleDocs, originalUrl, isTitlePage]() {
             int attempt = reply->property("attemptIndex").toInt();
             reply->deleteLater();
             state->manager->deleteLater();
             state->manager = nullptr;
+            // A project switch, script switch or restore supersedes the fetch.
+            // Never install an outgoing document's script in the new store.
+            if (state->generation != sessionGeneration()) return;
 
             if (reply->error() == QNetworkReply::NoError) {
                 QByteArray data = reply->readAll();
@@ -541,10 +549,8 @@ void AudioSync::onTranscriptionProgress(float percent, const QString& status)
     emit transcriptionProgress(percent, status);
 }
 
-void AudioSync::onTranscriptionFileStarted(const std::string& path, size_t number, size_t total)
+void AudioSync::onTranscriptionFileStarted(const std::string& /*path*/, size_t number, size_t total)
 {
-    if (ScriptSession* target = transcriptionSession())
-        target->audioPath = path;
     m_transcribeStatus->setText(QString("Transcribing file %1/%2...").arg(number).arg(total));
 }
 
@@ -617,10 +623,11 @@ ScriptSession* AudioSync::transcriptionSession()
 {
     if (!m_transcriptionSessionKey)
         return nullptr;
-    if (*m_transcriptionSessionKey == m_activeScriptKey)
-        return &session();
-    auto it = m_scriptSessions.find(*m_transcriptionSessionKey);
-    return it != m_scriptSessions.end() ? &it->second : nullptr;
+    if (*m_transcriptionSessionKey == m_sessions->activeKey)
+        return &editSession();
+    if (m_transcriptionSessionKey->empty()) return &m_sessions->edit({});
+    auto it = m_sessions->sessions.find(*m_transcriptionSessionKey);
+    return it != m_sessions->sessions.end() ? &m_sessions->edit(it->first) : nullptr;
 }
 
 void AudioSync::detachTranscriptionRun()
@@ -650,8 +657,8 @@ void AudioSync::applyFinishedTranscriptions(ScriptSession& target)
 
 void AudioSync::setTranscriptionsForTesting(std::vector<TranscriptionResult> results)
 {
-    session().allTranscriptionResults = std::move(results);
-    applyFinishedTranscriptions(session());
+    editSession().allTranscriptionResults = std::move(results);
+    applyFinishedTranscriptions(editSession());
 }
 
 void AudioSync::setTranscribeFunctionForTesting(TranscriptionRunner::TranscribeFn transcribe)
@@ -697,15 +704,15 @@ void AudioSync::clearTranscriptionForFile(size_t fileIndex)
 {
     if (fileIndex >= session().allTranscriptionResults.size()) return;
 
-    session().allTranscriptionResults[fileIndex] = TranscriptionResult{};
+    editSession().allTranscriptionResults[fileIndex] = TranscriptionResult{};
 
     // Remove clips that came from this file
     const std::string& path = session().audioPaths[fileIndex];
-    auto it = std::remove_if(session().clips.begin(), session().clips.end(),
+    auto it = std::remove_if(editSession().clips.begin(), editSession().clips.end(),
         [&path](const SyncClip& clip) {
             return clip.sourceFile == path;
         });
-    session().clips.erase(it, session().clips.end());
+    editSession().clips.erase(it, editSession().clips.end());
 
     refreshTranscribeFileList();
     populateClipList();
@@ -719,10 +726,10 @@ void AudioSync::clearAllTranscriptions()
 {
     if (session().allTranscriptionResults.empty()) return;
 
-    for (auto& r : session().allTranscriptionResults)
+    for (auto& r : editSession().allTranscriptionResults)
         r = TranscriptionResult{};
 
-    session().clips.clear();
+    editSession().clips.clear();
 
     refreshTranscribeFileList();
     populateClipList();
@@ -738,7 +745,7 @@ void AudioSync::clearAllTranscriptions()
 void AudioSync::closeInterClipGaps()
 {
     if (session().clips.empty()) return;
-    const auto result = audiosync::closeInterClipGaps(syncSource(), session().clips);
+    const auto result = audiosync::closeInterClipGaps(syncSource(), editSession().clips);
     if (result.tooFewToClose) {
         if (m_transcribeStatus)
             m_transcribeStatus->setText(

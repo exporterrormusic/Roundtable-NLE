@@ -12,6 +12,7 @@ namespace rt {
 
 class Project;
 class Timeline;
+class SequenceClip;
 struct CachedFrame;
 
 enum class RenderRequestType : uint8_t
@@ -108,6 +109,9 @@ struct RenderSnapshot
         return index < sequences.size() ? sequences[index].get() : nullptr;
     }
 
+    /// Resolve using this snapshot's order, even after live indices have shifted.
+    [[nodiscard]] const Timeline* resolveNested(const SequenceClip& clip) const noexcept;
+
     [[nodiscard]] bool hasTimeline() const noexcept { return timeline != nullptr; }
     [[nodiscard]] bool isFullProject() const noexcept {
         return project != nullptr && timeline != nullptr;
@@ -145,6 +149,9 @@ struct RenderRequest
     bool gpuSourceConvert{false};
 
     std::string caller;
+    /// Paired with targetSequenceIndex for the Source Monitor. The published
+    /// snapshot may still have the previous sequence order.
+    uint64_t targetSequenceId{0};
 
     /// True only for a normal clock-driven Program Monitor pass. Paused
     /// exact frames, scrub, export, and forced-quality work have different

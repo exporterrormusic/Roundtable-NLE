@@ -15,6 +15,8 @@
  */
 
 #include "ProjectController.h"
+#include "LibraryFiles.h"
+#include <QStandardPaths>
 #include "MainWindow.h"
 
 #include "panels/audio/AudioSync.h"
@@ -37,6 +39,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QStatusBar>
 
@@ -50,6 +53,7 @@ namespace rt {
 
 ProjectController::~ProjectController()
 {
+    m_recoveryWriter.stop();
     m_projectLoadGeneration.fetch_add(1, std::memory_order_acq_rel);
     for (auto& task : m_projectLoadTasks)
         task.worker.requestStop();
@@ -66,8 +70,8 @@ QString ProjectController::projectsDirectory() const
     // F14: Check for user-configured projects directory
     auto settings = rt::appSettings();
     QString customDir = settings.value("ProjectsDirectory").toString();
-    if (!customDir.isEmpty() && QDir(customDir).exists())
-        return customDir;
+    if (!customDir.isEmpty())
+        return QDir(customDir).absolutePath();
 
     // Use a "projects" folder next to the executable
     QString appDir = QCoreApplication::applicationDirPath();
@@ -81,141 +85,69 @@ QString ProjectController::projectsDirectory() const
         }
         dir.cdUp();
     }
-    // Fallback: create next to exe
-    QString defaultDir = appDir + "/projects";
-    QDir defDir(defaultDir);
-    if (!defDir.exists()) {
-        defDir.mkpath(".");
-    }
-    // Verify it's writable — if not, fall back to user data dir
-    QFileInfo fi(defaultDir + "/.wtest");
-    QFile testFile(defaultDir + "/.wtest");
-    if (testFile.open(QIODevice::WriteOnly)) {
-        testFile.close();
-        testFile.remove();
-        return defaultDir;
-    }
-    spdlog::warn("projectsDirectory: {} is not writable, falling back to userDataDir",
-                 defaultDir.toStdString());
-    return rt::userDataDir() + "/projects";
+    // Directory discovery must never create or truncate a probe file.
+    if (QFileInfo(appDir).isWritable()) return appDir + "/projects";
+    return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/projects";
 }
 
 bool ProjectController::checkUnsavedChanges()
 {
-    bool audioSyncDirty = false;
-    if (m_mw->currentProject() && m_mw->audioSync())
-        audioSyncDirty = (m_mw->audioSync()->serializeToBlob() != m_lastSavedAudioSyncBlob);
+    // Native dialogs run nested event loops. A second close or update must
+    // never interpret the pending decision as authorization to replace work.
+    if (m_saving || m_checkingUnsaved) return false;
+    QScopedValueRollback<bool> checking(m_checkingUnsaved, true);
+    auto* project = ensureAudioProject();
+    if (!project) return true;
+    const auto sessions = project->audioSessions();
+    if (!project->isModified() && (!sessions || !sessions->hasUnsavedChanges()))
+        return true;
 
-    if (!m_mw->currentProject() || (!m_mw->currentProject()->isModified() && !audioSyncDirty))
-        return true; // nothing to save
-
-    QString name = QString::fromStdString(m_mw->currentProject()->name());
-    auto reply = QMessageBox::question(
-        m_mw, "Unsaved Changes",
-        QString("Project '%1' has unsaved changes.\n\n"
-                "Do you want to save before continuing?").arg(name),
-        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
-        QMessageBox::Save);
-
-    if (reply == QMessageBox::Cancel)
-        return false; // user cancelled
-
-    if (reply == QMessageBox::Save) {
-        onSaveProject();
-    }
-    // Discard or Save — OK to proceed
-    return true;
+    const auto reply = m_saveServices.askUnsaved ? m_saveServices.askUnsaved()
+        : QMessageBox::question(m_mw, tr("Unsaved Changes"),
+            tr("Project '%1' has unsaved changes.\n\nDo you want to save before continuing?")
+                .arg(QString::fromStdString(project->name())),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+            QMessageBox::Save);
+    if (project != m_mw->currentProject()) return false;
+    if (reply == QMessageBox::Discard) return true;
+    return reply == QMessageBox::Save && saveAndReport(SaveMode::Save);
 }
 
 void ProjectController::refreshProjectsList()
 {
     if (!m_mw->projectPanel()) return;
 
-    QString projDir = projectsDirectory();
-    QDir dir(projDir);
-    if (!dir.exists()) {
-        dir.mkpath(".");
-        m_mw->projectPanel()->setProjects({});
-        return;
-    }
-
-    // Migrate any flat-layout project files into subfolders
-    {
-        QStringList flatFilters;
-        flatFilters << "*.rtp";
-        auto flatFiles = dir.entryInfoList(flatFilters, QDir::Files);
-        for (const auto& fi : flatFiles) {
-            QString name = fi.completeBaseName();
-            QString subFolder = projDir + "/" + name;
-            QDir().mkpath(subFolder);
-            QFile::rename(fi.absoluteFilePath(), subFolder + "/" + fi.fileName());
-            // Move .bak if it exists
-            QString bakPath = fi.absoluteFilePath() + ".bak";
-            if (QFile::exists(bakPath))
-                QFile::rename(bakPath, subFolder + "/" + fi.fileName() + ".bak");
-            // Move thumbnail from thumbs/ if it exists
-            QString thumbsDir = projDir + "/thumbs";
-            for (const auto& ext : {".png", ".jpg"}) {
-                QString thumbPath = thumbsDir + "/" + name + ext;
-                if (QFile::exists(thumbPath))
-                    QFile::rename(thumbPath, subFolder + "/" + name + ext);
-            }
-            spdlog::info("Migrated project '{}' into subfolder", name.toStdString());
-        }
-        // Remove empty thumbs/ directory
-        QDir thumbsDir(projDir + "/thumbs");
-        if (thumbsDir.exists() && thumbsDir.isEmpty())
-            thumbsDir.removeRecursively();
-    }
-
-    // Scan for .rtp files inside project subfolders
-    QStringList filters;
-    filters << "*.rtp";
-
-    QFileInfoList entries;
-    for (const auto& subDir : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        // Skip dev-only projects in release builds — a project folder that
-        // contains a `_dev` marker file is only shown when ROUNDTABLE_DEBUG
-        // or ROUNDTABLE_DEV_BUILD is defined.
-#if !defined(ROUNDTABLE_DEBUG) && !defined(ROUNDTABLE_DEV_BUILD)
-        if (QFileInfo::exists(subDir.absoluteFilePath() + "/_dev"))
-            continue;
-#endif
-        QDir sub(subDir.absoluteFilePath());
-        entries.append(sub.entryInfoList(filters, QDir::Files, QDir::Time));
-    }
-
-    // Also include recent projects that live outside the default projects
-    // directory (e.g. projects created on external drives).
+    const QString root = projectsDirectory();
+    const QDir dir(root);
     auto settings = rt::appSettings();
-    // "ExternalProjects" pins projects opened in place from outside the
-    // projects folder so they never age out of the 10-entry recent list.
-    QStringList recent = settings.value("RecentFiles").toStringList();
-    {
-        QSet<QString> seen;
-        for (const auto& fi : entries)
-            seen.insert(QFileInfo(fi.absoluteFilePath()).absoluteFilePath().toLower());
-
-        const QString projDirPrefix = QDir::toNativeSeparators(projDir).toLower();
-        const QStringList candidates =
-            recent + settings.value("ExternalProjects").toStringList();
-        for (const auto& rp : candidates) {
-            QFileInfo rfi(rp);
-            QString normPath = rfi.absoluteFilePath().toLower();
-            if (seen.contains(normPath)) continue;
-            if (rfi.exists() && rfi.fileName().endsWith(".rtp", Qt::CaseInsensitive)) {
-                if (normPath.startsWith(projDirPrefix))
-                    continue;
+    QFileInfoList entries;
+    QSet<QString> seen;
+    auto append = [&](const QFileInfo& fi, bool fromLibrary) {
+        if (!fi.isFile() || fi.suffix().compare("rtp", Qt::CaseInsensitive) != 0) return;
+        const QString path = fi.absoluteFilePath();
+        if (fromLibrary && !library::isManagedProject(root, path)) return;
 #if !defined(ROUNDTABLE_DEBUG) && !defined(ROUNDTABLE_DEV_BUILD)
-                // Skip dev-only projects in release builds
-                if (QFileInfo::exists(rfi.absolutePath() + "/_dev"))
-                    continue;
+        if (QFileInfo::exists(fi.absolutePath() + "/_dev")) return;
 #endif
-                entries.append(rfi);
-                seen.insert(normPath);
-            }
-        }
+        const auto key = library::identity(path);
+        if (seen.contains(key)) return;
+        seen.insert(key);
+        entries.append(fi);
+    };
+    // Flat and nested projects coexist. Discovery has no migration side effects.
+    auto scan = [&](const QDir& folder) {
+        for (const auto& file : folder.entryInfoList({"*.rtp"}, QDir::Files | QDir::NoSymLinks))
+            append(file, true);
+    };
+    scan(dir);
+    for (const auto& sub : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+        if (!library::isLinked(sub.absoluteFilePath()) &&
+            sub.fileName().compare(".roundtable-recovery", Qt::CaseInsensitive) != 0)
+            scan(QDir(sub.absoluteFilePath()));
     }
+    const QStringList candidates = settings.value("RecentFiles").toStringList()
+                                 + settings.value("ExternalProjects").toStringList();
+    for (const auto& path : candidates) append(QFileInfo(path), false);
 
     // Sort by modification time (newest first)
     std::sort(entries.begin(), entries.end(),
@@ -227,9 +159,9 @@ void ProjectController::refreshProjectsList()
     QVector<ProjectInfo> projects;
     projects.reserve(entries.size());
 
-    QString currentName;
-    if (m_mw->currentProject())
-        currentName = QString::fromStdString(m_mw->currentProject()->name());
+    const auto* open = m_mw->currentProject();
+    const QString current = open && !open->filePath().empty()
+        ? library::identity(QFileInfo(open->filePath()).absoluteFilePath()) : QString();
 
     for (const auto& entry : entries) {
         ProjectInfo info;
@@ -237,13 +169,15 @@ void ProjectController::refreshProjectsList()
         info.filePath     = entry.absoluteFilePath();
         info.fileSize     = entry.size();
         info.lastModified = entry.lastModified();
-        info.isCurrent    = (!currentName.isEmpty() && info.name == currentName);
+        info.isCurrent    = library::identity(info.filePath) == current;
+        info.isExternal   = !library::isManagedProject(root, info.filePath);
+        info.isFlat       = !info.isExternal && entry.absoluteDir() == dir;
 
         // Read resolution/fps from the project header without
         // fully deserializing (P3: header-only metadata read).
         ProjectSerializer::Metadata meta;
         if (ProjectSerializer::readMetadata(
-                entry.absoluteFilePath().toStdString(), meta)) {
+                entry.filesystemAbsoluteFilePath(), meta)) {
             info.resW = meta.resW;
             info.resH = meta.resH;
             info.fps  = meta.fps;
@@ -260,9 +194,6 @@ void ProjectController::refreshProjectsList()
     }
 
     m_mw->projectPanel()->setProjects(projects);
-
-    // Also feed recent projects
-    m_mw->projectPanel()->setRecentProjects(recent);
 
     spdlog::info("Refreshed projects list: {} projects found", entries.size());
     m_mw->statusBar()->showMessage(

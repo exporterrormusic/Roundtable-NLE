@@ -10,6 +10,7 @@
 #include "project/RenderStateHash.h"
 #include "timeline/Clip.h"
 #include "timeline/Timeline.h"
+#include "timeline/SequenceClip.h"
 #include "timeline/Track.h"
 
 #include <chrono>
@@ -67,6 +68,22 @@ namespace {
 }
 
 } // namespace
+
+bool SnapshotPublisher::isDirty() const noexcept
+{
+    return m_dirty != DirtyScope::None ||
+           (m_project && m_project->sequenceRevision() != m_publishedRevision);
+}
+
+const Timeline* RenderSnapshot::resolveNested(const SequenceClip& clip) const noexcept
+{
+    if (project) return project->sequence(project->resolveSequenceIndex(clip));
+    const Timeline* hinted = sequenceAt(clip.sequenceIndex());
+    if (!clip.sequenceId() || (hinted && hinted->id() == clip.sequenceId())) return hinted;
+    for (const auto& seq : sequences)
+        if (seq && seq->id() == clip.sequenceId()) return seq.get();
+    return nullptr;
+}
 
 SnapshotPublisher::SnapshotPublisher() = default;
 
@@ -152,6 +169,10 @@ std::vector<const Timeline*> SnapshotPublisher::liveSequences(size_t* activeInde
 bool SnapshotPublisher::publish()
 {
     collectRetired();
+    // A sibling insertion/removal need not mutate the observed timeline.
+    // A published snapshot must own a coherent, immutable sequence order.
+    if (m_project && m_project->sequenceRevision() != m_publishedRevision)
+        m_dirty = DirtyScope::AllSequences;
     if (m_dirty == DirtyScope::None) return false;
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -193,6 +214,7 @@ bool SnapshotPublisher::publish()
     if (activeIndex < snap->sequences.size())
         snap->timeline = snap->sequences[activeIndex];
 
+    m_publishedRevision = m_project ? m_project->sequenceRevision() : 0;
     m_publishedFrom = live;
     m_copyHash = std::move(hashes);
     m_copyHashValid = std::move(hashValid);

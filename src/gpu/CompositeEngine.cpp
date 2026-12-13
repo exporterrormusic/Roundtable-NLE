@@ -73,7 +73,8 @@ void CompositeEngine::init(VkDevice device,
         GpuContext::get(), *m_stagingRing);
 
     m_temporalInterpolator = std::make_unique<TemporalInterpolator>();
-    if (!m_temporalInterpolator->init(GpuContext::get().device())) {
+    if (!m_temporalInterpolator->init(GpuContext::get().device(),
+                                      GpuContext::get().allocator().handle())) {
         // The rest of the compositor remains usable.  Interpolated clips
         // safely fall back to the lower source frame if the shader is absent.
         spdlog::warn("Temporal interpolation GPU pipeline is unavailable");
@@ -87,6 +88,8 @@ void CompositeEngine::init(VkDevice device,
     m_renderCommandPool = effectCommandPool.handle();
     const VkQueue effectQueue = renderQueue != VK_NULL_HANDLE
         ? renderQueue : GpuContext::get().graphicsQueue();
+    m_renderPool = &effectCommandPool;
+    m_renderQueue = effectQueue;
     if (!m_adjustmentEffectProcessor->init(
             GpuContext::get().device(), GpuContext::get().allocator(),
             effectCommandPool, effectQueue, adjustmentConfig)) {
@@ -250,6 +253,11 @@ void CompositeEngine::shutdown(GpuTeardownMode mode)
         m_adjustmentEffectProcessor->shutdown(GpuTeardownMode::SessionScoped);
         m_adjustmentEffectProcessor.reset();
     }
+    for (auto& echoCompositor : m_echoCompositors)
+        echoCompositor->shutdown(GpuTeardownMode::SessionScoped);
+    m_echoCompositors.clear();
+    m_renderPool = nullptr;
+    m_renderQueue = VK_NULL_HANDLE;
     m_temporalInterpolator.reset();
     m_compositeLru.clear();
     m_stagingRing.reset();

@@ -54,6 +54,7 @@ void PropertiesPanel::setClip(Clip* clip, Track* track)
     m_clipId = clip ? clip->id() : 0;
     if (m_clipId != previousClipId) m_gfxSelectedTextLayerId = 0;
     m_multiSelection.clear(); // single-clip path: no multi-selection in flight
+    m_gfxMultiClipIds.clear();
     leaveSharedCharacterMode();
     m_track = track;
     const bool editable = rt::canMutateClip(clip, track);
@@ -94,6 +95,7 @@ void PropertiesPanel::clearClip()
     m_gfxSelectedTextLayerId = 0;
     m_monitorTextEditing = false;
     m_multiSelection.clear();
+    m_gfxMultiClipIds.clear();
     leaveSharedCharacterMode();
     m_spineClip = nullptr;
     m_puppetClip = nullptr;
@@ -134,6 +136,7 @@ void PropertiesPanel::setMultiSelection(const std::vector<Clip*>& clips,
     // multi-clip action) can operate on every selected clip, not just the
     // single representative `m_clip` we pick below for the section bindings.
     m_multiSelection = clips;
+    m_gfxMultiClipIds.clear();
 
     // Keep the stable binding in sync with whichever clip represents the
     // multi-selection.  Shot/caption edits call canMutateBoundClip(), which
@@ -194,20 +197,52 @@ void PropertiesPanel::setMultiSelection(const std::vector<Clip*>& clips,
         if (m_captionSection) m_captionSection->setVisible(true);
         m_headerLabel->setText(QString("%1 captions selected").arg(clips.size()));
         m_typeLabel->setText("Captions");
-        const auto& tmc = Theme::metrics();
-        QColor capBadge(70, 200, 170);
-        m_typeLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: %1; font-size: 11px; padding: 1px 6px; "
-                           "border-radius: %2px; background: %3; border: none; }")
-                .arg(Theme::hex(capBadge.lighter(160)),
-                     QString::number(tmc.radiusSm),
-                     Theme::hex(capBadge.darker(220))));
+        setTypeBadgeColor(QColor(70, 200, 170), 160, 220);
         m_scrollArea->setVisible(true);
         m_emptyLabel->setVisible(false);
         if (m_statusLabel) m_statusLabel->setText(QStringLiteral("Captions"));
         if (!editable && m_statusLabel)
             m_statusLabel->setText(QStringLiteral("Locked selection — read only"));
         populateFromCaption();
+        emit clipChanged(m_clip);
+        return;
+    }
+
+    // All-text selection (every clip a graphic clip, at least one holding
+    // text) → show the Graphic text section; a change made there (font,
+    // size, All Caps, fill, ...) applies to every selected text clip as one
+    // undo step. See gfxEditTargets().
+    bool allGraphics = true;
+    Clip* textRep = nullptr;
+    for (auto* c : clips) {
+        if (!c || c->clipType() != ClipType::Graphic) { allGraphics = false; break; }
+        if (textRep) continue;
+        auto* gc = static_cast<GraphicClip*>(c);
+        for (size_t i = 0; i < gc->layerCount(); ++i)
+            if (gc->layer(i) && gc->layer(i)->layerType() == GraphicLayerType::Text) {
+                textRep = c;
+                break;
+            }
+    }
+    if (allGraphics && textRep) {
+        bindRepresentative(textRep);
+        m_spineClip = nullptr;
+        m_puppetClip = nullptr;
+        m_gfxSelectedTextLayerId = 0;   // the topmost text object shows
+        m_gfxMultiClipIds.push_back(textRep->id());
+        for (auto* c : clips)
+            if (c != textRep) m_gfxMultiClipIds.push_back(c->id());
+        m_graphicSection->setVisible(true);
+        m_headerLabel->setText(QString("%1 text clips selected").arg(clips.size()));
+        m_typeLabel->setText("Graphic");
+        setTypeBadgeColor(QColor(220, 140, 60));
+        m_scrollArea->setVisible(true);
+        m_emptyLabel->setVisible(false);
+        if (m_statusLabel)
+            m_statusLabel->setText(editable
+                ? QString("Text edits apply to all %1").arg(clips.size())
+                : QStringLiteral("Locked selection — read only"));
+        repopulateGraphicSection();
         emit clipChanged(m_clip);
         return;
     }
@@ -221,14 +256,7 @@ void PropertiesPanel::setMultiSelection(const std::vector<Clip*>& clips,
                                    .arg(clips.size()));
         m_typeLabel->setText("Shot Group");
         // Purple badge for shot groups
-        const auto& tm = Theme::metrics();
-        QColor badgeColor(160, 100, 220);
-        m_typeLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: %1; font-size: 11px; padding: 1px 6px; "
-                           "border-radius: %2px; background: %3; border: none; }")
-                .arg(Theme::hex(badgeColor.lighter(180)),
-                     QString::number(tm.radiusSm),
-                     Theme::hex(badgeColor.darker(200))));
+        setTypeBadgeColor(QColor(160, 100, 220));
         m_scrollArea->setVisible(true);
         m_emptyLabel->setVisible(false);
         if (m_statusLabel) m_statusLabel->setText(QStringLiteral("Shot group"));
@@ -443,6 +471,7 @@ void PropertiesPanel::setTransition(Track* track, size_t transitionIndex)
     m_scrollArea->setEnabled(editable);
     m_clip = nullptr; // clear clip selection
     m_multiSelection.clear();
+    m_gfxMultiClipIds.clear();
 
     // Hide clip sections
     m_identitySection->setVisible(false);

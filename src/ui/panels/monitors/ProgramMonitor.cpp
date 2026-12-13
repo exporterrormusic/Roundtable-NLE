@@ -109,6 +109,7 @@ void ProgramMonitor::stopPolling()
     m_pollTimer->stop();
     if (m_pipeline)
         m_pipeline->stop();
+    cancelQueuedPresent();
     spdlog::info("[PM-TRACE] stopPolling() called");
 }
 
@@ -127,6 +128,7 @@ void ProgramMonitor::stopPlaybackPipeline()
         m_pipeline->setPresentNotify(nullptr);
         m_pipeline->setCompositeResultCallback(nullptr);
     }
+    cancelQueuedPresent();
     spdlog::info("[PM-TRACE] stopPlaybackPipeline() called");
 }
 
@@ -228,6 +230,7 @@ void ProgramMonitor::resetViewState()
         spdlog::info("[PM-TRACE] resetViewState() stopping pipeline (not playing)");
         if (m_pipeline && m_pipeline->isRunning()) {
             m_pipeline->stop();
+            cancelQueuedPresent();
         }
     }
 
@@ -403,30 +406,11 @@ void ProgramMonitor::initPipeline()
             if (QThread::currentThread() == thread())
                 return presentFrame(frame);
 
-            // ── Coalesced cross-thread present ────────────────────────
-            // Store the latest frame and queue at most ONE invokeMethod.
-            // Without this, every presenter frame queues an event on the
-            // GUI thread.  If the GUI thread is busy (scrubbing, editing),
-            // the event queue grows unboundedly — each event holds a
-            // shared_ptr<CachedFrame> with pixel data — causing OOM.
-            {
-                std::lock_guard lock(m_queuedPresentMtx);
-                m_queuedPresentFrame = frame;
-                if (m_queuedPresentPending.load(std::memory_order_acquire))
-                    return true;  // already queued — just updated the frame
-                m_queuedPresentPending.store(true, std::memory_order_release);
-            }
-
-            QMetaObject::invokeMethod(this,
-                                      [this]() { flushQueuedPresent(); },
-                                      Qt::QueuedConnection);
-            return true;
+            return queuePresent(frame);
         });
 
-    // Wire the present-notify callback — emits Qt signal from present thread.
-    // During playback the UI thread composites directly and emits
-    // frameDisplayed itself, so skip the background-thread emit to avoid
-    // duplicate signals and stale-tick deliveries to scopes.
+    // Preserve the callback notification used by scope and overlay consumers.
+    // GUI handoffs are counted separately, after coalescing and modal waits.
     m_pipeline->setPresentNotify(
         [this](int64_t tick) {
             if (m_destroying.load(std::memory_order_acquire))
@@ -542,11 +526,50 @@ bool ProgramMonitor::presentFrame(const std::shared_ptr<CachedFrame>& frame)
     return true;
 }
 
-void ProgramMonitor::flushQueuedPresent()
+ProgramMonitor::QueuedPresentStats ProgramMonitor::queuedPresentStats() const
 {
-    // Called on the GUI thread from a queued QMetaObject::invokeMethod.
-    // Present the latest frame from the presenter thread and clear the
-    // pending flag so the next presenter frame can queue a new invocation.
+    std::lock_guard lock(m_queuedPresentMtx);
+    return m_queuedPresentStats;
+}
+
+bool ProgramMonitor::queuePresent(const std::shared_ptr<CachedFrame>& frame)
+{
+    if (!frame) return false;
+    std::shared_ptr<CachedFrame> retired;
+    std::lock_guard lock(m_queuedPresentMtx);
+    if (m_destroying.load(std::memory_order_acquire)) return false;
+    ++m_queuedPresentStats.requests;
+    retired = std::move(m_queuedPresentFrame);
+    m_queuedPresentFrame = frame;
+    // Release any superseded frame (and its GPU owners) outside the lock.
+    if (retired) {
+        ++m_queuedPresentStats.superseded;
+        return true;
+    }
+    const auto generation = m_presentGeneration;
+    if (QMetaObject::invokeMethod(this, [this, generation] { flushQueuedPresent(generation); },
+                                  Qt::QueuedConnection)) return true;
+    ++m_queuedPresentStats.failed;
+    retired = std::move(m_queuedPresentFrame);
+    return false;
+}
+
+void ProgramMonitor::cancelQueuedPresent()
+{
+    // The scheduler has already joined. Invalidate any queued GUI event
+    // or modal retry before a new sequence can reuse this monitor.
+    std::shared_ptr<CachedFrame> retired;
+    std::lock_guard lock(m_queuedPresentMtx);
+    ++m_presentGeneration;
+    retired = std::move(m_queuedPresentFrame);
+    if (retired) ++m_queuedPresentStats.cancelled;
+}
+
+void ProgramMonitor::flushQueuedPresent(uint64_t generation)
+{
+    if (m_destroying.load(std::memory_order_acquire)) return;
+    // Both stopping the monitor and flushing its queued events are GUI-only.
+    if (generation != m_presentGeneration) return;
 
     // Defer GPU display while a modal dialog is active (QDialog::exec event
     // loop). During modal dialogs, invoking Vulkan viewport operations from a
@@ -554,9 +577,9 @@ void ProgramMonitor::flushQueuedPresent()
     // frame: paused presentation is one-shot, so dropping it here leaves the
     // monitor blank until another action forces a render.
     if (QApplication::activeModalWidget() != nullptr) {
-        QTimer::singleShot(50, this, [this]() {
+        QTimer::singleShot(50, this, [this, generation]() {
             if (!m_destroying.load(std::memory_order_acquire))
-                flushQueuedPresent();
+                flushQueuedPresent(generation);
         });
         return;
     }
@@ -565,10 +588,12 @@ void ProgramMonitor::flushQueuedPresent()
     {
         std::lock_guard lock(m_queuedPresentMtx);
         frame = std::move(m_queuedPresentFrame);
-        m_queuedPresentPending.store(false, std::memory_order_release);
     }
-    if (frame)
-        presentFrame(frame);
+    if (!frame) return;
+    const bool handedOff = presentFrame(frame);
+    std::lock_guard lock(m_queuedPresentMtx);
+    if (handedOff) ++m_queuedPresentStats.handoffs;
+    else ++m_queuedPresentStats.failed;
 }
 
 std::shared_ptr<CachedFrame> ProgramMonitor::lastDisplayedFrame() const
@@ -611,8 +636,13 @@ void ProgramMonitor::onPollTimer()
     // via the composite callback — the dirty flag is never set by this
     // path.  Without this guard, the early return would prevent the
     // playhead from advancing and the Program Monitor from updating.
+    const bool isPlaying = m_controller && m_controller->isPlaying();
+    // Playback stopped: replace its last picture, which may be a lighter
+    // render or a held frame, with the exact one under the playhead.
+    if (m_wasPlaying && !isPlaying && m_editSettleCounter < kSettleRenderEvery)
+        m_editSettleCounter = kSettleRenderEvery;
+    m_wasPlaying = isPlaying;
     if (!m_newFrameAvailable.exchange(false)) {
-        const bool isPlaying = m_controller && m_controller->isPlaying();
         // Edit-settle MUST keep this loop alive even when no new frame is
         // pending. Without this, requestRefresh() arms editSettleCounter=15
         // and fires one composite request, but if the pipeline's first
@@ -867,6 +897,7 @@ void ProgramMonitor::updateDisplay()
             m_pollTimer->setInterval(16);
 
         ensurePipelineStarted();
+        m_lastRenderedTick = -1;   // the still under the playhead is gone
         updateTimecodeDisplay();
         updateShuttleLabel();
         return;
@@ -907,8 +938,14 @@ void ProgramMonitor::updateDisplay()
     // causing blurry output.
     bool editSettleActive = false;
     if (m_editSettleCounter > 0) {
+        // A few re-renders spread over the window, not one per cycle: the
+        // producer already retries a frame that isn't exact yet, and 60 full
+        // renders of a heavy frame (Optical Flow) kept the GPU busy for a
+        // second after every scrub.
+        if (m_editSettleCounter % kSettleRenderEvery == 0 ||
+            m_editSettleCounter == 1)
+            m_lastRenderedTick = -1;
         --m_editSettleCounter;
-        m_lastRenderedTick = -1; // force re-render every cycle during settle
         m_isScrubbing = false;
         editSettleActive = true;
     }
@@ -965,6 +1002,7 @@ void ProgramMonitor::updateDisplay()
         ensurePipelineStarted();
         if (m_pipeline)
             m_pipeline->requestFrame(tick, vpW, vpH, useScrub);
+        m_lastRenderedTick = useScrub ? -1 : tick;
     }
 
     m_isScrubbing = false;

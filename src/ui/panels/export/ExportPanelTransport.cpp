@@ -66,7 +66,8 @@ RationalFrameRate exportPreviewFrameGrid(const QComboBox* fpsCombo)
 
 void ExportPanel::onRangeChanged(int /*index*/)
 {
-    refreshPreview();
+    updateFileEstimate();
+    schedulePreviewRefresh();
 }
 
 void ExportPanel::onInOutChanged()
@@ -79,11 +80,13 @@ void ExportPanel::onInOutChanged()
     bool hasEitherInOut = (m_timeline->inPoint() >= 0 ||
                            m_timeline->outPoint() > 0);
 
-    // Auto-switch range combo when any point is set or all cleared
-    if (hasEitherInOut && m_rangeCombo && m_rangeCombo->currentIndex() == 0) {
-        m_rangeCombo->setCurrentIndex(1); // "In to Out"
-    } else if (!hasEitherInOut && m_rangeCombo && m_rangeCombo->currentIndex() == 1) {
-        m_rangeCombo->setCurrentIndex(0); // "Entire Sequence"
+    // Only a change to the marks (or a new timeline) restores automatic
+    // selection. An ordinary repaint must respect a manually unchecked box.
+    if (m_rangeIn != m_timeline->inPoint() || m_rangeOut != m_timeline->outPoint()) {
+        m_rangeIn = m_timeline->inPoint();
+        m_rangeOut = m_timeline->outPoint();
+        if (m_rangeCombo) m_rangeCombo->setCurrentIndex(hasEitherInOut ? 1 : 0);
+        updateFileEstimate();
     }
 
     // Update mini timeline markers
@@ -97,35 +100,29 @@ void ExportPanel::onInOutChanged()
 
 // ── Transport control slots ─────────────────────────────────────────────────
 
-/// Helper: render one preview frame at the given tick and display it.
-/// \p halfRes — if true, renders at ½ resolution for faster playback preview.
-static void renderPreviewFrame(ExportPanel* /*self*/,
-                               QLabel* label,
-                               const ExportPanel::PreviewCallback& cb,
-                               QSpinBox* wSpin, QSpinBox* hSpin,
-                               int64_t tick,
-                               bool scrub = true)
+bool ExportPanel::renderPreviewFrame(int64_t tick, bool scrub)
 {
-    if (!cb || !label) return;
-
-    uint32_t fullW = wSpin  ? static_cast<uint32_t>(wSpin->value())  : 1920;
-    uint32_t fullH = hSpin ? static_cast<uint32_t>(hSpin->value()) : 1080;
-
-    auto frame = cb(tick, fullW, fullH, scrub);
-    if (frame && frame->ensurePixels() && frame->width > 0 && frame->height > 0) {
-        uint32_t stride = frame->stride > 0 ? frame->stride : frame->width * 4;
-        QImage img(frame->pixels.data(), static_cast<int>(frame->width),
-                   static_cast<int>(frame->height), static_cast<int>(stride),
-                   QImage::Format_ARGB32);
-        QPixmap pix = QPixmap::fromImage(img).scaled(
-            label->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        label->setPixmap(pix);
-    }
+    if (!m_previewCallback || !m_previewImageLabel || !isVisible() ||
+        QApplication::activeModalWidget() || m_destroying.load(std::memory_order_acquire))
+        return false;
+    const uint32_t width = m_widthSpin ? static_cast<uint32_t>(m_widthSpin->value()) : 1920;
+    const uint32_t height = m_heightSpin ? static_cast<uint32_t>(m_heightSpin->value()) : 1080;
+    auto frame = m_previewCallback(tick, width, height, scrub);
+    if (!frame || !frame->ensurePixels() || !frame->width || !frame->height) return false;
+    const uint32_t stride = frame->stride ? frame->stride : frame->width * 4;
+    if (stride < static_cast<uint64_t>(frame->width) * 4 ||
+        frame->pixels.size() < static_cast<size_t>(stride) * frame->height)
+        return false;
+    QImage img(frame->pixels.data(), static_cast<int>(frame->width),
+               static_cast<int>(frame->height), static_cast<int>(stride), QImage::Format_ARGB32);
+    m_previewImageLabel->setPixmap(QPixmap::fromImage(img).scaled(
+        m_previewImageLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    return true;
 }
 
 void ExportPanel::onPlayPause()
 {
-    if (!m_miniTimeline || !m_timeline) return;
+    if (!m_miniTimeline || (!m_timeline && !m_playing)) return;
 
     if (m_playing) {
         // ── Pause ───────────────────────────────────────────────────
@@ -149,9 +146,7 @@ void ExportPanel::onPlayPause()
         }
 
         // Render one high-quality frame at current position
-        renderPreviewFrame(this, m_previewImageLabel, m_previewCallback,
-                           m_widthSpin, m_heightSpin,
-                           m_miniTimeline->playhead());
+        if (m_timeline) renderPreviewFrame(m_miniTimeline->playhead());
 
         // Wake the Program Monitor's pipeline back up — it suspended
         // itself on Play to avoid double-composite contention.
@@ -187,10 +182,7 @@ void ExportPanel::onPlayPause()
         // appears frozen.  Accepting partial composites for one or two
         // frames during a cold decoder warm-up is far better than the
         // visible freeze the settle window produces here.
-        renderPreviewFrame(this, m_previewImageLabel, m_previewCallback,
-                           m_widthSpin, m_heightSpin,
-                           m_miniTimeline->playhead(),
-                           /*scrub=*/true);
+        renderPreviewFrame(m_miniTimeline->playhead());
 
         // Seek PlaybackController to mini-timeline position and play (audio)
         if (m_playbackController) {
@@ -233,8 +225,7 @@ void ExportPanel::onPlaybackTick()
     if (tick >= endTick) {
         // Reached the end — stop playback
         m_miniTimeline->setPlayhead(endTick);
-        renderPreviewFrame(this, m_previewImageLabel, m_previewCallback,
-                           m_widthSpin, m_heightSpin, endTick);
+        // Pausing below renders the final frame once.
         onPlayPause();
         return;
     }
@@ -255,8 +246,7 @@ void ExportPanel::onPlaybackTick()
         spdlog::info("[EXPORT-PLAYBACK] tick={} endTick={} fps={}/{}",
                      tick, endTick, grid.numerator, grid.denominator);
     }
-    renderPreviewFrame(this, m_previewImageLabel, m_previewCallback,
-                       m_widthSpin, m_heightSpin, tick, /*scrub=*/true);
+    renderPreviewFrame(tick);
 }
 
 void ExportPanel::onStepForward()
@@ -272,8 +262,7 @@ void ExportPanel::onStepForward()
     if (next > maxTick) next = maxTick;
 
     m_miniTimeline->setPlayhead(next);
-    renderPreviewFrame(this, m_previewImageLabel, m_previewCallback,
-                       m_widthSpin, m_heightSpin, next);
+    renderPreviewFrame(next);
 }
 
 void ExportPanel::onStepBack()
@@ -286,8 +275,7 @@ void ExportPanel::onStepBack()
                                     exportPreviewFrameGrid(m_fpsCombo));
 
     m_miniTimeline->setPlayhead(prev);
-    renderPreviewFrame(this, m_previewImageLabel, m_previewCallback,
-                       m_widthSpin, m_heightSpin, prev);
+    renderPreviewFrame(prev);
 }
 
 void ExportPanel::onSkipToStart()
@@ -303,8 +291,7 @@ void ExportPanel::onSkipToStart()
     }
 
     m_miniTimeline->setPlayhead(startTick);
-    renderPreviewFrame(this, m_previewImageLabel, m_previewCallback,
-                       m_widthSpin, m_heightSpin, startTick);
+    renderPreviewFrame(startTick);
 }
 
 void ExportPanel::onSkipToEnd()
@@ -320,8 +307,7 @@ void ExportPanel::onSkipToEnd()
     }
 
     m_miniTimeline->setPlayhead(endTick);
-    renderPreviewFrame(this, m_previewImageLabel, m_previewCallback,
-                       m_widthSpin, m_heightSpin, endTick);
+    renderPreviewFrame(endTick);
 }
 
 // ── File size estimation ────────────────────────────────────────────────────
@@ -335,10 +321,10 @@ void ExportPanel::updateFileEstimate()
     if (m_rangeCombo && m_rangeCombo->currentIndex() == 1) {
         int64_t inPt  = m_timeline->inPoint();
         int64_t outPt = m_timeline->outPoint();
-        if (inPt >= 0 && outPt > inPt)
-            durSec = ticksToSeconds(outPt - inPt);
-        else
-            durSec = ticksToSeconds(m_timeline->duration());
+        const auto grid = exportPreviewFrameGrid(m_fpsCombo);
+        const int64_t start = inPt < 0 ? 0 : frameIndexToTick(firstFrameAtOrAfter(inPt, grid), grid);
+        const int64_t end = outPt > 0 && outPt > inPt ? outPt : m_timeline->duration();
+        durSec = ticksToSeconds(end - start);
     } else {
         durSec = ticksToSeconds(m_timeline->duration());
     }

@@ -181,6 +181,10 @@ std::optional<uint64_t> staticCompositeStateKey(
         staticStateHashValue(hash, layer.cropB);
         staticStateHashValue(hash, layer.srcRotation);
         staticStateHashValue(hash, layer.blendMode);
+        staticStateHashValue(hash, layer.echoMember);
+        staticStateHashValue(hash, layer.echoGroupEnd);
+        staticStateHashValue(hash, layer.groupOpacity);
+        staticStateHashValue(hash, layer.groupBlendMode);
         staticStateHashValue(hash, layer.containFit);
         staticStateHashValue(hash, layer.isPacked);
         staticStateHashValue(hash, layer.isPMA);
@@ -298,8 +302,11 @@ CompositeService::FrameAnswer CompositeService::serveSegmentCache(FrameState& r)
                               n, segmentTick, static_cast<int>(tier), cfgHash);
         }
         if (cached) {
-            if (cached->width == outW && cached->height == outH
-                    && !cached->pixels.empty()) {
+            const uint64_t row = uint64_t(outW) * 4;
+            const uint64_t stride = cached->stride ? cached->stride : row;
+            if (cached->width == outW && cached->height == outH && outW && outH
+                    && !cached->provisionalSource && stride >= row
+                    && stride <= cached->pixels.size() / outH) {
                 // Keep the last-good fallback coherent with what we present.
                 m_hold.adoptLastGood(cached, tick);
                 cached->segmentCacheHit = true;
@@ -429,7 +436,7 @@ void CompositeService::warmNewShotClips(FrameState& r)
                     auto handle = m_mediaPool->open(mp);
                     if (handle != 0) {
                         const int64_t clipTickOffset = (tick - clip->timelineIn()) + clip->sourceIn();
-                        const auto* info = m_mediaPool->getInfo(handle);
+                        const auto info = m_mediaPool->getInfo(handle);
                         const double srcFps = (info && info->fps > 0.0)
                                               ? info->fps
                                               : (videoClip->sourceFps() > 0.0
@@ -717,7 +724,7 @@ void CompositeService::resolveLayers(FrameState& r)
                     const MediaHandle handle = findMediaHandle(mp);
                     if (handle == 0) continue;
 
-                    const auto* info = m_mediaPool->getInfo(handle);
+                    const auto info = m_mediaPool->getInfo(handle);
                     if (!info) continue;
 
                     // Shared mapping authority (VideoFrameMapping.h).  This
@@ -727,7 +734,7 @@ void CompositeService::resolveLayers(FrameState& r)
                     // different frame than the renderer would request —
                     // wasted prefetch + a cache miss on the real frame.
                     const auto mapped =
-                        mapTickToSourceFrame(*vc, atTick, info);
+                        mapTickToSourceFrame(*vc, atTick, info.get());
                     bool temporal =
                         vc->timeInterpolation() != TimeInterpolation::FrameSampling &&
                         mapped.blendPhase > 0.000001 &&
@@ -770,7 +777,7 @@ void CompositeService::resolveLayers(FrameState& r)
                     if (!c || !c->isEnabled()) continue;
                     auto* seqClip = dynamic_cast<SequenceClip*>(c);
                     if (!seqClip) continue;
-                    auto* innerTl = resolveSequence(context, seqClip->sequenceIndex());
+                    auto* innerTl = resolveSequence(context, *seqClip);
                     if (!innerTl || innerTl == renderTimeline) continue;
                     // Mirror the render path's innerTick mapping
                     // (localTick + sourceIn, clamped non-negative).

@@ -94,6 +94,7 @@ public:
 
     /// Bar height.
     static constexpr int kBarHeight = 56;
+    static constexpr int kCompactHeight = 17;
 
     /// Margin from left/right edges.
     static constexpr int kMarginH = 8;
@@ -112,12 +113,16 @@ signals:
     void outPointChanged(int64_t tick);
 
 protected:
+    void changeEvent(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
 
 private:
+    void updateBarHeight();
+    void paintCompact(QPainter& painter) const;
+
     /// The usable width for the scrub bar (excluding margins).
     [[nodiscard]] double barWidth() const noexcept;
 
@@ -127,6 +132,7 @@ private:
     int64_t m_outPoint{-1};   ///< -1 = not set
     double  m_fps{24.0};
     bool    m_dragging{false};
+    bool    m_compact{false};
     std::vector<MarkerCue> m_markers;
 };
 

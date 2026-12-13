@@ -74,6 +74,9 @@ public:
 
 signals:
  void propertyChanged();
+ // The panel just put a new Color Grading effect on the bound clip (the
+ // first edit on a clip that had none), so effect lists must rebuild.
+ void effectAdded();
 
 private:
  [[nodiscard]] bool canMutateBoundClip() const noexcept;

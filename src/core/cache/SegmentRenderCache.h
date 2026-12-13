@@ -25,6 +25,7 @@
 #include "threading/WorkerThread.h"
 
 #include <atomic>
+#include "FrameDiskStorage.h"
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -171,18 +172,19 @@ private:
     bool                  m_diskEnabled{false};
     std::filesystem::path m_diskDir;
     size_t                m_diskBudget{0};
-    std::unordered_set<DiskKey, DiskKeyHash> m_diskIndex; // guarded by m_mtx
+    frame_disk::Index<DiskKey, DiskKeyHash> m_diskIndex; // guarded by m_mtx
     // Secondary (tick,tier) index. This lets live playback reject the common
     // "nothing was pre-rendered here" case without serializing timeline state.
     std::unordered_map<Key, size_t, KeyHash> m_diskCandidateCounts;
-    std::atomic<size_t>   m_diskUsed{0};
+    void eraseDiskLocked(const DiskKey& key, bool invalid = false);
+    uint64_t m_generation = 0;
+    size_t m_queuedBytes = 0;
 
     // Stopped first in the destructor: the writer uses the members above.
     WorkerThread            m_writer;
-    mutable std::mutex      m_writerMtx;
     std::condition_variable_any m_writerCv;   // waits on the writer's stop_token
     std::deque<PendingWrite> m_writeQueue;
-    std::atomic<bool>       m_writerStarted{false};
+    std::once_flag m_diskInit;
 };
 
 } // namespace rt

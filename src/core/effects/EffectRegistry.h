@@ -59,6 +59,12 @@ inline constexpr uint32_t Hidden         = 1u << 3;  ///< not offered in the bro
 /// (Posterize Time: posterizeTimeRate(); Echo: planEcho()). No shader;
 /// EffectStack::evaluate() never sends it to the GPU.
 inline constexpr uint32_t TimeOnly       = 1u << 4;
+/// Also gets the clip's length in seconds at kClipLengthSlot (with
+/// ProceduralTime: an effect that animates out before the clip ends).
+inline constexpr uint32_t ClipLength     = 1u << 5;
+/// Builds a whole-frame picture and places the clip itself: runs at output
+/// size and replaces the clip's Motion placement (OTS, Message Window).
+inline constexpr uint32_t FullFrame      = 1u << 6;
 }
 
 struct EffectDef
@@ -70,6 +76,10 @@ struct EffectDef
     uint32_t flags{0};
     const char* shader{nullptr};///< compute shader (.spv); null = none
     std::vector<ParamDef> params;
+    /// Effect Controls row order as param indices; empty = index order.
+    /// Lets a param appended later (saved order is append only) sit next to
+    /// the params it belongs with. Every param index must appear once.
+    std::vector<uint8_t> displayOrder{};
 
     [[nodiscard]] bool has(uint32_t flag) const noexcept { return (flags & flag) != 0; }
 };

@@ -33,6 +33,7 @@
 namespace rt {
 
 class Project;
+struct ProjectSaveState;
 namespace record { class FieldLog; }
 
 class ProjectSerializer
@@ -45,6 +46,32 @@ public:
     /// Save a project to a .rtp binary file.
     /// Returns true on success.
     [[nodiscard]] bool save(const Project& project, const std::filesystem::path& path) const;
+
+    /// Initial project creation must never replace another project.
+    [[nodiscard]] bool saveNew(const Project& project, const std::filesystem::path& path) const
+    {
+        std::string error;
+        return saveImpl(project, path, nullptr, false, error);
+    }
+
+    /// Write proposed UI values without mutating project. With overwrite=false
+    /// the destination must be absent at the instant the save is committed.
+    /// On failure, error describes the failed operation.
+    [[nodiscard]] bool saveWithState(const Project& project, const std::filesystem::path& path,
+                                     const ProjectSaveState& state, bool overwrite,
+                                     std::string& error) const;
+
+    /// Capture on the project owner's thread. The result owns all data needed
+    /// by saveSnapshot, even if the live session is edited or closed meanwhile.
+    [[nodiscard]] std::vector<uint8_t> serializeWithState(const Project& project,
+                                                          const ProjectSaveState& state) const
+    {
+        return serializeImpl(project, &state, nullptr);
+    }
+
+    /// Publish captured project bytes without replacing any existing snapshot.
+    [[nodiscard]] static bool saveSnapshot(const std::vector<uint8_t>& bytes,
+                                           const std::filesystem::path& path, std::string& error);
 
     /// Load a project from a .rtp binary file.
     /// Returns nullptr on failure.
@@ -137,6 +164,16 @@ public:
     };
 
 private:
+    [[nodiscard]] std::vector<uint8_t> serializeImpl(const Project& project,
+                                                     const ProjectSaveState* state,
+                                                     record::FieldLog* log) const;
+    [[nodiscard]] bool saveImpl(const Project& project, const std::filesystem::path& path,
+                                const ProjectSaveState* state, bool overwrite,
+                                std::string& error) const;
+    [[nodiscard]] static bool saveBytes(const std::vector<uint8_t>& data,
+                                        const std::filesystem::path& path, bool overwrite,
+                                        std::string& error);
+
     /// Positional files (v1–47): ProjectSerializerLegacy.cpp, frozen.
     [[nodiscard]] static std::unique_ptr<Project> deserializeLegacy(const std::vector<uint8_t>& data);
     /// Record files (v48+).

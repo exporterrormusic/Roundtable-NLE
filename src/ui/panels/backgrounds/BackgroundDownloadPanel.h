@@ -15,6 +15,7 @@
 #include <QListWidget>
 #include <QMimeData>
 #include <QPixmapCache>
+#include <QHash>
 #include <QPushButton>
 #include <QSet>
 #include <QStringList>
@@ -80,11 +81,11 @@ private:
     void setStatus(const QString& text);
 
     // ── State ──
-    QSet<QString> m_localFileNames;
+    QHash<QString, QString> m_versions;
     bool          m_initDone = false;
 
     // ── Batch thumbnail loading ──
-    QStringList m_batchQueue;
+    QList<int>  m_batchQueue;
     int         m_batchTotal = 0;
     QTimer*     m_batchTimer{nullptr};
     static constexpr int kBatchSize = 40;
@@ -108,9 +109,6 @@ private:
     static constexpr const char* kTargetDir = "assets/NikkeBKG";
     static constexpr const char* kMegaUrl   = "https://mega.nz/folder/V55C3T6C#02N6WUjiEQ8hQv6PhZuMkg";
 
-    /// Shared file list so both panels see the same files.
-    static QSet<QString>         s_sharedFileNames;
-    static bool                  s_scanDone;
 };
 
 } // namespace rt

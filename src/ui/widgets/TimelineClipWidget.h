@@ -31,6 +31,7 @@ struct ClipVisualStyle
     float  selectedBorderWidth{2.0f};
     int    labelPadding{6};
     int    minWidthForLabel{30};
+    bool   topLabel{false}; // flat clip with the name above the waveform
 };
 
 /// Static helpers for clip rendering.

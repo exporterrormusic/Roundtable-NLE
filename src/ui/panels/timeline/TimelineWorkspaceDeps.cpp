@@ -95,6 +95,9 @@ void TimelineWorkspace::setMediaPool(MediaPool* pool) {
         cancelAndJoinBackgroundMediaWarmups();
     }
     m_mediaPool = pool;
+    if (m_projectBin) m_projectBin->setMediaPool(pool);
+    if (m_timelinePanel) m_timelinePanel->setMediaPool(pool);
+    if (m_charactersPanel) m_charactersPanel->setMediaPool(pool);
     if (m_compositeService) m_compositeService->setMediaPool(pool);
     if (m_sourceMonitor)
         m_sourceMonitor->setMediaPool(pool);
@@ -116,6 +119,7 @@ void TimelineWorkspace::setMediaPool(MediaPool* pool) {
 
 void TimelineWorkspace::setMediaSourceService(MediaSourceService* service) {
     m_mediaSourceService = service;
+    if (m_projectBin) m_projectBin->setMediaSourceService(service);
     if (m_compositeService) m_compositeService->setMediaSourceService(service);
 }
 
@@ -179,6 +183,9 @@ void TimelineWorkspace::importApprovedVoiceClip(const QString& outputPath)
 
 void TimelineWorkspace::cancelPendingDefaultLayoutReset()
 {
+    if (m_resetMonitorTimer) m_resetMonitorTimer->stop();
+    m_defaultVisiblePanels.clear();
+    m_defaultRaisedTab.clear();
     if (m_pendingDefaultLayoutReset) {
         spdlog::info("cancelPendingDefaultLayoutReset: clearing deferred reset");
         m_pendingDefaultLayoutReset = false;

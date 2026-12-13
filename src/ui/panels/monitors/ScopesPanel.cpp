@@ -12,6 +12,7 @@
  */
 
 #include "panels/monitors/ScopesPanel.h"
+#include "cache/FrameCache.h"
 #include "Theme.h"
 
 #include <QPainter>
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -151,24 +153,49 @@ QSize ScopesPanel::sizeHint() const { return {320, 260}; }
 void ScopesPanel::feedFrame(const uint8_t* pixels, int width, int height)
 {
     if (!pixels || width <= 0 || height <= 0) return;
+    if (const auto ticket = reserveFeed())
+        submitFeed(ticket, pixels, width, height, size_t(width) * 4);
+}
 
-    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
-    if (pixelCount > std::numeric_limits<size_t>::max() / 4) return;
-    const size_t dataSize = pixelCount * 4;
+void ScopesPanel::feedDisplayedFrame(const std::shared_ptr<CachedFrame>& frame)
+{
+    if (!frame || !isVisible() || window()->isMinimized() || visibleRegion().isEmpty()) return;
+    if (!frame->width || !frame->height || frame->width > INT_MAX || frame->height > INT_MAX) return;
+    const auto row = size_t(frame->width) * 4;
+    const auto stride = frame->stride ? size_t(frame->stride) : row;
+    if (stride < row || stride > SIZE_MAX / frame->height) return;
+    const auto ticket = reserveFeed();
+    if (!ticket || !frame->ensurePixels() || frame->pixels.size() < stride * frame->height) return;
+    submitFeed(ticket, frame->pixels.data(), int(frame->width), int(frame->height), stride);
+}
 
-    // The throttle timestamp shares the worker lock because callers may feed
-    // frames concurrently. Capture the complete render request with the frame.
+quint64 ScopesPanel::reserveFeed()
+{
+    std::lock_guard lock(m_workerMtx);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_lastFeedTime < std::chrono::milliseconds(kMinFeedIntervalMs)) return 0;
+    m_lastFeedTime = now;
+    return ++m_feedTicket;
+}
+
+void ScopesPanel::submitFeed(quint64 ticket, const uint8_t* pixels,
+                             int width, int height, size_t stride)
+{
+    if (stride > SIZE_MAX / size_t(height)) return;
+    const size_t row = size_t(width) * 4;
+    const size_t dataSize = row * size_t(height);
     {
         std::lock_guard lock(m_workerMtx);
-        const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(
-                now - m_lastFeedTime).count() < kMinFeedIntervalMs) {
-            return;
-        }
-        m_lastFeedTime = now;
+        // No worker lock is held across readback. A newer request or mode
+        // change in the meantime supersedes this result.
+        if (ticket != m_feedTicket) return;
 
         m_pendingPixels.resize(dataSize);
-        std::memcpy(m_pendingPixels.data(), pixels, dataSize);
+        if (stride == row)
+            std::memcpy(m_pendingPixels.data(), pixels, dataSize);
+        else
+            for (int y = 0; y < height; ++y)
+                std::memcpy(m_pendingPixels.data() + y * row, pixels + y * stride, row);
         m_pendingWidth  = width;
         m_pendingHeight = height;
         m_pendingMode = m_requestedMode;
@@ -286,6 +313,9 @@ void ScopesPanel::updateWorkerConfiguration(ScopeMode mode, const QSize& renderS
     m_requestedRenderWidth = renderWidth;
     m_requestedRenderHeight = renderHeight;
     ++m_configRevision;
+    ++m_feedTicket;
+    m_hasPending = false;
+    m_lastFeedTime = {};
     m_renderedScope = {};
 }
 

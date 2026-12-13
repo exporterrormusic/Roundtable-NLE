@@ -4,7 +4,7 @@ add_subdirectory(core)
 add_subdirectory(gpu)
 
 # ─── Qt6-dependent targets (optional — skip if Qt6 not installed) ────────────
-find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Network Test)
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Network)
 if(Qt6_FOUND)
     add_subdirectory(ui)
     add_subdirectory(export)

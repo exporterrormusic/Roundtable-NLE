@@ -6,6 +6,7 @@
 
 #include "panels/characters/CharacterBrowser.h"
 #include "panels/characters/PuppetLibrary.h"
+#include "panels/library/LibraryImport.h"
 
 #include "Theme.h"
 #include "QtHelpers.h"
@@ -262,7 +263,8 @@ void CharacterBrowser::populateCharacterList()
         QDir charDir(root);
         if (!charDir.exists()) continue;
         for (const auto& entry : charDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
-            m_localCharNames.insert(entry);
+            if (entry.compare(".recovery", Qt::CaseInsensitive) != 0)
+                m_localCharNames.insert(entry);
     }
 
     // Discover video-only characters from shot presets
@@ -1003,42 +1005,23 @@ void CharacterBrowser::startCharacterDownloads(std::vector<CharacterDownloadRequ
 }
 void CharacterBrowser::onDeleteClicked()
 {
-    auto names = selectedCharacters();
-    if (names.isEmpty()) return;
-
-    // Confirm deletion
-    QString msg = (names.size() == 1)
-        ? QString("Delete all local files for '%1'?").arg(names.first())
-        : QString("Delete all local files for %1 characters?\n\n%2")
-              .arg(names.size()).arg(names.join(", "));
-    auto result = QMessageBox::question(this, "Delete Character(s)",
-        msg, QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (result != QMessageBox::Yes) return;
-
-    int deleted = 0;
-    for (const auto& name : names) {
-        QString charDir = rt::findCharacterDirectory(name);
-        QDir dir(charDir);
-        if (!charDir.isEmpty() && dir.exists()) {
-            if (dir.removeRecursively()) {
-                spdlog::info("CharacterBrowser: Deleted {}", charDir.toStdString());
-                ++deleted;
-            } else {
-                spdlog::warn("CharacterBrowser: Failed to delete {}", charDir.toStdString());
-            }
-        }
-
-        // Delete all cached animation videos for this character
-#ifdef ROUNDTABLE_HAS_SPINE
-        if (m_animVideoCache)
-            m_animVideoCache->removeAllForCharacter(name.toStdString());
-#endif
+    QStringList names, paths;
+    for (const auto& name : selectedCharacters()) {
+        const auto path = rt::findCharacterDirectory(name);
+        if (path.isEmpty() || paths.contains(path)) continue;
+        names << name;
+        paths << path;
     }
-
-    m_statusLabel->setText(QString("Deleted %1 character(s)").arg(deleted));
+    const auto root = QDir(rt::downloadedCharacterAssetsDir()).filePath("characters");
+    if (paths.isEmpty() || !library::confirmRemoval(this, root, paths)) return;
+    m_statusLabel->setText(tr("Moved %1 character(s) to recovery").arg(names.size()));
 
     // Rescan ModelManager BEFORE emitting signals so listeners see updated data
 #ifdef ROUNDTABLE_HAS_SPINE
+    if (m_animVideoCache) {
+        for (const auto& name : names)
+            m_animVideoCache->removeAllForCharacter(name.toStdString());
+    }
     rt::rescanCharacterModels(m_modelManager);
 #endif
     populateCharacterList();

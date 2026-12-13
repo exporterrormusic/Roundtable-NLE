@@ -437,7 +437,7 @@ void applyTransitionState(LayerInfo& layer, const ClipTransitionState& st)
 void applyEffectsAndMasks(LayerInfo& layer, Clip* clip, int64_t localTick)
 {
     if (clip->effects().hasActiveEffects())
-        layer.effects = clip->effects().evaluate(localTick);
+        layer.effects = clip->effects().evaluate(localTick, clip->duration());
     if (clip->maskCount() > 0)
         layer.masks = evaluateMaskStates(clip->masks(), localTick);
 }
@@ -696,8 +696,10 @@ void appendClipRenderItems(std::vector<ClipRenderItem>& out, Clip* clip, int64_t
     if (clip && clip->isEnabled() && !dynamic_cast<AdjustmentClip*>(clip)
         && clip->effects().effectCount() > 0) {
         const int64_t localTick = frameTick - clip->timelineIn();
+        // The clip's own blend mode belongs to the finished echo picture
+        // (LayerInfo::groupBlendMode), so the bottom copy is Normal.
         const auto copies = planEcho(clip->effects(), localTick, clip->duration(),
-                                     clip->blendMode());
+                                     /*clipBlendMode=*/0);
         if (!copies.empty()) {
             for (const EchoCopy& c : copies)
                 out.push_back({clip, frameTick + c.tickOffset, true, c.index != 0,
@@ -708,12 +710,42 @@ void appendClipRenderItems(std::vector<ClipRenderItem>& out, Clip* clip, int64_t
     out.push_back({clip, frameTick});
 }
 
-/// Apply an echo copy's opacity / blend to its finished layer.
-void applyEchoCopy(LayerInfo& layer, const ClipRenderItem& item)
+/// Make a finished layer an echo copy. `fade` is the clip's one-sided
+/// dissolve at the frame tick; it fades the combined picture, not each copy.
+void applyEchoCopy(LayerInfo& layer, const ClipRenderItem& item, float fade)
 {
     if (!item.echoed) return;
     layer.opacity *= item.echoOpacity;
     layer.blendMode = item.echoBlend;
+    layer.echoMember = true;
+    layer.groupOpacity = fade;
+    layer.groupBlendMode = item.clip->blendMode();
+}
+
+/// Close the echo groups among layers[first..]. Copies can be missing (not
+/// decoded yet), so this runs on the layers that were really built.
+void closeEchoGroups(std::vector<LayerInfo>& layers, size_t first)
+{
+    for (size_t begin = first; begin < layers.size();) {
+        size_t end = begin + 1;
+        if (layers[begin].echoMember) {
+            while (end < layers.size() && layers[end].echoMember &&
+                   layers[end].clipId == layers[begin].clipId)
+                ++end;
+            LayerInfo& last = layers[end - 1];
+            if (end - begin == 1) {
+                // Nothing to combine: an ordinary layer.
+                last.echoMember = false;
+                last.opacity *= last.groupOpacity;
+                last.blendMode = last.groupBlendMode;
+            } else {
+                last.echoGroupEnd = true;
+                for (size_t i = begin; i + 1 < end; ++i)
+                    layers[i].wipeProgress = -1.0f;
+            }
+        }
+        begin = end;
+    }
 }
 
 } // namespace
@@ -775,6 +807,7 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
         for (auto* activeClip : activeClipsWithTransitionPeers(track, frameTick))
             appendClipRenderItems(renderItems, activeClip, frameTick);
 
+        const size_t firstTrackLayer = layers.size();
         for (const ClipRenderItem& item : renderItems) {
             Clip* const clip = item.clip;
             const int64_t tick = item.tick;
@@ -818,8 +851,12 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
                 renderTimeline->settings().frameRate());
             // Transition opacity modulation (fades & dissolves); wipe
             // transitions return metadata for GPU spatial blending.
+            // Always at the frame tick: echo copies show other moments of the
+            // clip, but the transition is the same for the whole picture.
+            float transitionFade = 1.0f;
             const ClipTransitionState transition =
-                resolveClipTransition(track, tick, clipId, xf.opac);
+                resolveClipTransition(track, frameTick, clipId, transitionFade);
+            if (!item.echoed) xf.opac *= transitionFade;
 
             std::shared_ptr<CachedFrame> frame;
             std::shared_ptr<CachedFrame> temporalFrame;
@@ -859,11 +896,11 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
                 // gets prefetched is exactly what gets rendered.
                 // frameNum is already wrapped/clamped by mapTickToSourceFrame
                 // (still → 0, video character → modulo loop, else clamp).
-                auto* mediaInfo = m_mediaPool->getInfo(handle);
+                const auto mediaInfo = m_mediaPool->getInfo(handle);
                 contentStableForStateCache = mediaInfo &&
                     (mediaInfo->duration <= 0.0 || mediaInfo->frameCount <= 1);
                 const auto mapped =
-                    mapTickToSourceFrame(*videoClip, tick, mediaInfo);
+                    mapTickToSourceFrame(*videoClip, tick, mediaInfo.get());
                 const TimeInterpolation interpolation =
                     videoClip->timeInterpolation();
                 bool wantsTemporal =
@@ -893,7 +930,7 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
                             m_mediaPool->playbackFallbackDistance(handle);
                     const auto keyframe = noteVideoClipRate(
                         *m_mediaPool, handle, *videoClip, tick, mapped,
-                        frameNum, wantsTemporal, mediaInfo);
+                        frameNum, wantsTemporal, mediaInfo.get());
                     if (keyframe && !stillMode) {
                         keyframeStandIn = *keyframe != mapped.frame;
                         frameNum = *keyframe;
@@ -920,17 +957,18 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
                     LayerInfo layer;
                     GpuTextureCache::LookupResult gpuHit;
                     if (buildVideoGpuCacheHitLayer(
-                            *texCache, videoClip, req, mediaInfo,
+                            *texCache, videoClip, req, mediaInfo.get(),
                             contentStableForStateCache, xf, transition,
                             localTick, layer, gpuHit)) {
                         if (keyframeStandIn)
                             layer.sourceFallbackPending = true;
+                        layer.temporalDraft = policy.draftOpticalFlow;
                         if (perfLog) {
                             spdlog::info("  [PERF] clip '{}' type=Video (GPU CACHE HIT) -> {:.1f}ms ({}x{}) frame={}",
                                          clip->label(), msSince(perfClipT0),
                                          gpuHit.width, gpuHit.height, frameNum);
                         }
-                        applyEchoCopy(layer, item);
+                        applyEchoCopy(layer, item, transitionFade);
                         layers.push_back(std::move(layer));
                         if (!item.echoCopy) ++resolvedClipsAtTick;
                         continue;
@@ -1166,6 +1204,7 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
                 temporalFrame->height == frame->height) {
                 layer.temporalMode = temporalMode;
                 layer.temporalPhase = temporalPhase;
+                layer.temporalDraft = policy.draftOpticalFlow;
                 layer.temporalFrame = temporalFrame;
                 // Resolve the second endpoint through uploadLayer(), even when
                 // it is already GPU resident.  That path promotes the shared
@@ -1262,12 +1301,12 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
                 bool srcPacked = false;
                 if (auto* vc = dynamic_cast<VideoClip*>(clip)) {
                     const uint64_t sourceHandle = findMediaHandle(vc->mediaPath());
-                    auto* mi = m_mediaPool
+                    const auto mi = m_mediaPool
                         ? m_mediaPool->getInfo(sourceHandle) : nullptr;
                     srcPacked = (mi && mi->packedAlpha);
                 }
                 if (isPreRenderedSpine && m_mediaPool) {
-                    auto* mi = m_mediaPool->getInfo(frame->mediaId);
+                    const auto mi = m_mediaPool->getInfo(frame->mediaId);
                     if (mi && mi->packedAlpha)
                         srcPacked = true;
                 }
@@ -1318,10 +1357,11 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
             if (videoClipForFit)
                 layer.isLoopContent = videoClipForFit->isVideoCharacter();
 
-            applyEchoCopy(layer, item);
+            applyEchoCopy(layer, item, transitionFade);
             layers.push_back(std::move(layer));
             if (!item.echoCopy) ++resolvedClipsAtTick;
         }
+        closeEchoGroups(layers, firstTrackLayer);
     }
 
     // Only at the top level — a nested SequenceClip build must not evict the
@@ -1557,7 +1597,7 @@ void CompositeService::bindGpuResidentFrame(LayerInfo& layer,
     // Determine if CUDA frame is still packed-alpha
     bool cudaPacked = false;
     if (!frame->unpackedAlpha && m_mediaPool) {
-        auto* fInfo = m_mediaPool->getInfo(frame->mediaId);
+        const auto fInfo = m_mediaPool->getInfo(frame->mediaId);
         cudaPacked = (fInfo && fInfo->packedAlpha);
     }
     auto subT1 = std::chrono::high_resolution_clock::now();
@@ -1617,7 +1657,7 @@ void CompositeService::applyClipCropAndRotation(LayerInfo& layer, Clip* clip,
         // handle lookup the packed-alpha check uses.
         if (m_mediaPool) {
             const uint64_t sourceHandle = findMediaHandle(vc->mediaPath());
-            auto* mi = m_mediaPool->getInfo(sourceHandle);
+            const auto mi = m_mediaPool->getInfo(sourceHandle);
             if (mi) layer.srcRotation = mi->rotation;
         }
     }

@@ -32,8 +32,8 @@ std::vector<SrtEntry> parseSrt(const std::filesystem::path& path);
 /// Returns the number of clips created.
 int importSrt(Timeline& timeline, const std::vector<SrtEntry>& entries);
 
-/// Export captions from the timeline to an SRT file ("Speaker: text" when a
-/// speaker is set). Falls back to GraphicClip text clips for legacy projects.
+/// Export plain caption text without injecting speaker or style metadata.
+/// Falls back to GraphicClip text clips for legacy projects.
 /// Returns the number of entries written.
 int exportSrt(const Timeline& timeline, const std::filesystem::path& path);
 

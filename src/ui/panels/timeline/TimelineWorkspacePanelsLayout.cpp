@@ -88,16 +88,13 @@ void TimelineWorkspace::arrangeDockLayout()
     auto* tabBarWatcher = new DockTabBarWatcher(m_innerMainWindow, m_innerMainWindow);
     tabBarWatcher->setWorkspace(this);
     tabBarWatcher->setDragFilter(tabDragFilter);
-    m_innerMainWindow->installEventFilter(tabBarWatcher);
-
-    for (auto* tb : m_innerMainWindow->findChildren<QTabBar*>())
-        tabBarWatcher->watchTabBar(tb);
 
     // -- Full-height edge docking -----------------------------------------
     m_edgeSplitter = new QSplitter(Qt::Horizontal, this);
     Theme::styleThinSplitter(m_edgeSplitter, 2, Theme::colors().border, Theme::colors().accent);
     m_edgeSplitter->setChildrenCollapsible(false);
     m_edgeSplitter->addWidget(m_innerMainWindow);
+    tabBarWatcher->watchColumns(m_edgeSplitter);
     auto* edgeWatcher = new DockEdgeDragWatcher(m_innerMainWindow, m_edgeSplitter, m_edgeSplitter);
     tabDragFilter->setEdgeDragWatcher(edgeWatcher);
 

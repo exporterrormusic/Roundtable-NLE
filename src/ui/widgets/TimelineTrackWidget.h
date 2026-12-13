@@ -9,7 +9,7 @@
 
 #include <QWidget>
 #include <QString>
-#include <QPixmap>
+#include "widgets/TimelineWaveform.h"
 
 #include <atomic>
 #include <cstdint>
@@ -95,7 +95,7 @@ public:
     void setRazorTick(int64_t tick);
 
     /// Set pointer to waveform peak cache (owned by TimelinePanel).
-    void setWaveformCache(const std::unordered_map<uint64_t, std::vector<float>>* cache);
+    void setWaveformCache(const TimelineWaveformCache* cache);
 
     /// Convert a viewport pixel to its normalized position in the full,
     /// unclipped timeline clip. Exposed for regression testing of waveform
@@ -109,9 +109,6 @@ public:
     /// Get the track index.
     size_t trackIndex() const noexcept { return m_trackIndex; }
 
-
-    /// Set pointer to thumbnail cache (clipId → QPixmap, owned externally).
-    void setThumbnailCache(const std::unordered_map<uint64_t, QPixmap>* cache);
 
     /// Set pointer to animation video cache (for cached-clip color override).
     void setAnimVideoCache(const AnimationVideoCache* cache);
@@ -172,8 +169,7 @@ private:
     int64_t                     m_razorTick{-1};
     int64_t                     m_editPointTick{-1};  ///< "between clips" selection (-1 = none)
     EditPointSide               m_editPointSide{EditPointSide::Both}; ///< which bracket(s) to draw
-    const std::unordered_map<uint64_t, std::vector<float>>* m_waveformCache{nullptr};
-    const std::unordered_map<uint64_t, QPixmap>* m_thumbnailCache{nullptr};
+    const TimelineWaveformCache* m_waveformCache{nullptr};
     const AnimationVideoCache*  m_animVideoCache{nullptr};
     int64_t                     m_inPoint{-1};
     int64_t                     m_outPoint{-1};
@@ -189,7 +185,9 @@ private:
 
     bool                        m_ghostDragActive{false};
 
-    void paintClip(class QPainter& painter, size_t clipIndex);
+    using TransitionIndex = std::unordered_map<uint64_t, std::vector<size_t>>;
+    void paintClip(class QPainter& painter, size_t clipIndex, const TransitionIndex& transitions,
+                   const QRegion& columns, bool dual);
 };
 
 } // namespace rt

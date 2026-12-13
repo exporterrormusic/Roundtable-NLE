@@ -11,6 +11,7 @@
 
 #include "Theme.h"
 #include "UiScale.h"
+#include "WorkspaceTheme.h"
 #include "Settings.h"
 
 #include "viewport/Viewport.h"
@@ -306,6 +307,11 @@ void SourceMonitor::setupUI()
         .arg(Theme::hex(Theme::colors().controlBgHover))
         .arg(Theme::hex(Theme::colors().surface1)));
 
+    dragBtnStyle += QStringLiteral(
+        "QWidget[rtDarkerWorkspace=\"true\"] QPushButton { border: none; padding: 0; }"
+        "QWidget[rtDarkerWorkspace=\"true\"] QPushButton:hover:enabled { background: %1; }")
+        .arg(WorkspaceTheme::colors(true).surface2.name());
+
     auto makeFilmstripIcon = [](QColor fg) -> QIcon {
         QPixmap px(20, 20);
         px.fill(Qt::transparent);
@@ -426,7 +432,6 @@ void SourceMonitor::setupUI()
     buttonLayout->addWidget(m_btnMute, 0, Qt::AlignVCenter);
     monitorui::finishButtonRow(buttonLayout);
 
-    m_miniTimeline->setMinimumHeight(rt::UiScale::px(56));
     mainLayout->addWidget(infoRow);
     mainLayout->addWidget(m_miniTimeline);
     mainLayout->addWidget(buttonRow);

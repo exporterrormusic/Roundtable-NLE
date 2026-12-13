@@ -8,7 +8,9 @@
 
 #include "viewport/Viewport.h"
 #include "viewport/OverlayMath.h"
+#include "viewport/SafeMarginsPaint.h"
 #include "Theme.h"
+#include "ToolCursors.h"
 
 #include "cache/FrameCache.h"
 
@@ -199,6 +201,8 @@ void Viewport::setViewZoom(float zoom)
 
 void Viewport::setTransformOverlay(const TransformOverlayInfo& info)
 {
+    if (m_transformOverlay.visible && !info.visible && !m_panning)
+        setCursor(Qt::ArrowCursor);
     m_transformOverlay = info;
     m_cornerCacheDirty = true;
     update();
@@ -207,6 +211,7 @@ void Viewport::setTransformOverlay(const TransformOverlayInfo& info)
 void Viewport::clearTransformOverlay()
 {
     m_transformOverlay.visible = false;
+    if (!m_panning) setCursor(Qt::ArrowCursor);
     m_dragMode = DragMode::None;
     m_cornerCacheDirty = true;
     update();
@@ -291,24 +296,7 @@ void Viewport::paintEvent(QPaintEvent* event)
 
     // Safe areas
     if (m_showSafeAreas && !m_drawRect.isEmpty())
-    {
-        QColor safeColor = Theme::colors().textPrimary; safeColor.setAlpha(80);
-        QPen safePen(safeColor, 1, Qt::DashLine);
-        painter.setPen(safePen);
-        painter.setBrush(Qt::NoBrush);
-
-        // Action safe (90%)
-        QRectF actionSafe = m_drawRect;
-        actionSafe.adjust(m_drawRect.width() * 0.05, m_drawRect.height() * 0.05,
-                         -m_drawRect.width() * 0.05, -m_drawRect.height() * 0.05);
-        painter.drawRect(actionSafe);
-
-        // Title safe (80%)
-        QRectF titleSafe = m_drawRect;
-        titleSafe.adjust(m_drawRect.width() * 0.1, m_drawRect.height() * 0.1,
-                        -m_drawRect.width() * 0.1, -m_drawRect.height() * 0.1);
-        painter.drawRect(titleSafe);
-    }
+        safemargins::paint(painter, m_drawRect);
 
     // Transform overlay (bounding box + handles for selected clip)
     if (m_transformOverlay.visible && m_hasFrame && !m_drawRect.isEmpty())
@@ -372,7 +360,7 @@ void Viewport::mousePressEvent(QMouseEvent* event)
             m_dragStartScX  = m_transformOverlay.scaleX;
             m_dragStartScY  = m_transformOverlay.scaleY;
             m_dragStartRot  = m_transformOverlay.rotation;
-            setCursor(Qt::SizeFDiagCursor);
+            setCursor(transformCursor(wPos));
             return;
         }
 
@@ -393,7 +381,7 @@ void Viewport::mousePressEvent(QMouseEvent* event)
             m_dragStartAngle = static_cast<float>(
                 std::atan2(wPos.y() - center.y(), wPos.x() - center.x())
                 * 180.0 / 3.14159265358979);
-            setCursor(rotateCursor());
+            setCursor(ToolCursors::get(ToolCursors::Kind::Rotate, devicePixelRatioF()));
             return;
         }
 
@@ -406,7 +394,7 @@ void Viewport::mousePressEvent(QMouseEvent* event)
             m_dragStartScX  = m_transformOverlay.scaleX;
             m_dragStartScY  = m_transformOverlay.scaleY;
             m_dragStartRot  = m_transformOverlay.rotation;
-            setCursor(Qt::ArrowCursor);   // no special move cursor
+            setCursor(Qt::SizeAllCursor);
             return;
         }
     }
@@ -564,14 +552,9 @@ void Viewport::mouseMoveEvent(QMouseEvent* event)
     }
 
     // ── Cursor hint when hovering ───────────────────────────────────────
-    if (m_transformOverlay.visible && m_dragMode == DragMode::None)
-    {
-        if (hitTestHandle(wPos) >= 0)
-            setCursor(Qt::SizeFDiagCursor);
-        else if (hitTestRotate(wPos) >= 0)
-            setCursor(rotateCursor());
-        else
-            setCursor(Qt::ArrowCursor);   // body = plain arrow (no hand)
+    if (m_transformOverlay.visible && m_dragMode == DragMode::None) {
+        const auto next = transformCursor(wPos);
+        if (cursor() != next) setCursor(next);
     }
 
     QPointF fp = widgetToFrame(wPos);
@@ -587,7 +570,7 @@ void Viewport::mouseReleaseEvent(QMouseEvent* event)
 {
     if (m_panning) {
         m_panning = false;
-        setCursor(Qt::ArrowCursor);
+        setCursor(transformCursor(event->position()));
         event->accept();
         return;
     }
@@ -601,7 +584,7 @@ void Viewport::mouseReleaseEvent(QMouseEvent* event)
         float oldRot = m_dragStartRot;
         float newRot = m_transformOverlay.rotation;
         m_dragMode = DragMode::None;
-        setCursor(Qt::ArrowCursor);
+        setCursor(transformCursor(event->position()));
         emit transformDragFinished(oldPX, oldPY, oldSX, oldSY, oldRot,
                                    newPX, newPY, newSX, newSY, newRot);
     }
@@ -788,55 +771,18 @@ int Viewport::hitTestRotate(const QPointF& widgetPos) const
     return -1;
 }
 
-QCursor Viewport::rotateCursor()
+QCursor Viewport::transformCursor(const QPointF& pos) const
 {
-    // Premiere-style curved-arrow rotation cursor (same as the GPU path's
-    // TransformOverlayWidget::rotateCursor).
-    constexpr int SZ = 32;
-    constexpr float CX = SZ / 2.0f;
-    constexpr float CY = SZ / 2.0f;
-    constexpr float R  = 7.0f;
-
-    QPixmap pix(SZ, SZ);
-    pix.fill(Qt::transparent);
-
-    QPainter p(&pix);
-    p.setRenderHint(QPainter::Antialiasing, true);
-
-    QRectF arcRect(CX - R, CY - R, R * 2, R * 2);
-    int startAngle16 = 45 * 16;
-    int spanAngle16  = 270 * 16;
-
-    constexpr float PI = 3.14159265f;
-    float a = 45.0f * PI / 180.0f;
-    float ex = CX + R * std::cos(a);
-    float ey = CY - R * std::sin(a);
-    float tx =  std::sin(a);
-    float ty =  std::cos(a);
-    float arrLen = 5.0f;
-    float arrHalf = 2.8f;
-    QPointF tip(ex + arrLen * tx, ey - arrLen * ty);
-    float px2 = -ty, py2 = -tx;
-    QPointF base1(ex + arrHalf * px2, ey - arrHalf * py2);
-    QPointF base2(ex - arrHalf * px2, ey + arrHalf * py2);
-
-    auto drawShape = [&](const QPen& pen, const QBrush& brush) {
-        p.setPen(pen);
-        p.setBrush(Qt::NoBrush);
-        p.drawArc(arcRect, startAngle16, spanAngle16);
-        p.setBrush(brush);
-        QPolygonF arrow;
-        arrow << tip << base1 << base2;
-        p.drawPolygon(arrow);
-    };
-
-    drawShape(QPen(Qt::black, 4.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin),
-              QBrush(Qt::black));
-    drawShape(QPen(Qt::white, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin),
-              QBrush(Qt::white));
-
-    p.end();
-    return QCursor(pix, SZ / 2, SZ / 2);
+    if (!m_transformOverlay.visible || !rect().contains(pos.toPoint())) return Qt::ArrowCursor;
+    const int handle = hitTestHandle(pos);
+    if (handle >= 0) {
+        const auto* corners = getCachedCorners();
+        const auto diagonal = corners[(handle + 2) % 4] - corners[handle];
+        return diagonal.x() * diagonal.y() < 0 ? Qt::SizeBDiagCursor : Qt::SizeFDiagCursor;
+    }
+    if (hitTestRotate(pos) >= 0)
+        return ToolCursors::get(ToolCursors::Kind::Rotate, devicePixelRatioF());
+    return hitTestBody(pos) ? Qt::SizeAllCursor : Qt::ArrowCursor;
 }
 
 void Viewport::drawTransformOverlay(QPainter& painter)

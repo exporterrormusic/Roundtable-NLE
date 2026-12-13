@@ -100,6 +100,12 @@ bool LUT::loadCubeFile(const std::string& path)
     auto cube = std::make_shared<LutCube>();
     cube->size = size;
     cube->data = std::move(data);
+    // Hash the loaded values just once, before publishing the immutable cube.
+    // The per-load texture id is neither content-based nor stable on restart.
+    cube->contentHash = 1469598103934665603ull;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(cube->data.data());
+    for (size_t i = 0; i < cube->data.size() * sizeof(float); ++i)
+        cube->contentHash = (cube->contentHash ^ bytes[i]) * 1099511628211ull;
     cube->id   = s_nextCubeId.fetch_add(1, std::memory_order_relaxed);
     m_cube.store(std::move(cube), std::memory_order_release);
     m_lutPath = path;

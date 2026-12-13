@@ -291,6 +291,9 @@ private:
     /// Decode the first picture on the freshly opened hardware decoder, then
     /// rewind. False if the hardware rejects the stream.
     bool hardwareDecodesFirstPicture();
+    /// The most frames between a keyframe's timestamp in the container index
+    /// and the moment it is shown. Reads a few packets, then rewinds.
+    int64_t keyframeShowDelay();
     int m_maxThreads{0};  // 0 = auto
     bool m_sliceOnlyThreading{false};
     /// Precise-seek body: decode forward from the keyframe to the frame
@@ -299,6 +302,10 @@ private:
     /// PAST the target (open-GOP keyframe): the caller seeks further back.
     /// Caller holds m_mutex.
     bool decodeForwardTo(double timeSeconds);
+    /// Is the next video picture in the file shown after `timeSeconds`?
+    /// Reads its packet and holds it for decodeForwardTo().
+    /// Caller holds m_mutex.
+    bool nextPictureIsPast(double timeSeconds);
     void fillFrameInfo(DecodedFrame& outFrame, AVFrame* frame);
 
     AVFormatContext*     m_fmtCtx{nullptr};

@@ -50,7 +50,9 @@ public:
     // ── Acquire / Present ───────────────────────────────────────────────
 
     /// Acquire the next image for rendering.
-    /// @return Image index, or UINT32_MAX on error / out of date.
+    /// @return Image index, or UINT32_MAX when none was acquired: either the
+    ///         swapchain must be rebuilt (needsRecreation()), or no image was
+    ///         free within `timeout` and the caller should just try again.
     uint32_t acquireNextImage(VkDevice device, VkSemaphore imageAvailable,
                               uint64_t timeout = UINT64_MAX);
 

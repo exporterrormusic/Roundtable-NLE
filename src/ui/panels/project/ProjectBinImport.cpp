@@ -24,6 +24,7 @@
 #include <QTreeWidgetItemIterator>
 #include <QCoreApplication>
 #include <QPointer>
+#include <QTimer>
 #include <QInputDialog>
 #include <QLineEdit>
 
@@ -191,51 +192,62 @@ void ProjectBin::probeInBackground(const std::filesystem::path& path)
     if (!m_pool) return;
     auto& tasks = MediaTaskQueue::instance();
     if (m_probeOwner == 0) m_probeOwner = tasks.createOwner();
-    // MediaPool::open is thread-safe and de-duplicates by path; the pool
-    // outlives the queue (App joins the queue before destroying it).
-    MediaPool* pool = m_pool;
+    const auto owner = m_probeOwner;
     QPointer<ProjectBin> self(this);
-    tasks.submit<uint64_t>(m_probeOwner, "bin-probe:" + pathToUtf8(path),
+    tasks.submit<uint64_t>(owner, "bin-probe:" + std::to_string(owner) + ":" + pathToUtf8(path),
         MediaTaskQueue::Priority::Visible,
-        [pool, path](std::stop_token stop) {
-            if (stop.stop_requested())
+        [binding = m_probePool, path](std::stop_token stop) {
+            std::shared_lock lifetime(binding->lifetime);
+            if (stop.stop_requested() || !binding->pool)
                 return MediaTaskQueue::Result<uint64_t>::failure("canceled");
-            const uint64_t handle = pool->open(path);
+            const uint64_t handle = binding->pool->open(path);
             return handle != 0 ? MediaTaskQueue::Result<uint64_t>::success(handle)
                                : MediaTaskQueue::Result<uint64_t>::failure("could not open");
         },
-        [self, path](MediaTaskQueue::Result<uint64_t> result) {
+        [self, path, owner](MediaTaskQueue::Result<uint64_t> result) {
             auto* app = QCoreApplication::instance();
-            if (!app) return;
-            const uint64_t handle = result.succeeded() ? *result.value : 0;
-            QMetaObject::invokeMethod(app, [self, path, handle]() {
-                if (self) self->onBackgroundProbeDone(path, handle);
+            if (!app || !result.succeeded()) return;
+            QMetaObject::invokeMethod(app, [self, path, owner, handle = *result.value]() {
+                if (self && self->m_probeOwner == owner) self->onBackgroundProbeDone(path, handle);
             }, Qt::QueuedConnection);
         });
 }
 
 void ProjectBin::onBackgroundProbeDone(const std::filesystem::path& path, uint64_t handle)
 {
-    if (handle == 0 || !m_grid) return;   // unreadable: stays as imported
-    const ThumbnailItem* probed = nullptr;
-    for (auto& item : m_grid->mutableItems()) {
-        if (item.isFolder || item.mediaHandle != 0 || item.filePath != path) continue;
-        item.mediaHandle = handle;
-        probed = &item;
+    if (!handle || !m_grid) return;
+    // Fold completions into one model and tree walk per burst. A canceled
+    // generation must never assign an old pool handle to a newly opened file.
+    if (m_completedProbes.empty()) {
+        QTimer::singleShot(8, this, [this, owner = m_probeOwner] {
+            if (m_probeOwner == owner) flushBackgroundProbes();
+        });
     }
-    if (!probed || !m_listWidget) return;
+    m_completedProbes[path] = handle;
+}
 
-    // Update just those rows: a full syncListView() would rebuild the tree
-    // (and drop the selection) for every file that finishes probing.
-    const VideoStreamInfo* info = m_pool ? m_pool->getInfo(handle) : nullptr;
-    const QString key = QString::fromStdString(pathToUtf8(path));
+void ProjectBin::flushBackgroundProbes()
+{
+    auto completed = std::move(m_completedProbes);
+    m_completedProbes.clear();
+    if (!m_pool || !m_grid || completed.empty()) return;
+    QHash<QString, const ThumbnailItem*> rows;
+    for (auto& item : m_grid->mutableItems()) {
+        if (item.isFolder || item.mediaHandle != 0) continue;
+        auto it = completed.find(item.filePath);
+        if (it == completed.end()) continue;
+        item.mediaHandle = it->second;
+        rows.insert(QString::fromStdString(pathToUtf8(item.filePath)), &item);
+    }
+    if (!m_listWidget || rows.isEmpty()) return;
     for (QTreeWidgetItemIterator it(m_listWidget); *it; ++it) {
         QTreeWidgetItem* row = *it;
-        if (row->data(0, Qt::UserRole).toString() != key ||
-            row->data(0, Qt::UserRole + 1).toULongLong() != 0)
-            continue;
-        row->setData(0, Qt::UserRole + 1, QVariant::fromValue(handle));
-        fillMetadataColumns(row, *probed, info);
+        if (row->data(0, Qt::UserRole + 1).toULongLong() != 0) continue;
+        const auto* probed = rows.value(row->data(0, Qt::UserRole).toString());
+        if (!probed) continue;
+        const auto info = m_pool->getInfo(probed->mediaHandle);
+        row->setData(0, Qt::UserRole + 1, QVariant::fromValue(probed->mediaHandle));
+        fillMetadataColumns(row, *probed, info.get());
     }
 }
 
@@ -586,6 +598,7 @@ int ProjectBin::replacePathReferences(const std::filesystem::path& oldPath,
 
 void ProjectBin::clearAll()
 {
+    cancelMediaRequests();
     m_grid->clearItems();
     // Also clear the tree/list widget so stale items from a previous
     // project don't linger even if refreshAllViews() isn't called.

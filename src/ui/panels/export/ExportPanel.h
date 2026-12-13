@@ -315,12 +315,14 @@ private:
     void initializeSavedSettings();
     QString customPresetsDir() const;
     void syncMatchSequenceSettings();
+    void schedulePreviewRefresh();
+    bool renderPreviewFrame(int64_t tick, bool scrub = true);
 
     // ── Queue run helpers ────────────────────────────────────────────────
     /// Wire the render-queue callbacks, reset the composite pipeline, start
     /// the worker, and flip the UI into its running state. Shared by
     /// onStartExport (after addJob) and onStartQueue.
-    void armQueueAndRun();
+    void armQueueAndRun(uint32_t onlyJobId = 0);
     [[nodiscard]] bool prepareExportRenderSession();
     [[nodiscard]] bool confirmExportOverwrite(const ExportJobConfig* additional = nullptr);
     /// Toggle the run row / cancel button / action buttons / render pip
@@ -375,6 +377,8 @@ private:
     // collapsible).
     QComboBox*    m_rangeCombo{nullptr};
     QCheckBox*    m_rangeCheck{nullptr};
+    int64_t m_rangeIn{-2};
+    int64_t m_rangeOut{-2};
 
     // Preview
     QLabel*       m_previewImageLabel{nullptr};
@@ -445,6 +449,7 @@ private:
     /// cause infinite paint recursion and stack overflow (crash pattern
     /// seen with QDialog::exec during paint events).
     bool m_refreshing{false};
+    bool m_refreshPending{false};
 };
 
 } // namespace rt

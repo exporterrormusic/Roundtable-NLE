@@ -46,6 +46,8 @@
 #include "timeline/ImageClip.h"
 #include "timeline/SpineClip.h"
 #include "project/Project.h"
+#include "project/RenderStateHash.h"
+#include "panels/tierlist/TierListThumbnailCache.h"
 
 #include "panels/timeline/MediaWatchController.h"
 
@@ -115,6 +117,14 @@ void setRelinkTargetPath(const RelinkClipTarget& target,
 } // namespace
 
 void TimelineWorkspace::setTimeline(Timeline* timeline) {
+    const bool freshBinding = !m_timeline && timeline;
+    if (freshBinding) {
+        // A reopened project can reference the same filenames after an
+        // external replacement. Wait for fresh watcher signatures before
+        // admitting persistent cached results.
+        invalidateRenderSourceSignatures();
+        tierListThumbnails().clear();
+    }
     if (m_timeline != timeline)
         cancelBackgroundMediaWarmups();
 
@@ -239,7 +249,9 @@ void TimelineWorkspace::setTimeline(Timeline* timeline) {
         preOpenVideoMedia();
 
     // Arm the live file-swap watcher for the new project's media.
-    if (timeline)
+    if (freshBinding)
+        m_mediaWatch->forceRescan();
+    else if (timeline)
         m_mediaWatch->rescan();
 }
 
@@ -260,6 +272,9 @@ void TimelineWorkspace::invalidateCompositeCacheRange(int64_t fromTick, int64_t 
 
 void TimelineWorkspace::markSnapshotDirty(bool allSequences)
 {
+    // Any timeline edit (a transition added, a trim, ...) can change where
+    // the bound clip is seen; Effect Controls re-reads that on repaint.
+    if (m_effectControlsPanel) m_effectControlsPanel->noteTimelineChanged();
     m_snapshotSync->markDirty(allSequences);
 }
 
@@ -382,8 +397,6 @@ void TimelineWorkspace::relinkMedia(const QString& oldPath,
         loadAudioSources(/*allowBlockingMisses=*/true);
 
         if (m_timelinePanel) {
-            m_timelinePanel->refreshMediaThumbnail(fromFs);
-            m_timelinePanel->refreshMediaThumbnail(toFs);
             m_timelinePanel->refreshMediaWaveform(fromFs);
             m_timelinePanel->refreshMediaWaveform(toFs);
             m_timelinePanel->refreshTrackContents();
@@ -408,6 +421,8 @@ void TimelineWorkspace::refreshChangedMedia(const std::filesystem::path& path)
 
     // Tier-list art uses its own decoded/scaled image cache rather than
     // MediaPool. The watcher is therefore the authoritative invalidator.
+    invalidateRenderSourceSignatures();
+    tierListThumbnails().clear();
     invalidateTierListRenderCache(pathToUtf8(path));
 
     spdlog::warn("[LIVE-RELOAD] refreshChangedMedia '{}' — invalidate + "
@@ -460,7 +475,6 @@ void TimelineWorkspace::refreshChangedMedia(const std::filesystem::path& path)
     if (m_projectBin)
         m_projectBin->refreshFileThumbnail(path);
     if (m_timelinePanel) {
-        m_timelinePanel->refreshMediaThumbnail(path);
         m_timelinePanel->refreshMediaWaveform(path);
     }
 

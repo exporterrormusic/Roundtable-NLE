@@ -31,6 +31,7 @@
 #include <vulkan/vulkan.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -339,6 +340,20 @@ private:
     // multiple back-to-back UI requests into a single deferred present.
     std::atomic<bool> m_redrawQueued{false};
     void scheduleDeferredRedraw();
+
+    // ── Late presents ────────────────────────────────────────────────────
+    // When the GPU is busy (another app rendering), the previous present may
+    // not have finished yet. Waiting it out would freeze the UI thread, and
+    // rebuilding the swapchain costs ~150 ms, so presents wait briefly, then
+    // come back for the newest frame a few milliseconds later.
+    static constexpr uint64_t kPresentWaitNs = 4'000'000;
+    static constexpr int      kPresentRetryMs = 4;
+    static constexpr auto     kStuckSwapchain = std::chrono::milliseconds(1000);
+    std::atomic<bool> m_presentRetryQueued{false};
+    std::chrono::steady_clock::time_point m_acquireLateSince{};   // epoch = not late
+    void schedulePresentRetry();
+    /// No swapchain image: rebuild only a broken swapchain, else retry.
+    void handleNoSwapchainImage();
 };
 
 } // namespace rt

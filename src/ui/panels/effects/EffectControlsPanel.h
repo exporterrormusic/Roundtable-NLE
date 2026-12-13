@@ -68,6 +68,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "edit/EditSession.h"
@@ -177,6 +178,9 @@ signals:
 private:
     void buildUI();
     void syncStopwatchState();
+    void changeEvent(QEvent* event) override;
+    void syncRowAppearance();
+    bool m_compactRow{false};
 
     QString               m_name;
     KeyframeTrack<float>* m_track{nullptr};
@@ -209,6 +213,14 @@ public:
 
     /// Set the clip whose keyframes to display.
     void setClip(Clip* clip);
+
+    /// The track holding the clip. Its transitions widen the keyframe area
+    /// to where the clip is actually seen (clipVisibleLocalRange).
+    void setOwnerTrack(const Track* track) noexcept { m_ownerTrack = track; update(); }
+
+    /// Clip-local ticks [first, last] the keyframe area spans: 0..duration,
+    /// plus the part of a cross-dissolve where the clip is still on screen.
+    [[nodiscard]] std::pair<int64_t, int64_t> clipRange() const;
 
     /// Set the list of property rows (for vertical alignment).
     void setPropertyRows(const std::vector<PropertyRow*>& rows);
@@ -250,6 +262,8 @@ public:
         m_kfClipboard.clear();
         m_maskKfClipboard.clear();
     }
+    void deleteSelectedKeyframes(const char* description);
+    void clearSelection();
 
     QSize sizeHint() const override { return {400, 200}; }
     QSize minimumSizeHint() const override { return {100, 50}; }
@@ -258,6 +272,7 @@ signals:
     void playheadScrubbed(int64_t tick);
     void keyframeChanged();  // emitted after move/delete of a keyframe
     void maskPathChanged();  // geometry-key edit; refresh Program Monitor mask overlay
+    void keyframesSelected(); // a click or marquee made keyframes the selection
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -298,7 +313,6 @@ private:
     [[nodiscard]] OpacityMask* resolveMaskPath(const MaskPathId& id) const;
     [[nodiscard]] const MaskPathLane* laneFor(const MaskPathId& id) const;
     void beginSelectionDrag(int64_t anchorTick);
-    void deleteSelectedKeyframes(const char* description);
 
     void drawRuler(QPainter& p);
     void drawClipBar(QPainter& p);
@@ -307,10 +321,16 @@ private:
 
     [[nodiscard]] int tickToX(int64_t tick) const;
     [[nodiscard]] int64_t xToTick(int x) const;
-    [[nodiscard]] int rowY(const PropertyRow* row) const;
     [[nodiscard]] int rowY(const QWidget* row) const;
 
     Clip*                      m_clip{nullptr};
+    const Track*               m_ownerTrack{nullptr};
+    /// clipRange() as last laid out; a change (a transition added, removed or
+    /// resized) refits or re-clamps the view on the next paint/press.
+    int64_t                    m_rangeFirst{0};
+    int64_t                    m_rangeLast{0};
+    void syncClipRange();
+    void clampViewToRange();
     std::vector<PropertyRow*>  m_rows;
     std::vector<MaskPathLane>  m_maskPathLanes;
     int                        m_scrollOffsetY{0};
@@ -403,7 +423,6 @@ private:
     std::vector<MaskKfClipboardEntry> m_maskKfClipboard;
 
     static constexpr int kRulerHeight = 24;
-    static constexpr int kRowHeight   = 28;
     // Keep the duration strip clear of the first property lane. The left
     // property tree has no matching spacer below its section header.
     static constexpr int kClipBarHeight = 8;
@@ -435,6 +454,11 @@ public:
     /// Re-read the clip's audio effect chain (another panel or a drop changed it).
     void refreshAudioFx();
     void clearClip();
+    /// The timeline was edited (e.g. a transition added): repaint the
+    /// keyframe area, which re-reads the clip's visible span.
+    void noteTimelineChanged();
+    /// Clip-local ticks the clip is seen over (see clipVisibleLocalRange).
+    [[nodiscard]] std::pair<int64_t, int64_t> visibleLocalRange() const;
 
     /// Remove every keyframe on the current clip, its effects and masks, and
     /// (for GraphicClips) every text/shape layer. Animated values collapse to
@@ -567,6 +591,12 @@ public:
     [[nodiscard]] bool hasKfClipboardData() const noexcept;
     /// Returns true if the mini-timeline has selected keyframes.
     [[nodiscard]] bool hasSelectedKeyframes() const noexcept;
+    /// Delete the selected keyframes (one undo step). The workspace Delete
+    /// routes here while keyframes are selected, wherever hover-focus is.
+    void deleteSelectedKeyframes();
+    /// Drop the keyframe selection: a click in another panel makes that
+    /// panel the Delete / Ctrl+C target again (Premiere's active panel).
+    void clearKeyframeSelection();
     /// Clear the keyframe clipboard (call when copying a clip so Ctrl+V
     /// doesn't paste stale keyframes).
     void clearKfClipboard() noexcept;
@@ -677,7 +707,11 @@ private:
     void syncMaskPathTimelineLanes();
 
 protected:
+    void changeEvent(QEvent* event) override;
+    void syncInspectorAppearance();
     void keyPressEvent(QKeyEvent* event) override;
+    /// A click in the panel makes it the keyboard target and stops there.
+    void mousePressEvent(QMouseEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
     // ── Apply helpers ───────────────────────────────────────────────────
@@ -816,6 +850,9 @@ protected:
     QLabel*         m_clipTypeLabel{nullptr};
 
     QSplitter*      m_splitter{nullptr};
+    QByteArray      m_standardSplitterState;
+    QByteArray      m_compactSplitterState;
+    bool            m_compactInspector{false};
     QScrollArea*    m_scrollArea{nullptr};
     QWidget*        m_propContainer{nullptr};
     QVBoxLayout*    m_propLayout{nullptr};

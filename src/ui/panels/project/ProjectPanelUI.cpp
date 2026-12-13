@@ -230,7 +230,7 @@ void ProjectPanel::buildContentArea()
     m_searchInput->setPlaceholderText(
         QStringLiteral("\U0001F50D  Search projects..."));
     m_searchInput->setClearButtonEnabled(true);
-    m_searchInput->setMinimumWidth(400);
+    m_searchInput->setMinimumWidth(160);
     m_searchInput->setMinimumHeight(56);
     m_searchInput->setStyleSheet(QStringLiteral(
         "QLineEdit { font-size: 22px; padding: 12px 18px; }"));
@@ -250,6 +250,13 @@ void ProjectPanel::buildContentArea()
     connect(m_sortCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ProjectPanel::onSortChanged);
     searchBar->addWidget(m_sortCombo);
+
+    auto* restore = new QPushButton(tr("Restore from Recovery…"));
+    restore->setObjectName("RestoreProject");
+    restore->setToolTip(tr("Choose a project to restore from the recovery folder"));
+    restore->setCursor(Qt::PointingHandCursor);
+    connect(restore, &QPushButton::clicked, this, &ProjectPanel::restoreProjectRequested);
+    searchBar->addWidget(restore);
 
     m_refreshBtn = new QPushButton(QStringLiteral("\U0001F504"));
     m_refreshBtn->setToolTip("Refresh project list (F5)");
@@ -382,7 +389,8 @@ void ProjectPanel::buildContentArea()
             this, [this](int row, int /*col*/) {
         auto* item = m_projectTable->item(row, 1);
         if (item)
-            emit openProject(item->data(Qt::UserRole).toString());
+            emit openProject(item->data(Qt::UserRole).toString(),
+                             item->data(Qt::UserRole + 1).toString());
     });
 
     // Selection changed -> update action buttons
@@ -456,7 +464,7 @@ void ProjectPanel::buildContentArea()
         "\u25B6  Open Project", c.primaryBtnBg, c.primaryBtnHover, Qt::white);
     connect(m_openActionBtn, &QPushButton::clicked, this, [this]() {
         QString name = selectedProjectName();
-        if (!name.isEmpty()) emit openProject(name);
+        if (!name.isEmpty()) emit openProject(name, selectedProjectFilePath());
     });
     actionBarLayout->addWidget(m_openActionBtn);
 
@@ -464,38 +472,24 @@ void ProjectPanel::buildContentArea()
         "\U0001F4CB  Duplicate", c.surface3, c.surface2, c.textPrimary);
     connect(m_dupeActionBtn, &QPushButton::clicked, this, [this]() {
         QString name = selectedProjectName();
-        if (!name.isEmpty()) emit duplicateProject(name);
+        if (!name.isEmpty()) emit duplicateProject(name, selectedProjectFilePath());
     });
     actionBarLayout->addWidget(m_dupeActionBtn);
 
     m_renameActionBtn = makeActionBtn(
         "\u270F\uFE0F  Rename", c.surface3, c.surface2, c.textPrimary);
     connect(m_renameActionBtn, &QPushButton::clicked, this, [this]() {
-        QString name = selectedProjectName();
-        if (!name.isEmpty()) {
-            bool ok = false;
-            QString newName = QInputDialog::getText(
-                this, "Rename Project",
-                "New name:", QLineEdit::Normal, name, &ok);
-            newName = newName.trimmed();
-            if (ok && !newName.isEmpty() && newName != name)
-                emit renameProject(name, newName);
-        }
+        promptRename(selectedProjectName(), selectedProjectFilePath());
     });
     actionBarLayout->addWidget(m_renameActionBtn);
 
     m_deleteActionBtn = makeActionBtn(
-        "\U0001F5D1  Delete", c.dangerBg, c.dangerText, c.dangerText);
+        tr("Move to Recovery"), c.dangerBg, c.dangerText, c.dangerText);
     connect(m_deleteActionBtn, &QPushButton::clicked, this, [this]() {
         QString name = selectedProjectName();
-        if (!name.isEmpty()) {
-            // Look up the file path from the project info
-            QString fpath;
-            for (const auto& p : m_allProjects) {
-                if (p.name == name) { fpath = p.filePath; break; }
-            }
-            emit deleteProject(name, fpath);
-        }
+        const auto path = selectedProjectFilePath();
+        if (!name.isEmpty() && !path.isEmpty())
+            emit deleteProject(name, path);
     });
     actionBarLayout->addWidget(m_deleteActionBtn);
 

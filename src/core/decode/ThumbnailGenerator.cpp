@@ -50,6 +50,8 @@ ThumbnailGenerator::~ThumbnailGenerator()
     {
         std::lock_guard lock(m_queueMutex);
         m_shutdown = true;
+        ++m_generation;
+        std::queue<Request>().swap(m_queue);
     }
     m_queueCV.notify_all();
 
@@ -70,6 +72,9 @@ void ThumbnailGenerator::setDefaultSize(uint32_t width, uint32_t height) noexcep
 
 void ThumbnailGenerator::setMediaPool(MediaPool* pool) noexcept
 {
+    // A writer waits only for decode operations, never for a callback.
+    cancelAll();
+    std::unique_lock lock(m_poolLifetime);
     m_pool = pool;
 }
 
@@ -93,18 +98,20 @@ void ThumbnailGenerator::requestThumbnail(const std::filesystem::path& filePath,
 {
     if (maxWidth == 0) maxWidth = m_defaultWidth;
 
-    // Check cache first
+    const auto generation = m_generation.load();
+    if (m_shutdown) return;
     auto cached = getCached(filePath, maxWidth);
     if (cached)
     {
-        if (callback) callback(filePath, cached);
+        if (callback && generation == m_generation) callback(filePath, cached);
         return;
     }
 
     // Queue the request
     {
         std::lock_guard lock(m_queueMutex);
-        m_queue.push({filePath, callback, maxWidth});
+        if (m_shutdown || m_generation != generation) return;
+        m_queue.push({filePath, std::move(callback), maxWidth, generation});
     }
     m_queueCV.notify_one();
 }
@@ -170,7 +177,7 @@ bool ThumbnailGenerator::isCached(const std::filesystem::path& filePath,
     if (it != m_cache.end())
     {
         // File was overwritten since we cached it — treat as not cached
-        if (currentMtime != std::filesystem::file_time_type{} &&
+        if (currentMtime == std::filesystem::file_time_type{} ||
             currentMtime != it->second->mtime)
         {
             m_cache.erase(it);
@@ -202,7 +209,7 @@ std::shared_ptr<Thumbnail> ThumbnailGenerator::getCached(
     {
         // If the file's mtime on disk differs from when we cached it,
         // the file was overwritten — evict and pretend we don't have it.
-        if (currentMtime != std::filesystem::file_time_type{} &&
+        if (currentMtime == std::filesystem::file_time_type{} ||
             currentMtime != it->second->mtime)
         {
             m_cache.erase(it);
@@ -274,6 +281,7 @@ size_t ThumbnailGenerator::pendingCount() const
 void ThumbnailGenerator::cancelAll()
 {
     std::lock_guard lock(m_queueMutex);
+    ++m_generation;
     std::queue<Request>().swap(m_queue);
 }
 
@@ -350,30 +358,36 @@ void ThumbnailGenerator::workerLoop()
                 return m_shutdown || !m_queue.empty();
             });
 
-            if (m_shutdown && m_queue.empty())
+            if (m_shutdown)
                 return;
 
             req = std::move(m_queue.front());
             m_queue.pop();
         }
 
-        // Generate the thumbnail
+        if (req.generation != m_generation) continue;
+        std::error_code ec;
+        const auto before = std::filesystem::last_write_time(req.path, ec);
         auto thumb = generateThumbnail(req.path, req.maxWidth);
+        if (req.generation != m_generation) continue;
 
-        // Stamp with file mtime so the cache can detect stale entries later
-        if (thumb)
-        {
-            std::error_code ec;
-            thumb->mtime = std::filesystem::last_write_time(req.path, ec);
-        }
-
-        // Cache it (even if invalid, to avoid repeated generation attempts)
-        if (thumb)
-        {
-            std::string pathStr = resolveCanonicalPath(req.path);
+        if (thumb) {
+            const auto after = std::filesystem::last_write_time(req.path, ec);
+            if (before != after) {
+                // A replacement must not inherit the previous file's pixels.
+                std::lock_guard lock(m_queueMutex);
+                if (!m_shutdown && req.generation == m_generation)
+                    m_queue.push(std::move(req));
+                continue;
+            }
+            thumb->mtime = ec ? std::filesystem::file_time_type{} : after;
+            const auto pathStr = resolveCanonicalPath(req.path);
+            std::lock_guard lock(m_queueMutex);
+            if (m_shutdown || req.generation != m_generation) continue;
             cachePut({pathStr, req.maxWidth}, thumb);
         }
 
+        if (req.generation != m_generation) continue;
         // Invoke callback
         if (req.callback)
         {
@@ -416,13 +430,14 @@ std::shared_ptr<Thumbnail> ThumbnailGenerator::generateThumbnail(
 std::shared_ptr<Thumbnail> ThumbnailGenerator::generateVideoThumbnail(
     const std::filesystem::path& path, uint32_t maxWidth)
 {
+    std::shared_lock lifetime(m_poolLifetime);
     // Try to use MediaPool if available for shared decoder access
     if (m_pool)
     {
         auto handle = m_pool->open(path);
         if (handle != InvalidMedia)
         {
-            const auto* info = m_pool->getInfo(handle);
+            const auto info = m_pool->getInfo(handle);
             int64_t midFrame = info ? info->frameCount / 2 : 0;
             auto frame = m_pool->getFrame(handle, midFrame, ResolutionTier::Quarter);
             m_pool->release(handle);

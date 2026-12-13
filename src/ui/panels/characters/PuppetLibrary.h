@@ -65,12 +65,13 @@ bool load(const QString& folderName, PuppetManifest& out);
 /// Write a puppet manifest to disk (creates the folder if needed).
 bool save(const PuppetManifest& m);
 
-/// Delete a puppet folder and everything in it.  Returns true on success.
+/// Move a puppet folder intact into the library's recovery area.
 bool remove(const QString& folderName);
 
-/// Delete a single variant (expression/costume) from a puppet: drops it from
-/// the manifest and removes its image subfolder.  If it was the last variant,
-/// the whole puppet folder is removed.  Returns true on success.
+/// Remove variant references in one manifest commit. Image paths may be
+/// shared by other variants or existing timeline clips, so retain the files.
+/// Removing the final variant moves the entire puppet to recovery.
+bool removeVariants(const QString& folderName, const QStringList& variants);
 bool removeVariant(const QString& folderName, const QString& variant);
 
 /// Rename a variant key (move its image subfolder, rewrite its face paths, and

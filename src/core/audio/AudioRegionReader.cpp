@@ -42,6 +42,7 @@ struct AudioRegionReader::Impl
     int64_t sourcePos{0};       ///< next source frame to decode
     bool    sourceDone{false};
     bool    finished{false};    ///< nothing more will be produced
+    bool    failed{false};
 
     int64_t skip{0};            ///< converted frames still to drop before the region
     int64_t remaining{0};       ///< region frames still to deliver
@@ -141,6 +142,10 @@ struct AudioRegionReader::Impl
             return;
         }
         const int64_t got = file->readRegion(sourcePos, frames, sourceChunk);
+        if (got < 0) {
+            failed = finished = true;
+            return;
+        }
         if (got > 0) {
             sourcePos += got;
             feed(sourceChunk.data(), got);
@@ -151,6 +156,11 @@ struct AudioRegionReader::Impl
 
 AudioRegionReader::AudioRegionReader() = default;
 AudioRegionReader::~AudioRegionReader() = default;
+
+bool AudioRegionReader::failed() const noexcept
+{
+    return m_impl && m_impl->failed;
+}
 
 uint16_t AudioRegionReader::channels() const noexcept
 {
@@ -229,6 +239,7 @@ int64_t AudioRegionReader::read(int64_t maxFrames, std::vector<float>& out)
     const int64_t wanted = std::min(maxFrames, impl.remaining);
     while (impl.pendingFrames() < wanted && !impl.finished)
         impl.fill(wanted - impl.pendingFrames());
+    if (impl.failed) return 0;
 
     const int64_t frames = std::min(wanted, impl.pendingFrames());
     if (frames <= 0) return 0;

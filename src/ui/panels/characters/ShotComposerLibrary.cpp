@@ -7,6 +7,7 @@
 #include "panels/characters/ShotComposerInternal.h"
 #include "panels/characters/CharacterThumbnailCache.h"
 #include "panels/characters/PuppetLibrary.h"
+#include "panels/library/LibraryImport.h"
 #include "Theme.h"
 
 #ifdef ROUNDTABLE_HAS_SPINE
@@ -243,6 +244,7 @@ void ShotComposer::refreshBackgroundLibrary()
     // ── Step 2: subdirectories — each as a group ────────────────────────
     auto subdirs = bgDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
     for (const QFileInfo& sd : subdirs) {
+        if (sd.fileName().compare(".recovery", Qt::CaseInsensitive) == 0) continue;
         QDir subDir(sd.absoluteFilePath());
         auto subFiles = subDir.entryInfoList(filters, QDir::Files, QDir::Name);
 
@@ -278,27 +280,12 @@ void ShotComposer::importBackgroundFiles(const QStringList& sourcePaths)
     static const QStringList kImgExt =
         {"png", "jpg", "jpeg", "bmp", "webp"};
 
-    QDir().mkpath(QStringLiteral("assets/backgrounds"));
-    QStringList importedAbsPaths;
-    for (const QString& srcPath : sourcePaths) {
-        QFileInfo fi(srcPath);
-        if (!fi.isFile() || !kImgExt.contains(fi.suffix().toLower()))
-            continue; // ignore non-image files
-        QString dstPath = QStringLiteral("assets/backgrounds/") + fi.fileName();
-        if (!QFile::exists(dstPath)) {
-            if (!QFile::copy(srcPath, dstPath)) {
-                spdlog::warn("ShotComposer: failed to import background '{}'",
-                             srcPath.toStdString());
-                continue;
-            }
-        }
-        importedAbsPaths << QFileInfo(dstPath).absoluteFilePath();
+    QStringList images;
+    for (const auto& path : sourcePaths) {
+        if (kImgExt.contains(QFileInfo(path).suffix().toLower()))
+            images << path;
     }
-    if (importedAbsPaths.isEmpty()) return;
-
-    // Import into the library only. Adding a background to the shot is done by
-    // dragging the thumbnail onto the layers/preview, or double-clicking it.
-    refreshBackgroundLibrary();
+    library::importFiles(m_backgroundLibrary, images, QStringLiteral("assets/backgrounds"));
 }
 
 void ShotComposer::refreshVideoLibrary()

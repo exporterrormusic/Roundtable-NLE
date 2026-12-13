@@ -61,6 +61,7 @@ struct LayerInfo
     std::shared_ptr<CachedFrame> temporalFrame;
     float temporalPhase{0.0f};
     int32_t temporalMode{0}; // TimeInterpolation numeric value (0/1/2)
+    bool temporalDraft{false};  // cheaper optical flow (playback, scrubbing)
     // The exact requested source frame was not ready and this layer uses a
     // nearby/last-good substitute (including a temporal nearest-frame
     // fallback). Composite output for this tick must not enter the LRU or the
@@ -124,6 +125,15 @@ struct LayerInfo
     /// render thread never reads live OpacityMask objects).
     std::vector<MaskRenderState> masks;
     int32_t blendMode{0}; // compositor blend mode from clip
+
+    // Echo: the copies of one clip are consecutive layers that combine with
+    // each other first (each with its own blendMode). The combined picture is
+    // then one clip: it takes the clip's blend mode, fade and transition,
+    // which are set on the last copy.
+    bool echoMember{false};
+    bool echoGroupEnd{false};
+    float groupOpacity{1.0f};
+    int32_t groupBlendMode{0};
 
     // Wipe transition info (for GPU spatial blending)
     uint64_t clipId{0};                         // originating clip ID

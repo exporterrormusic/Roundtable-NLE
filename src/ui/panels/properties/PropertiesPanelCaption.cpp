@@ -640,46 +640,53 @@ void PropertiesPanel::applyTextPreset(int index)
         else doIt();
     }
     else if (m_clip->clipType() == ClipType::Graphic) {
-        auto* tl = selectedGraphicTextLayer();
-        if (!tl) return;
-        auto old = std::shared_ptr<GraphicLayer>(tl->clone().release());
-        auto doIt = [tl, preset, self]() {
-            tl->setFontFamily(preset.fontFamily);
-            tl->setFontStyleForAll(preset.fontStyle);
-            tl->setFontSize(preset.fontSize);
-            tl->setFontWeight(preset.fontWeight);
-            tl->setItalic(preset.italic);
-            tl->setAllCaps(preset.allCaps);
-            tl->setSmallCaps(preset.smallCaps);
-            tl->setAlignment(static_cast<GTextAlign>(preset.alignment));
-            tl->setVAlignment(static_cast<GTextVAlign>(
-                preset.verticalAlignment));
-            tl->setTrackingForAll(preset.tracking);
-            tl->setLeadingForAll(preset.leading);
-            tl->setBaselineShiftForAll(preset.baselineShift);
-            tl->setKerningForAll(preset.kerning);
-            tl->setTabWidthForAll(preset.tabWidth);
-            tl->setTsumeForAll(preset.tsume);
-            tl->setFauxStylesForAll(preset.fauxBold, preset.fauxItalic);
-            tl->setUnderlineForAll(preset.underline);
-            tl->setScriptForAll(preset.superscript, preset.subscript);
-            tl->setRightToLeft(preset.rightToLeft);
-            tl->setFillForAll(true, preset.textColor);
-            tl->setStrokeForAll(preset.strokeEnabled, preset.strokeColor,
-                preset.strokeWidth, static_cast<StrokePosition>(
-                    std::clamp(preset.strokePosition, 0, 2)));
-            tl->setShadowForAll(preset.shadowEnabled, preset.shadowColor,
-                preset.shadowDistance, preset.shadowAngle,
-                preset.shadowSoftness, preset.shadowOpacity);
-            tl->setBackgroundForAll(preset.backgroundEnabled, preset.bgColor,
-                                    preset.backgroundPadding);
-            tl->setMaskWithText(preset.maskWithText);
-            tl->setLinkedStyleName(preset.name);
-            self->populateFromClip(); emit self->propertyChanged();
+        // Every selected text clip takes the preset (one undo step).
+        const auto targets = gfxEditTargets();
+        if (targets.empty()) return;
+        auto olds = std::make_shared<std::vector<std::shared_ptr<GraphicLayer>>>();
+        for (const auto& t : targets)
+            olds->push_back(std::shared_ptr<GraphicLayer>(t.layer->clone().release()));
+        auto doIt = [targets, preset, self]() {
+            for (const auto& target : targets) {
+                TextLayer* tl = target.layer;
+                tl->setFontFamily(preset.fontFamily);
+                tl->setFontStyleForAll(preset.fontStyle);
+                tl->setFontSize(preset.fontSize);
+                tl->setFontWeight(preset.fontWeight);
+                tl->setItalic(preset.italic);
+                tl->setAllCaps(preset.allCaps);
+                tl->setSmallCaps(preset.smallCaps);
+                tl->setAlignment(static_cast<GTextAlign>(preset.alignment));
+                tl->setVAlignment(static_cast<GTextVAlign>(
+                    preset.verticalAlignment));
+                tl->setTrackingForAll(preset.tracking);
+                tl->setLeadingForAll(preset.leading);
+                tl->setBaselineShiftForAll(preset.baselineShift);
+                tl->setKerningForAll(preset.kerning);
+                tl->setTabWidthForAll(preset.tabWidth);
+                tl->setTsumeForAll(preset.tsume);
+                tl->setFauxStylesForAll(preset.fauxBold, preset.fauxItalic);
+                tl->setUnderlineForAll(preset.underline);
+                tl->setScriptForAll(preset.superscript, preset.subscript);
+                tl->setRightToLeft(preset.rightToLeft);
+                tl->setFillForAll(true, preset.textColor);
+                tl->setStrokeForAll(preset.strokeEnabled, preset.strokeColor,
+                    preset.strokeWidth, static_cast<StrokePosition>(
+                        std::clamp(preset.strokePosition, 0, 2)));
+                tl->setShadowForAll(preset.shadowEnabled, preset.shadowColor,
+                    preset.shadowDistance, preset.shadowAngle,
+                    preset.shadowSoftness, preset.shadowOpacity);
+                tl->setBackgroundForAll(preset.backgroundEnabled, preset.bgColor,
+                                        preset.backgroundPadding);
+                tl->setMaskWithText(preset.maskWithText);
+                tl->setLinkedStyleName(preset.name);
+            }
+            self->repopulateGraphicSection(); emit self->propertyChanged();
         };
-        auto undoIt = [tl, old, self]() {
-            tl->assignStateFrom(*old);
-            self->populateFromClip(); emit self->propertyChanged();
+        auto undoIt = [targets, olds, self]() {
+            for (size_t i = 0; i < targets.size(); ++i)
+                targets[i].layer->assignStateFrom(*(*olds)[i]);
+            self->repopulateGraphicSection(); emit self->propertyChanged();
         };
         if (m_commandStack) executeTimelineEdit(m_commandStack, m_timeline, std::make_unique<LambdaCommand>("Apply text preset", doIt, undoIt));
         else doIt();

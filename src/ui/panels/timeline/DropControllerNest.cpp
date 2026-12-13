@@ -1,602 +1,352 @@
-// DropControllerNest.cpp - Nest/sequence signal wiring.
-// Extracted from TimelineWorkspaceWiring.cpp for maintainability.
-
-#include <volk.h>
-
-#include <algorithm>
-#include <set>
-#include <unordered_map>
+// DropControllerNest.cpp — timeline edits that reference another sequence.
 
 #include "panels/timeline/DropController.h"
 #include "panels/timeline/TimelineWorkspace.h"
 #include "panels/timeline/ClipBindingController.h"
-#include "ClipRenderers.h"  // src/core/ClipRenderers.h — shared with the gpu module
-#include "CompositeService.h"
-#include "spine/AnimationVideoCache.h"
-#include "Theme.h"
-
-#include "timeline/AudioClip.h"
-// ShotPanel removed — character/shot controls merged into PropertiesPanel
-#include "panels/effects/EffectsPanel.h"
-#include "panels/effects/KeyframeEditor.h"
-#include "panels/monitors/ProgramMonitor.h"
-#include "panels/project/ProjectBin.h"
-#include "panels/properties/PropertiesPanel.h"
-#include "panels/effects/EffectControlsPanel.h"
-#include "panels/effects/GraphicsEditorPanel.h"
-#include "panels/effects/ColorGradingPanel.h"
-#include "panels/monitors/SourceMonitor.h"
 #include "panels/timeline/TimelinePanel.h"
-
-#include "widgets/MiniTimeline.h"
-#include "widgets/DockTitleBar.h"
-#include "widgets/VUMeter.h"
-#include "viewport/Viewport.h"
-#include "viewport/TransformOverlayWidget.h"
-
-#include "command/CommandStack.h"
-#include "command/LambdaCommand.h"
-#include "edit/EditSession.h"
-#include "command/commands/ClipCommands.h"
-#include "command/commands/MarkerCommands.h"
-#include "command/commands/TransitionCmds.h"
-#include "command/commands/EffectCommands.h"
-#include "project/Project.h"
+#include "panels/project/ProjectBin.h"
 #include "MainWindow.h"
-#include "audio/AudioEngine.h"
-#include "playback/MediaPool.h"
+#include "command/Command.h"
+#include "command/LambdaCommand.h"
+#include "command/CommandStack.h"
+#include "edit/EditSession.h"
+#include "edit/ModelDelta.h"
 #include "playback/PlaybackController.h"
+#include "project/Project.h"
 #include "timeline/AudioClip.h"
 #include "timeline/EditOperations.h"
-#include "timeline/ImageClip.h"
 #include "timeline/NestTransitionTransfer.h"
-#include "timeline/OpacityMask.h"
 #include "timeline/SequenceClip.h"
-#include "timeline/SpineClip.h"
-#include "timeline/TitleClip.h"
-#include "timeline/VideoClip.h"
-#include "timeline/GraphicClip.h"
-#include "timeline/GraphicLayer.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
-#include "timeline/Transition.h"
-#include "timeline/VideoClip.h"
-
-#include "effects/ChromaKey.h"
-#include "cache/FrameCache.h"
-#include "audio/AudioPlaybackService.h"
-
-#include "panels/characters/ShotComposerInternal.h"
-#include "spine/ShotPreset.h"
-
-#ifdef ROUNDTABLE_HAS_SPINE
-#include "spine/ModelManager.h"
-#endif
 
 #include <QDockWidget>
-#include <QFileInfo>
-#include <QImage>
-#include <QMessageBox>
-#include <QPainter>
-#include <QTimer>
-#include <spdlog/spdlog.h>
+#include <QPointer>
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace rt {
+namespace {
+
+size_t sequenceIndex(const Project& project, uint64_t id)
+{
+    for (size_t i = 0; i < project.sequenceCount(); ++i)
+        if (project.sequence(i)->id() == id) return i;
+    return project.sequenceCount();
+}
+
+std::unique_ptr<SequenceClip> makeReference(const Timeline& child, size_t index,
+                                             int64_t start, int64_t duration, int64_t sourceIn = 0)
+{
+    auto clip = std::make_unique<SequenceClip>();
+    clip->setSequenceReference(index, child.id());
+    clip->setSequenceName(child.name());
+    clip->setLabel(child.name());
+    clip->setTimelineIn(start);
+    clip->setSourceIn(sourceIn);
+    clip->setDuration(duration);
+    return clip;
+}
+
+// A nest changes two models. The parent delta parks its original live clips,
+// including the transition endpoints. Undo parks the actual child sequence
+// so edits recorded against its ID still have a target after redo.
+class NestCommand final : public Command {
+public:
+    NestCommand(TimelineWorkspace& ws, ModelDelta parent, std::unique_ptr<Timeline> child)
+        : m_ws(&ws), m_parent(std::move(parent)), m_childId(child->id()),
+          m_index(ws.project()->sequenceCount()), m_child(std::move(child)) {}
+
+    std::string description() const override { return "Nest Selected Clips"; }
+
+    bool insert()
+    {
+        auto* project = liveProject();
+        if (!project || !m_child) return false;
+        auto* parent = project->sequence(sequenceIndex(*project, m_parent.sequenceId));
+        if (!parent) return false;
+        m_index = std::min(m_index, project->sequenceCount());
+        if (!project->insertSequence(m_index, std::move(m_child))) return false;
+        // Insertion validates the child's outgoing edges. The incoming edge
+        // must also be safe in the graph as it exists at redo time.
+        if (!project->canNestSequence(sequenceIndex(*project, parent->id()), m_index)) {
+            m_child = project->extractSequence(m_index);
+            return false;
+        }
+        applyDelta(*parent, m_parent, DeltaSide::After);
+        if (!project->refreshSequenceReferences()) {
+            applyDelta(*parent, m_parent, DeltaSide::Before);
+            m_child = project->extractSequence(m_index);
+            return false;
+        }
+        if (m_reopen) {
+            auto open = project->openSequenceIndices();
+            open.push_back(m_index);
+            project->setOpenSequenceIndices(std::move(open));
+        }
+        refresh(*parent);
+        return true;
+    }
+
+    void execute() override { insert(); }
+
+    void undo() override
+    {
+        auto* project = liveProject();
+        if (!project || m_child) return;
+        auto* parent = project->sequence(sequenceIndex(*project, m_parent.sequenceId));
+        m_index = sequenceIndex(*project, m_childId);
+        if (!parent || m_index >= project->sequenceCount()) return;
+        const auto& open = project->openSequenceIndices();
+        m_reopen = std::find(open.begin(), open.end(), m_index) != open.end();
+        const bool wasActive = project->activeSequenceIndex() == m_index;
+
+        // Remove our references first. Extraction is still refused if any
+        // other live clip has since started referencing the child.
+        applyDelta(*parent, m_parent, DeltaSide::Before);
+        m_child = project->extractSequence(m_index);
+        if (!m_child) {
+            applyDelta(*parent, m_parent, DeltaSide::After);
+            project->refreshSequenceReferences();
+            return;
+        }
+        if (wasActive) {
+            const auto index = sequenceIndex(*project, parent->id());
+            project->setActiveSequence(index);
+            auto tabs = project->openSequenceIndices();
+            tabs.push_back(index);
+            project->setOpenSequenceIndices(std::move(tabs));
+        }
+        refresh(*parent);
+    }
+
+private:
+    Project* liveProject() const
+    {
+        return m_ws && !m_ws->isDestroying() ? m_ws->project() : nullptr;
+    }
+
+    void refresh(Timeline& parent)
+    {
+        const bool affected = m_ws->timeline() == &parent ||
+                              (m_child && m_ws->timeline() == m_child.get());
+        if (affected) {
+            m_ws->selection().clip = nullptr;
+            m_ws->selection().graphicLayerIdx = -1;
+            m_ws->timelinePanel()->selection().clear();
+            m_ws->clipBinding().clearClipPanels();
+        }
+        m_ws->markSnapshotDirty(/*allSequences=*/true);
+        if (auto* bin = m_ws->projectBin()) {
+            bin->refreshSequences();
+            emit bin->sequencesChanged();
+        }
+        // A workspace without MainWindow's sequence-change listener must
+        // also stop displaying the parked child before history can discard it.
+        if (m_child && m_ws->timeline() == m_child.get()) {
+            auto* active = m_ws->project()->timeline();
+            m_ws->setTimeline(active);
+            if (auto* playback = m_ws->playbackController()) playback->setTimeline(active);
+        }
+        m_ws->refreshSequenceTabs();
+        EditImpact impact;
+        impact.selection = affected;
+        m_ws->applyEditImpact(impact);
+    }
+
+    QPointer<TimelineWorkspace> m_ws;
+    ModelDelta m_parent;
+    uint64_t m_childId;
+    size_t m_index;
+    std::unique_ptr<Timeline> m_child;
+    bool m_reopen{false};
+};
+
+void nestSelection(TimelineWorkspace& ws, const std::vector<ClipRef>& clips, const QString& name)
+{
+    auto* parent = ws.timeline();
+    auto* project = ws.project();
+    auto* stack = ws.commandStack();
+    if (ws.isDestroying() || !parent || !project || !stack || clips.empty()) return;
+    // A timeline-only gesture cannot absorb a structural project command.
+    if (stack->editSession() && stack->editSession()->isOpen()) return;
+    if (sequenceIndex(*project, parent->id()) >= project->sequenceCount()) return;
+
+    std::unordered_set<uint64_t> selected;
+    std::set<size_t> tracks;
+    int64_t start = std::numeric_limits<int64_t>::max();
+    int64_t end = std::numeric_limits<int64_t>::min();
+    for (const auto& ref : clips) {
+        auto* track = parent->track(ref.trackIndex);
+        if (!track || track->isLocked() || track->isDivider() || track->isCaptionTrack()) return;
+        const auto* clip = track->clip(track->findClipIndexById(ref.clipId));
+        if (!clip || !selected.insert(ref.clipId).second) return;
+        tracks.insert(ref.trackIndex);
+        start = std::min(start, clip->timelineIn());
+        end = std::max(end, clip->timelineOut());
+    }
+    // Bind index-only clips before making either snapshot. Splitting existing
+    // edges through one new child preserves acyclicity of the validated graph.
+    if (start >= end || !project->refreshSequenceReferences()) return;
+    const auto transitions = captureTransitionsForNest(*parent, selected);
+    auto staged = parent->cloneForSnapshot();
+    auto child = std::make_unique<Timeline>();
+    child->setName(name.isEmpty() ? project->nextSequenceName() : name.toStdString());
+    child->setSettings(parent->settings());
+    std::unordered_map<size_t, size_t> trackMap;
+    std::unordered_map<uint64_t, uint64_t> clipMap;
+    std::vector<size_t> targets;
+    for (const auto type : {TrackType::Video, TrackType::Audio}) {
+        bool first = true;
+        for (const auto index : tracks) {
+            const auto* source = parent->track(index);
+            if (source->type() != type) continue;
+            trackMap[index] = child->trackCount();
+            if (type == TrackType::Video) child->addVideoTrack(source->name());
+            else child->addAudioTrack(source->name());
+            if (first) targets.push_back(index);
+            first = false;
+        }
+    }
+    for (const auto& ref : clips) {
+        const auto source = staged->track(ref.trackIndex)->removeClipById(ref.clipId);
+        if (!source) return;
+        auto copy = source->clone();
+        copy->setTimelineIn(source->timelineIn() - start);
+        clipMap[ref.clipId] = copy->id();
+        child->track(trackMap.at(ref.trackIndex))->addClip(std::move(copy));
+    }
+    addTransitionsInsideNest(*child, transitions, selected, trackMap, clipMap, start);
+
+    uint64_t group = 0;
+    for (size_t target : targets) {
+        auto wrapper = makeReference(*child, project->sequenceCount(), start, end - start);
+        const auto id = wrapper->id();
+        if (targets.size() > 1) {
+            if (!group) group = id;
+            wrapper->setGroupId(group);
+        }
+        staged->track(target)->addClip(std::move(wrapper));
+        addBoundaryTransitionsToNestClip(*staged, transitions, selected, target, id);
+    }
+    auto command = std::make_unique<NestCommand>(ws, diffSequence(*parent, *staged), std::move(child));
+    if (command->insert()) stack->pushWithoutExecute(std::move(command));
+}
+
+void dropSequence(TimelineWorkspace& ws, size_t index, int64_t tick, size_t trackIndex,
+                  int64_t sourceIn, int64_t sourceOut, int mode)
+{
+    auto* parent = ws.timeline();
+    auto* project = ws.project();
+    auto* stack = ws.commandStack();
+    if (ws.isDestroying() || !parent || !project || !stack) return;
+    if (!project->canNestSequence(sequenceIndex(*project, parent->id()), index)) return;
+
+    const auto& child = *project->sequence(index);
+    const bool video = mode != TimelinePanel::DragAudioOnly;
+    bool audio = false;
+    for (size_t i = 0; i < child.trackCount() && !audio && mode != TimelinePanel::DragVideoOnly; ++i) {
+        const auto* track = child.track(i);
+        if (track->type() != TrackType::Audio || track->isDivider()) continue;
+        for (size_t j = 0; j < track->clipCount(); ++j) {
+            const auto* clip = track->clip(j);
+            if (clip->isEnabled() && (dynamic_cast<const AudioClip*>(clip) ||
+                                      dynamic_cast<const SequenceClip*>(clip))) {
+                audio = true;
+                break;
+            }
+        }
+    }
+    if (!video && !audio) return;
+
+    // Resolve both destinations before changing either. Track pointers in the
+    // staged copy survive insertion of a new video track above the audio.
+    auto staged = parent->cloneForSnapshot();
+    const bool above = trackIndex == SIZE_MAX - 1;
+    auto target = [&](TrackType type) -> Track* {
+        auto usable = [type](const Track* t) {
+            return t && t->type() == type && !t->isDivider() && !t->isCaptionTrack();
+        };
+        if (usable(staged->track(trackIndex))) return staged->track(trackIndex);
+        for (size_t i = 0; i < staged->trackCount(); ++i) {
+            auto* t = staged->track(type == TrackType::Audio ? i : staged->trackCount() - 1 - i);
+            if (usable(t)) return t;
+        }
+        return nullptr;
+    };
+    auto* videoTrack = video && !above ? target(TrackType::Video) : nullptr;
+    auto* audioTrack = audio ? target(TrackType::Audio) : nullptr;
+    if ((videoTrack && videoTrack->isLocked()) || (audioTrack && audioTrack->isLocked())) return;
+    if (video && !videoTrack) {
+        if (above) {
+            const size_t top = staged->trackCount() && staged->track(0)->isCaptionTrack() ? 1 : 0;
+            videoTrack = staged->insertTrack(top, std::make_unique<Track>(TrackType::Video));
+        } else {
+            videoTrack = staged->addVideoTrack("V1");
+        }
+    }
+    if (audio && !audioTrack) audioTrack = staged->addAudioTrack("A1");
+
+    const bool trimmed = sourceIn >= 0 && sourceOut > sourceIn;
+    int64_t duration = trimmed ? sourceOut - sourceIn : child.duration();
+    if (duration <= 0) duration = 48000 * 5;
+    uint64_t group = 0;
+    for (size_t i = 0; i < staged->trackCount(); ++i) {
+        auto* track = staged->track(i);
+        if (track != videoTrack && track != audioTrack) continue;
+        auto clip = makeReference(child, index, tick, duration, trimmed ? sourceIn : 0);
+        const auto id = clip->id();
+        if (!group) group = id;
+        clip->setGroupId(group);
+        if (!track->addClip(std::move(clip))) return;
+        if (auto overlap = EditOperations::resolveOverlaps(*staged, i, id))
+            overlap->execute();
+    }
+
+    constexpr auto description = "Add Sequence to Timeline";
+    const bool rebuild = staged->trackCount() != parent->trackCount();
+    if (auto* edits = stack->editSession()) {
+        edits->assignSequence(description, *parent, *staged);
+    } else {
+        // Standalone workspaces can lack the application's EditSession.
+        auto delta = std::make_shared<ModelDelta>(diffSequence(*parent, *staged));
+        auto replay = [view = QPointer<TimelineWorkspace>(&ws), delta](DeltaSide side) {
+            if (!view || view->isDestroying() || !view->project()) return;
+            auto& project = *view->project();
+            auto* target = project.sequence(sequenceIndex(project, delta->sequenceId));
+            if (!target) return;
+            applyDelta(*target, *delta, side);
+            if (!project.refreshSequenceReferences()) {
+                applyDelta(*target, *delta, side == DeltaSide::After ? DeltaSide::Before : DeltaSide::After);
+                return;
+            }
+            view->markSnapshotDirty(true);
+        };
+        stack->execute(std::make_unique<LambdaCommand>(description,
+            [replay] { replay(DeltaSide::After); }, [replay] { replay(DeltaSide::Before); }));
+    }
+    EditImpact impact;
+    if (rebuild) impact.timeline = TimelineRefresh::Rebuild;
+    ws.applyEditImpact(impact);
+}
+
+} // namespace
 
 void DropController::wireNestSignals()
 {
-    // =====================================================================
-    //  NEST SELECTED CLIPS -> CREATE NESTED SEQUENCE
-    // =====================================================================
-    if (m_ws->timelinePanel() && m_ws->timeline()) {
+    if (m_ws->timelinePanel()) {
         connect(m_ws->timelinePanel(), &TimelinePanel::nestSelectedClips,
-                this, [this](const std::vector<ClipRef>& clips, const QString& nestName) {
-            if (m_ws->isDestroying()) return;
-            if (!m_ws->timeline() || !m_ws->project() || !m_ws->commandStack() || clips.empty()) return;
-
-            // Find the time range spanned by selected clips
-            int64_t minTick = std::numeric_limits<int64_t>::max();
-            int64_t maxTick = std::numeric_limits<int64_t>::min();
-            size_t targetTrackIdx = SIZE_MAX;
-
-            for (const auto& cr : clips) {
-                auto* trk = m_ws->timeline()->track(cr.trackIndex);
-                if (!trk) continue;
-                size_t ci = trk->findClipIndexById(cr.clipId);
-                if (ci >= trk->clipCount()) continue;
-                auto* c = trk->clip(ci);
-                if (!c) continue;
-                minTick = std::min(minTick, c->timelineIn());
-                maxTick = std::max(maxTick, c->timelineOut());
-                if (targetTrackIdx == SIZE_MAX ||
-                    cr.trackIndex < targetTrackIdx)
-                    targetTrackIdx = cr.trackIndex;
-            }
-            if (minTick >= maxTick || targetTrackIdx == SIZE_MAX) return;
-
-            // Save clones of the original clips BEFORE the operation so
-            // undo can restore them precisely (including original IDs).
-            struct SavedClip {
-                size_t trackIndex;
-                uint64_t clipId;           // original ID (used on first execute)
-                uint64_t restoredId{0};    // ID after undo-restore (used on redo)
-                std::shared_ptr<Clip> clonedClip;  // shared for lambda capture
-            };
-            auto savedClips = std::make_shared<std::vector<SavedClip>>();
-            auto selectedClipIds =
-                std::make_shared<std::unordered_set<uint64_t>>();
-            for (const auto& cr : clips) {
-                auto* trk = m_ws->timeline()->track(cr.trackIndex);
-                if (!trk) continue;
-                size_t ci = trk->findClipIndexById(cr.clipId);
-                if (ci >= trk->clipCount()) continue;
-                auto* srcClip = trk->clip(ci);
-                if (!srcClip) continue;
-                SavedClip sc;
-                sc.trackIndex = cr.trackIndex;
-                sc.clipId     = cr.clipId;
-                sc.clonedClip = std::shared_ptr<Clip>(srcClip->clone().release());
-                savedClips->push_back(std::move(sc));
-                selectedClipIds->insert(cr.clipId);
-            }
-            // Transitions are track-owned, not clip-owned. Snapshot every
-            // transition touching the selection before removeClipById()
-            // deletes it, so execute can transfer it and undo can restore it.
-            auto savedTransitions =
-                std::make_shared<std::vector<NestTransitionSnapshot>>(
-                    captureTransitionsForNest(*m_ws->timeline(),
-                                              *selectedClipIds));
-
-            // Shared state for execute / undo
-            auto seqIdx     = std::make_shared<size_t>(SIZE_MAX);
-            auto seqClipId  = std::make_shared<uint64_t>(0);
-            auto targetTk   = std::make_shared<size_t>(targetTrackIdx);
-            auto savedMin   = minTick;
-            auto savedMax   = maxTick;
-            auto name       = nestName.toStdString();
-
-            auto refreshAfter = [this]() {
-                if (m_ws->isDestroying()) return;
-                m_ws->selection().clip = nullptr;
-                m_ws->selection().graphicLayerIdx = -1;
-                m_ws->timelinePanel()->selection().clear();
-                m_ws->clipBinding().clearClipPanels();
-                if (m_ws->programMonitor() && m_ws->programMonitor()->viewport())
-                    m_ws->programMonitor()->viewport()->clearTransformOverlay();
-                if (m_ws->programMonitor() && m_ws->programMonitor()->transformOverlay())
-                    m_ws->programMonitor()->transformOverlay()->clearTransformOverlay();
-                m_ws->timelinePanel()->refreshTrackContents();
-                emit m_ws->timelinePanel()->selectionChanged();
-                m_ws->invalidateCompositeCache();
-                if (m_ws->programMonitor()) m_ws->programMonitor()->requestRefresh();
-                if (m_ws->projectBin()) {
-                    m_ws->projectBin()->refreshSequences();
-                    emit m_ws->projectBin()->sequencesChanged();
-                }
-            };
-
-            m_ws->commandStack()->execute(std::make_unique<LambdaCommand>(
-                "Nest Selected Clips",
-                /* execute / redo */
-                [this, savedClips, selectedClipIds, savedTransitions,
-                 seqIdx, seqClipId, targetTk, savedMin, savedMax, name,
-                 refreshAfter]() {
-                    // Create a new sequence for the nested content
-                    *seqIdx = m_ws->project()->sequenceCount();
-                    auto* nestedTimeline = m_ws->project()->addSequence(name);
-                    if (!nestedTimeline) return;
-
-                    // Strip the default V1+A1 tracks
-                    while (nestedTimeline->trackCount() > 0)
-                        nestedTimeline->removeTrack(0);
-
-                    // Collect source track indices
-                    std::set<size_t> usedTrackIndices;
-                    for (const auto& sc : *savedClips)
-                        usedTrackIndices.insert(sc.trackIndex);
-
-                    // Mirror tracks: video first, then audio
-                    std::unordered_map<size_t, size_t> trackMap;
-                    for (size_t si : usedTrackIndices) {
-                        auto* srcTrack = m_ws->timeline()->track(si);
-                        if (!srcTrack || srcTrack->type() != TrackType::Video) continue;
-                        size_t ni = nestedTimeline->trackCount();
-                        nestedTimeline->addVideoTrack(srcTrack->name());
-                        trackMap[si] = ni;
-                    }
-                    for (size_t si : usedTrackIndices) {
-                        auto* srcTrack = m_ws->timeline()->track(si);
-                        if (!srcTrack || srcTrack->type() != TrackType::Audio) continue;
-                        size_t ni = nestedTimeline->trackCount();
-                        nestedTimeline->addAudioTrack(srcTrack->name());
-                        trackMap[si] = ni;
-                    }
-
-                    // Clone saved clips into the nested timeline
-                    std::unordered_map<uint64_t, uint64_t> nestedClipIds;
-                    for (const auto& sc : *savedClips) {
-                        auto mapIt = trackMap.find(sc.trackIndex);
-                        if (mapIt == trackMap.end()) continue;
-                        auto* dstTrack = nestedTimeline->track(mapIt->second);
-                        if (!dstTrack) continue;
-                        auto cloned = sc.clonedClip->clone();
-                        cloned->setTimelineIn(sc.clonedClip->timelineIn() - savedMin);
-                        cloned->setDuration(sc.clonedClip->duration());
-                        cloned->setSourceIn(sc.clonedClip->sourceIn());
-                        nestedClipIds[sc.clipId] = cloned->id();
-                        dstTrack->addClip(std::move(cloned));
-                    }
-
-                    // Recreate internal dissolves and one-sided fades on the
-                    // mirrored nested tracks. IDs and edit points must both be
-                    // remapped because clone() assigns fresh IDs and the nest
-                    // starts at timeline tick zero.
-                    addTransitionsInsideNest(
-                        *nestedTimeline, *savedTransitions, *selectedClipIds,
-                        trackMap, nestedClipIds, savedMin);
-
-                    // Remove the original clips from the current timeline.
-                    // On first execute, clips are removed by their original ID.
-                    // On redo after undo, undo restored clips with new IDs, so
-                    // we use restoredId (which undo captured).
-                    for (auto& sc : *savedClips) {
-                        auto* trk = m_ws->timeline()->track(sc.trackIndex);
-                        if (!trk) continue;
-                        uint64_t removeId = (sc.restoredId != 0) ? sc.restoredId : sc.clipId;
-                        trk->removeClipById(removeId);
-                        sc.restoredId = 0;  // reset for next undo/redo cycle
-                    }
-
-                    // Insert a SequenceClip in their place
-                    auto* targetTrack = m_ws->timeline()->track(*targetTk);
-                    if (targetTrack && targetTrack->type() == TrackType::Video) {
-                        auto seqClip = std::make_unique<SequenceClip>();
-                        seqClip->setSequenceIndex(*seqIdx);
-                        seqClip->setSequenceName(name);
-                        seqClip->setLabel(name);
-                        seqClip->setTimelineIn(savedMin);
-                        seqClip->setDuration(savedMax - savedMin);
-                        *seqClipId = seqClip->id();
-                        targetTrack->addClip(std::move(seqClip));
-
-                        // A dissolve between a selected edge clip and an
-                        // unselected neighbour remains in the parent, now
-                        // attached to the SequenceClip endpoint.
-                        addBoundaryTransitionsToNestClip(
-                            *m_ws->timeline(), *savedTransitions,
-                            *selectedClipIds, *targetTk, *seqClipId);
-                    }
-
-                    refreshAfter();
-                },
-                /* undo */
-                [this, savedClips, savedTransitions, seqIdx, seqClipId,
-                 targetTk, refreshAfter]() {
-                    // Remove the SequenceClip from the target track
-                    if (*targetTk < m_ws->timeline()->trackCount()) {
-                        auto* trk = m_ws->timeline()->track(*targetTk);
-                        if (trk) trk->removeClipById(*seqClipId);
-                    }
-
-                    // Restore the original clips.  Because clone() assigns
-                    // fresh IDs, we capture the new ID on each SavedClip so
-                    // that redo can find and remove them again.
-                    std::unordered_map<uint64_t, uint64_t> restoredClipIds;
-                    for (auto& sc : *savedClips) {
-                        auto* trk = m_ws->timeline()->track(sc.trackIndex);
-                        if (!trk) continue;
-                        auto restored = sc.clonedClip->clone();
-                        sc.restoredId = restored->id();
-                        restoredClipIds[sc.clipId] = sc.restoredId;
-                        trk->addClip(std::move(restored));
-                    }
-
-                    restoreTransitionsAfterNestUndo(
-                        *m_ws->timeline(), *savedTransitions,
-                        restoredClipIds);
-
-                    // Remove the created nested sequence
-                    if (*seqIdx < m_ws->project()->sequenceCount())
-                        m_ws->project()->extractSequence(*seqIdx);
-
-                    refreshAfter();
-                }));
-
-            spdlog::info("Nested {} clips into sequence '{}' (index {})",
-                         clips.size(), name, *seqIdx);
+                this, [this](const std::vector<ClipRef>& clips, const QString& name) {
+            nestSelection(*m_ws, clips, name);
         });
-
-        // -- Sequence dropped from project bin or Source Monitor --------
         connect(m_ws->timelinePanel(), &TimelinePanel::sequenceDropped,
-                this, [this](size_t sequenceIndex, int64_t atTick, size_t trackIndex,
-                             int64_t sourceIn, int64_t sourceOut, int dragMode) {
-            if (m_ws->isDestroying()) return;
-            const bool dropVideo = (dragMode != TimelinePanel::DragAudioOnly);
-            const bool dropAudio = (dragMode != TimelinePanel::DragVideoOnly);
-            if (!m_ws->timeline() || !m_ws->project() || !m_ws->commandStack()) return;
-            if (sequenceIndex >= m_ws->project()->sequenceCount()) return;
-
-            auto* nestedTimeline = m_ws->project()->sequence(sequenceIndex);
-            if (!nestedTimeline) return;
-
-            // Prevent dropping a sequence into itself (infinite recursion)
-            if (nestedTimeline == m_ws->timeline()) {
-                spdlog::warn("Cannot nest a sequence into itself");
-                return;
-            }
-
-            // Compute nested sequence duration from its content
-            int64_t dur = 0;
-            for (size_t ti = 0; ti < nestedTimeline->trackCount(); ++ti) {
-                auto* trk = nestedTimeline->track(ti);
-                if (!trk) continue;
-                for (size_t ci = 0; ci < trk->clipCount(); ++ci) {
-                    auto* c = trk->clip(ci);
-                    if (c) dur = std::max(dur, c->timelineOut());
-                }
-            }
-            if (dur <= 0) dur = static_cast<int64_t>(5.0 * 48000.0); // fallback 5s
-
-            // Find a video track to place the SequenceClip
-            size_t targetTrackIdx = SIZE_MAX;
-            bool needsNewTrack = false;
-            const bool forceGhostVideoTrack = (trackIndex == (SIZE_MAX - 1));
-            if (forceGhostVideoTrack)
-                needsNewTrack = true;
-            if (trackIndex < m_ws->timeline()->trackCount() &&
-                m_ws->timeline()->track(trackIndex)->type() == TrackType::Video)
-                targetTrackIdx = trackIndex;
-            if (targetTrackIdx == SIZE_MAX) {
-                for (size_t i = m_ws->timeline()->trackCount(); i > 0; --i) {
-                    if (m_ws->timeline()->track(i - 1)->type() == TrackType::Video) {
-                        targetTrackIdx = i - 1;
-                        break;
-                    }
-                }
-            }
-            if (targetTrackIdx == SIZE_MAX) needsNewTrack = true;
-
-            auto clipId     = std::make_shared<uint64_t>(0);
-            auto createdTk  = std::make_shared<bool>(false);
-            auto tkIdx      = std::make_shared<size_t>(targetTrackIdx);
-            auto overlapCmd2 = std::make_shared<std::unique_ptr<Command>>(nullptr);
-            std::string seqName = nestedTimeline->name();
-
-            // ── Audio nest: mirror the video SequenceClip onto an audio
-            //    track so the parent timeline plays the inner sequence's
-            //    audio (Premiere-style nesting). Determined here only if
-            //    the inner sequence actually has any audio content.
-            bool innerHasAudio = false;
-            for (size_t ti = 0; ti < nestedTimeline->trackCount() && !innerHasAudio; ++ti) {
-                auto* trk = nestedTimeline->track(ti);
-                if (!trk || trk->type() != TrackType::Audio) continue;
-                for (size_t ci = 0; ci < trk->clipCount(); ++ci) {
-                    auto* c = trk->clip(ci);
-                    if (c && dynamic_cast<AudioClip*>(c) && c->isEnabled()) {
-                        innerHasAudio = true; break;
-                    }
-                }
-            }
-            // Honour the drop target: if the cursor was over an audio
-            // track, the audio nest clip goes THERE (not always the top
-            // audio track). Captured by Track* so it survives any video
-            // track insertion that shifts indices before audio placement.
-            Track* preferredAudioTrack = nullptr;
-            if (trackIndex < m_ws->timeline()->trackCount() &&
-                m_ws->timeline()->track(trackIndex)->type() == TrackType::Audio)
-                preferredAudioTrack = m_ws->timeline()->track(trackIndex);
-
-            Track* videoTargetTrack = targetTrackIdx < m_ws->timeline()->trackCount()
-                ? m_ws->timeline()->track(targetTrackIdx) : nullptr;
-            Track* audioTargetTrack = preferredAudioTrack;
-            if (!audioTargetTrack && dropAudio && innerHasAudio) {
-                for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                    Track* candidate = m_ws->timeline()->track(i);
-                    if (candidate && candidate->type() == TrackType::Audio &&
-                        !candidate->isDivider()) {
-                        audioTargetTrack = candidate;
-                        break;
-                    }
-                }
-            }
-            // A sequence drop is one compound edit. Reject it before the
-            // command runs if either existing destination is locked, so the
-            // unlocked half can never be left behind on the timeline.
-            if ((dropVideo && videoTargetTrack && videoTargetTrack->isLocked()) ||
-                (dropAudio && innerHasAudio && audioTargetTrack &&
-                 audioTargetTrack->isLocked())) {
-                spdlog::warn("Sequence drop rejected: a destination track is locked");
-                return;
-            }
-
-            auto audioClipId      = std::make_shared<uint64_t>(0);
-            auto audioTkIdx       = std::make_shared<size_t>(SIZE_MAX);
-            auto createdAudioTk   = std::make_shared<bool>(false);
-            auto audioOverlapCmd  = std::make_shared<std::unique_ptr<Command>>(nullptr);
-
-            auto refreshAfter = [this](bool trackStructureChanged = false) {
-                if (m_ws->isDestroying()) return;
-                if (trackStructureChanged)
-                    m_ws->timelinePanel()->rebuildTracks();
-                else
-                    m_ws->timelinePanel()->refreshTrackContents();
-                m_ws->invalidateCompositeCache();
-                if (m_ws->programMonitor()) m_ws->programMonitor()->requestRefresh();
-                // Audio topology changed — reload sources so the next play
-                // pulls audio from the newly-nested sequence.
-                m_ws->invalidateAudioSources();
-            };
-
-            // Recorded from before/after copies (timeline-only edit). The
-            // lambda undo below is only the no-session fallback; it removed
-            // the video track before the audio one by a stale index.
-            executeTimelineEdit(m_ws->commandStack(), m_ws->timeline(),
-                std::make_unique<LambdaCommand>(
-                "Add Sequence to Timeline",
-                /* execute / redo */
-                [this, sequenceIndex, atTick, sourceIn, sourceOut, dur,
-                 needsNewTrack, forceGhostVideoTrack, innerHasAudio,
-                 dropVideo, dropAudio,
-                 clipId, createdTk, tkIdx, overlapCmd2, seqName,
-                 audioTargetTrack,
-                 audioClipId, audioTkIdx, createdAudioTk, audioOverlapCmd,
-                 refreshAfter]() {
-                    if (dropVideo) {
-                        if (needsNewTrack && *tkIdx == SIZE_MAX) {
-                            Track* t = nullptr;
-                            if (forceGhostVideoTrack) {
-                                auto newTrack = std::make_unique<Track>(TrackType::Video, "");
-                                t = m_ws->timeline()->insertTrack(0, std::move(newTrack));
-                            } else {
-                                t = m_ws->timeline()->addVideoTrack("V1");
-                            }
-                            for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                                if (m_ws->timeline()->track(i) == t) {
-                                    *tkIdx = i; break;
-                                }
-                            }
-                            *createdTk = true;
-                        }
-                        auto* track = m_ws->timeline()->track(*tkIdx);
-                        if (track) {
-                            auto seqClip = std::make_unique<SequenceClip>();
-                            seqClip->setSequenceIndex(sequenceIndex);
-                            seqClip->setSequenceName(seqName);
-                            seqClip->setLabel(seqName);
-                            seqClip->setTimelineIn(atTick);
-
-                            if (sourceIn >= 0 && sourceOut > sourceIn) {
-                                seqClip->setSourceIn(sourceIn);
-                                seqClip->setDuration(sourceOut - sourceIn);
-                            } else {
-                                seqClip->setDuration(dur);
-                            }
-                            // Link the video sequence clip to its audio
-                            // mirror via groupId so clicking either selects
-                            // BOTH (Premiere-style linked A/V) and dragging
-                            // moves them together. Without this, the audio
-                            // mirror sits at the original tick as a phantom
-                            // snap target -- the snap engine pulls the
-                            // dragged video clip back to its starting
-                            // position because its edge "snaps" to the
-                            // audio mirror's edge at the original spot.
-                            // The clip's own id is unique and non-zero, so
-                            // it's a safe group key.
-                            *clipId = seqClip->id();
-                            seqClip->setGroupId(*clipId);
-                            track->addClip(std::move(seqClip));
-
-                            *overlapCmd2 = EditOperations::resolveOverlaps(
-                                *m_ws->timeline(), *tkIdx, *clipId);
-                            if (*overlapCmd2) (*overlapCmd2)->execute();
-                        }
-                    }
-
-                    // ── Audio nest: place a single SequenceClip on a
-                    //    parent audio track. AudioPlaybackService recurses
-                    //    into the inner sequence at playback time so
-                    //    edits to the inner propagate live.
-                    *audioTkIdx     = SIZE_MAX;
-                    *createdAudioTk = false;
-                    *audioClipId    = 0;
-                    audioOverlapCmd->reset();
-                    if (dropAudio && innerHasAudio) {
-                        size_t aIdx = SIZE_MAX;
-                        // 1) Drop target audio track (resolved by identity so
-                        //    a just-inserted video track doesn't misalign it).
-                        if (audioTargetTrack) {
-                            for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                                if (m_ws->timeline()->track(i) == audioTargetTrack) {
-                                    aIdx = i; break;
-                                }
-                            }
-                        }
-                        // 2) Otherwise the first existing audio track.
-                        if (aIdx == SIZE_MAX) {
-                            for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                                if (m_ws->timeline()->track(i)->type() == TrackType::Audio) {
-                                    aIdx = i; break;
-                                }
-                            }
-                        }
-                        // 3) None exist — create one.
-                        if (aIdx == SIZE_MAX) {
-                            Track* nt = m_ws->timeline()->addAudioTrack("A1");
-                            for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                                if (m_ws->timeline()->track(i) == nt) {
-                                    aIdx = i; break;
-                                }
-                            }
-                            *createdAudioTk = true;
-                        }
-                        if (aIdx != SIZE_MAX) {
-                            auto* aTrack = m_ws->timeline()->track(aIdx);
-                            if (aTrack) {
-                                auto aClip = std::make_unique<SequenceClip>();
-                                aClip->setSequenceIndex(sequenceIndex);
-                                aClip->setSequenceName(seqName);
-                                aClip->setLabel(seqName);
-                                aClip->setTimelineIn(atTick);
-                                if (sourceIn >= 0 && sourceOut > sourceIn) {
-                                    aClip->setSourceIn(sourceIn);
-                                    aClip->setDuration(sourceOut - sourceIn);
-                                } else {
-                                    aClip->setDuration(dur);
-                                }
-                                // Link the audio mirror to its video sibling
-                                // via the shared groupId (see comment on the
-                                // video clip above). If the video drop was
-                                // skipped (audio-only drag), fall back to
-                                // this clip's own id so it's still well-
-                                // formed even without a sibling.
-                                *audioClipId = aClip->id();
-                                aClip->setGroupId(*clipId != 0 ? *clipId : *audioClipId);
-                                aTrack->addClip(std::move(aClip));
-                                *audioTkIdx = aIdx;
-
-                                *audioOverlapCmd = EditOperations::resolveOverlaps(
-                                    *m_ws->timeline(), aIdx, *audioClipId);
-                                if (*audioOverlapCmd) (*audioOverlapCmd)->execute();
-                            }
-                        }
-                    }
-
-                    refreshAfter(*createdTk || *createdAudioTk);
-                },
-                /* undo */
-                [this, clipId, createdTk, tkIdx, overlapCmd2,
-                 audioClipId, audioTkIdx, createdAudioTk, audioOverlapCmd,
-                 refreshAfter]() {
-                    const bool trackStructureChanged = *createdTk || *createdAudioTk;
-
-                    if (*audioOverlapCmd) (*audioOverlapCmd)->undo();
-                    if (*audioTkIdx < m_ws->timeline()->trackCount() && *audioClipId != 0) {
-                        auto* aTrack = m_ws->timeline()->track(*audioTkIdx);
-                        if (aTrack) aTrack->removeClipById(*audioClipId);
-                    }
-
-                    if (*overlapCmd2) (*overlapCmd2)->undo();
-
-                    if (*tkIdx < m_ws->timeline()->trackCount()) {
-                        auto* track = m_ws->timeline()->track(*tkIdx);
-                        if (track) track->removeClipById(*clipId);
-                    }
-                    if (*createdTk) {
-                        m_ws->timeline()->removeTrack(*tkIdx);
-                        *tkIdx = SIZE_MAX;
-                        *createdTk = false;
-                    }
-                    if (*createdAudioTk && *audioTkIdx != SIZE_MAX &&
-                        *audioTkIdx < m_ws->timeline()->trackCount()) {
-                        m_ws->timeline()->removeTrack(*audioTkIdx);
-                        *audioTkIdx = SIZE_MAX;
-                        *createdAudioTk = false;
-                    }
-                    refreshAfter(trackStructureChanged);
-                }));
-
-            spdlog::info("Sequence '{}' (index {}) dropped on timeline at tick {}",
-                         seqName, sequenceIndex, atTick);
+                this, [this](size_t index, int64_t tick, size_t track,
+                             int64_t sourceIn, int64_t sourceOut, int mode) {
+            dropSequence(*m_ws, index, tick, track, sourceIn, sourceOut, mode);
         });
 
         // -- Open nested sequence (from context menu) --------------------

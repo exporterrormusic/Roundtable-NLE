@@ -28,6 +28,8 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -210,12 +212,12 @@ private:
     /// launcher) from a local dev_defaults/comfy/comfy_defaults.json found
     /// above the exe.  Only for roundtable.exe (not tests); the file is
     /// gitignored and never shipped, so the distributed app starts blank.
-    void applyDevDefaults();
+    [[nodiscard]] std::optional<ShowPipelineState> settingsWithDevDefaults() const;
     /// Loads + converts the workflow file; false (with a message) on error.
-    bool loadWorkflow(QString* error);
+    bool loadWorkflow(const QString& path, QString* error);
     /// MiniMax H3 swap chosen on SETTINGS (else SCAIL); kept per machine.
     [[nodiscard]] bool h3Selected() const;
-    [[nodiscard]] QString workflowPath() const;
+    [[nodiscard]] QString workflowPath(const ShowPipelineState& state) const;
     /// Render the given shots (indices into m_shots). `includeRendered`
     /// re-renders shots that already have a render.
     void startRender(const std::vector<int>& shotIndices, bool includeRendered, bool freshSeeds = false);
@@ -226,8 +228,11 @@ private:
     void appendLog(const QString& line);
     void updateQueueRow(int jobIndex);
     void updateRenderButtons();
+    [[nodiscard]] bool currentSession() const noexcept;
 
     ShowSession*                       m_show{nullptr};
+    uint64_t                           m_viewSession{0};   ///< session behind the visible shot rows
+    uint64_t                           m_batchSession{0};  ///< fixed for the entire export/render batch
     std::unique_ptr<VideoFrameGrabber> m_grabber;
     std::vector<ShowShot>              m_shots;
     std::vector<QTreeWidgetItem*>      m_shotItems;   ///< row of m_shots[i]; rebuilt by refresh()
@@ -236,6 +241,7 @@ private:
     QImage                             m_sourceFrame;
     std::string                        m_sourcePath;   ///< recording m_sourceFrame came from
     bool                               m_updatingControls{false};
+    bool                               m_pendingBackgroundPreset{false};
 
     // Header
     QLabel*        m_titleLabel{nullptr};
@@ -344,7 +350,9 @@ private:
     QTimer*          m_livePreviewTimer{nullptr}; ///< steps m_livePreviewFrames
     std::vector<QImage> m_livePreviewFrames;
     size_t           m_livePreviewIndex{0};
-    int              m_livePreviewGen{0};        ///< drops stale off-thread decodes
+    std::stop_source m_previewDecode;
+    bool             m_previewBusy{false};
+    std::function<void()> m_pendingPreview;
     QSplitter*       m_renderSplitter{nullptr};   ///< queue | log (sizes remembered)
     bool             m_lastLogWasProgress{false};
 

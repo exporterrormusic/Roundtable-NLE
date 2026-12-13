@@ -19,7 +19,9 @@
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
 #include "timeline/RenderComplexity.h"
+#include "project/RenderStateHash.h"
 #include "CompositeService.h"
+#include "FrameTime.h"
 #include "Constants.h"
 #include "command/CommandStack.h"
 #include "command/LambdaCommand.h"
@@ -51,7 +53,6 @@ void TimelinePanel::setTimeline(Timeline* timeline)
 
     auto& mediaTasks = MediaTaskQueue::instance();
     mediaTasks.cancelOwner(m_waveformTaskOwner);
-    mediaTasks.cancelOwner(m_thumbnailTaskOwner);
 
     ++m_waveformLoadGeneration;
     m_pendingWaveformPaths.clear();
@@ -59,11 +60,7 @@ void TimelinePanel::setTimeline(Timeline* timeline)
     m_waveformPeaks.clear();
     m_waveformByPath.clear();
 
-    // Invalidate in-flight background thumbnail decodes from the previous
-    // timeline so their results don't land in the new project's caches.
-    ++m_thumbnailLoadGeneration;
-    m_pendingThumbnailPaths.clear();
-    m_failedThumbnailPaths.clear();
+    m_waveformSubscribers.clear();
 
     // Clear clip selection when switching to a new timeline so stale
     // clip IDs from the previous project don't persist in m_selection.
@@ -689,10 +686,6 @@ void TimelinePanel::rebuildTracks()
     for (auto tw : m_trackWidgets)
         if (tw) tw->setWaveformCache(&m_waveformPeaks);
 
-    // Load video thumbnails and pass to track widgets
-    loadThumbnails();
-    for (auto tw : m_trackWidgets)
-        if (tw) tw->setThumbnailCache(&m_thumbnailCache);
 
     // Pass animation video cache to track widgets
     for (auto tw : m_trackWidgets)
@@ -757,10 +750,11 @@ void TimelinePanel::refreshRenderBar()
     // snap to the grid or every probe would miss).
     double fps = m_timeline->settings().frameRate();
     if (!(fps > 0.0)) fps = 30.0;
-    const double ticksPerFrame = static_cast<double>(kTicksPerSecond) / fps;
+    const auto grid = canonicalFrameRate(fps);
 
     std::vector<RenderBarSegment> bar;
     bar.reserve(analysis.size());
+    RenderConfigProbe probe;
 
     // Subdivide a NeedsRender span into CACHED (green) and not-yet (red) runs
     // by walking frame-aligned ticks and coalescing equal-state runs — so the
@@ -773,10 +767,8 @@ void TimelinePanel::refreshRenderBar()
             bar.push_back({segStart, segEnd, RenderBarStatus::NeedsRender});
             return;
         }
-        const int64_t firstF = static_cast<int64_t>(
-            std::ceil(static_cast<double>(segStart) / ticksPerFrame));
-        const int64_t lastF = static_cast<int64_t>(
-            std::floor(static_cast<double>(segEnd - 1) / ticksPerFrame));
+        const int64_t firstF = firstFrameAtOrAfter(segStart, grid);
+        const int64_t lastF = firstFrameAtOrAfter(segEnd, grid) - 1;
         if (lastF < firstF) {
             bar.push_back({segStart, segEnd, RenderBarStatus::NeedsRender});
             return;
@@ -784,17 +776,17 @@ void TimelinePanel::refreshRenderBar()
         const int64_t span = lastF - firstF + 1;
         const int64_t step = std::max<int64_t>(1, span / 4000);
         auto tickOf = [&](int64_t f) {
-            return static_cast<int64_t>(std::llround(static_cast<double>(f) * ticksPerFrame));
+            return frameIndexToTick(f, grid);
         };
         auto statusOf = [](bool cached) {
             return cached ? RenderBarStatus::Cached : RenderBarStatus::NeedsRender;
         };
 
         int64_t runStart  = segStart;
-        bool    runCached = m_compositeService->isTickCached(tickOf(firstF));
+        bool    runCached = m_compositeService->isTickCached(tickOf(firstF), &probe);
         for (int64_t f = firstF + step; f <= lastF; f += step) {
             const int64_t tick = tickOf(f);
-            const bool cached = m_compositeService->isTickCached(tick);
+            const bool cached = m_compositeService->isTickCached(tick, &probe);
             if (cached != runCached) {
                 bar.push_back({runStart, tick, statusOf(runCached)});
                 runStart  = tick;
@@ -814,16 +806,13 @@ void TimelinePanel::refreshRenderBar()
     const double budgetMs = 1000.0 / fps;   // 1 frame at the sequence fps
     auto effectiveComplexity = [&](const RenderComplexitySegment& seg) {
         if (!m_compositeService) return seg.complexity;
-        const int64_t firstF = static_cast<int64_t>(
-            std::ceil(static_cast<double>(seg.startTick) / ticksPerFrame));
-        const int64_t lastF = static_cast<int64_t>(
-            std::floor(static_cast<double>(seg.endTick - 1) / ticksPerFrame));
+        const int64_t firstF = firstFrameAtOrAfter(seg.startTick, grid);
+        const int64_t lastF = firstFrameAtOrAfter(seg.endTick, grid) - 1;
         if (lastF < firstF) return seg.complexity;
         const int64_t step = std::max<int64_t>(1, (lastF - firstF + 1) / 8);
         int samples = 0, overBudget = 0;
         for (int64_t f = firstF; f <= lastF; f += step) {
-            const float ms = m_compositeService->measuredFrameCostMs(
-                static_cast<int64_t>(std::llround(static_cast<double>(f) * ticksPerFrame)));
+            const float ms = m_compositeService->measuredFrameCostMs(frameIndexToTick(f, grid));
             if (ms < 0.0f) continue;           // never measured
             ++samples;
             if (ms > budgetMs) ++overBudget;
@@ -956,7 +945,6 @@ void TimelinePanel::insertTrackWidgetIncremental(size_t trackIndex)
     tw->setTrack(track, trackIndex);
     tw->setFixedHeight(static_cast<int>(h));
     tw->setWaveformCache(&m_waveformPeaks);
-    tw->setThumbnailCache(&m_thumbnailCache);
     tw->setAnimVideoCache(m_animVideoCache);
     if (m_timeline) {
         tw->setInOutPoints(m_timeline->inPoint(), m_timeline->outPoint());
@@ -1283,18 +1271,13 @@ void TimelinePanel::refreshTrackContents()
     if (m_trackWidgets.size() != m_timeline->trackCount())
         rebuildTracks();
 
-    // Incrementally update waveform/thumbnail caches for any new clip IDs.
-    // With the path-based secondary caches this is essentially free for
-    // splits (same source file → instant copy from m_waveformByPath /
-    // m_thumbnailByPath).
+    // New split clips share their source waveform with the original.
     loadWaveforms();
-    loadThumbnails();
 
     // Ensure all track widgets point to the latest caches
     // (pointers are stable but set them on any new widgets).
     for (auto tw : m_trackWidgets) {
         tw->setWaveformCache(&m_waveformPeaks);
-        tw->setThumbnailCache(&m_thumbnailCache);
         tw->setAnimVideoCache(m_animVideoCache);
     }
 

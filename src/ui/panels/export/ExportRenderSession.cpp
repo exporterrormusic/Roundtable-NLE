@@ -60,21 +60,6 @@ void ExportRenderSession::ensureInitialized()
 #endif
 }
 
-namespace {
-
-/// Nested-sequence target inside an export snapshot: through its Project
-/// (serializer capture) or its own sequences (published snapshot).
-[[nodiscard]] const Timeline* snapshotSequence(const RenderSnapshot& snapshot,
-                                               size_t index)
-{
-    if (snapshot.project)
-        return index < snapshot.project->sequenceCount()
-            ? snapshot.project->sequence(index) : nullptr;
-    return snapshot.sequenceAt(index);
-}
-
-} // namespace
-
 void ExportRenderSession::bindSnapshot(
     const std::shared_ptr<const RenderSnapshot>& snapshot)
 {
@@ -287,7 +272,7 @@ RenderPreflightResult ExportRenderSession::preflight(
                 else if (const auto* nested =
                              dynamic_cast<const SequenceClip*>(clip)) {
                     const Timeline* inner =
-                        snapshotSequence(*snapshot, nested->sequenceIndex());
+                        snapshot->resolveNested(*nested);
                     if (!inner) {
                         ++failedCount;
                         addWarning("Nested sequence index is invalid: " +
@@ -351,7 +336,7 @@ RenderResult ExportRenderSession::renderFrame(
 
     bindSnapshot(snapshot);
 
-    result.frame = m_compositeService->tryBuild16fPassthrough(tick, outW, outH);
+    result.frame = m_compositeService->tryBuild16fPassthrough(tick, outW, outH, preserveAlpha);
     if (result.frame) {
         result.status = RenderResultStatus::Ready;
         result.diagnostics.status = result.status;

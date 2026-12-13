@@ -1231,9 +1231,15 @@ void ColorGradingPanel::populateFromEffect()
  m_updating = true;
  refreshInputLut();
 
- if (m_effect) {
- auto val = [this](size_t i) {
- return static_cast<double>(m_effect->param(i).track.evaluate(0));
+ // A clip without a grade shows a default grade: every control, section
+ // switch and wheel included. The first edit creates the effect FROM these
+ // controls, so anything left over from the previously selected clip (a
+ // switched-off Basic Correction, a wheel offset) would be copied into it.
+ const ColorGrading defaults;
+ const ColorGrading* source = m_effect ? m_effect : &defaults;
+ {
+ auto val = [source](size_t i) {
+ return static_cast<double>(source->param(i).track.evaluate(0));
  };
  m_temperatureSpin->setValue(val(ColorGrading::Temperature));
  m_tintSpin->setValue(val(ColorGrading::Tint));
@@ -1250,7 +1256,7 @@ void ColorGradingPanel::populateFromEffect()
  m_vibranceSpin->setValue(val(ColorGrading::Vibrance));
  m_creativeSatSpin->setValue(val(ColorGrading::CreativeSat));
 
- if (m_fxButton) m_fxButton->setChecked(m_effect->isEnabled());
+ if (m_fxButton) m_fxButton->setChecked(source->isEnabled());
 
  m_vigAmountSpin->setValue(val(ColorGrading::VignetteAmount));
  m_vigMidpointSpin->setValue(val(ColorGrading::VignetteMidpoint));
@@ -1283,11 +1289,11 @@ void ColorGradingPanel::populateFromEffect()
  if (m_curveEditor) {
  for (int ch = 0; ch < ColorGrading::CurveCount; ++ch) {
  m_curveEditor->setLut(static_cast<CurveEditor::Channel>(ch),
- m_effect->curveLUT(static_cast<ColorGrading::CurveChannel>(ch)));
+ source->curveLUT(static_cast<ColorGrading::CurveChannel>(ch)));
  }
  }
 
- const auto& hsl = m_effect->hslParams();
+ const auto& hsl = source->hslParams();
  if (m_hslHueCenterSpin) m_hslHueCenterSpin->setValue(hsl.hueCenter);
  if (m_hslHueWidthSpin) m_hslHueWidthSpin->setValue(hsl.hueWidth);
  if (m_hslSatMinSpin) m_hslSatMinSpin->setValue(hsl.satMin);
@@ -1300,44 +1306,13 @@ void ColorGradingPanel::populateFromEffect()
 
  // Section enable toggles
  if (m_sections.size() >= 6) {
- if (m_sections[0].enableBtn) m_sections[0].enableBtn->setChecked(m_effect->basicEnabled());
- if (m_sections[1].enableBtn) m_sections[1].enableBtn->setChecked(m_effect->creativeEnabled());
- if (m_sections[2].enableBtn) m_sections[2].enableBtn->setChecked(m_effect->curvesEnabled());
- if (m_sections[3].enableBtn) m_sections[3].enableBtn->setChecked(m_effect->wheelsEnabled());
- if (m_sections[4].enableBtn) m_sections[4].enableBtn->setChecked(m_effect->hslEnabled());
- if (m_sections[5].enableBtn) m_sections[5].enableBtn->setChecked(m_effect->vignetteEnabled());
+ if (m_sections[0].enableBtn) m_sections[0].enableBtn->setChecked(source->basicEnabled());
+ if (m_sections[1].enableBtn) m_sections[1].enableBtn->setChecked(source->creativeEnabled());
+ if (m_sections[2].enableBtn) m_sections[2].enableBtn->setChecked(source->curvesEnabled());
+ if (m_sections[3].enableBtn) m_sections[3].enableBtn->setChecked(source->wheelsEnabled());
+ if (m_sections[4].enableBtn) m_sections[4].enableBtn->setChecked(source->hslEnabled());
+ if (m_sections[5].enableBtn) m_sections[5].enableBtn->setChecked(source->vignetteEnabled());
  }
- } else {
- // No effect yet — reset spinboxes to defaults but keep m_clip set
- // so that ensureColorGradingEffect() can auto-create on first slider change.
- if (m_temperatureSpin) m_temperatureSpin->setValue(0.0);
- if (m_tintSpin) m_tintSpin->setValue(0.0);
- if (m_exposureSpin) m_exposureSpin->setValue(0.0);
- if (m_contrastSpin) m_contrastSpin->setValue(0.0);
- if (m_highlightsSpin) m_highlightsSpin->setValue(0.0);
- if (m_shadowsSpin) m_shadowsSpin->setValue(0.0);
- if (m_whitesSpin) m_whitesSpin->setValue(0.0);
- if (m_blacksSpin) m_blacksSpin->setValue(0.0);
- if (m_saturationSpin) m_saturationSpin->setValue(100.0);
- if (m_fadedFilmSpin) m_fadedFilmSpin->setValue(0.0);
- if (m_sharpenSpin) m_sharpenSpin->setValue(0.0);
- if (m_vibranceSpin) m_vibranceSpin->setValue(0.0);
- if (m_creativeSatSpin) m_creativeSatSpin->setValue(100.0);
- if (m_fxButton) m_fxButton->setChecked(true);
- if (m_curveEditor) m_curveEditor->resetAll();
- if (m_hslHueCenterSpin) m_hslHueCenterSpin->setValue(0.0);
- if (m_hslHueWidthSpin) m_hslHueWidthSpin->setValue(60.0);
- if (m_hslSatMinSpin) m_hslSatMinSpin->setValue(0.0);
- if (m_hslSatMaxSpin) m_hslSatMaxSpin->setValue(100.0);
- if (m_hslLumMinSpin) m_hslLumMinSpin->setValue(0.0);
- if (m_hslLumMaxSpin) m_hslLumMaxSpin->setValue(100.0);
- if (m_hslHueShiftSpin) m_hslHueShiftSpin->setValue(0.0);
- if (m_hslSatAdjustSpin) m_hslSatAdjustSpin->setValue(0.0);
- if (m_hslLumAdjustSpin) m_hslLumAdjustSpin->setValue(0.0);
- if (m_vigAmountSpin) m_vigAmountSpin->setValue(0.0);
- if (m_vigMidpointSpin) m_vigMidpointSpin->setValue(50.0);
- if (m_vigRoundnessSpin)m_vigRoundnessSpin->setValue(0.0);
- if (m_vigFeatherSpin) m_vigFeatherSpin->setValue(50.0);
  }
 
  m_updating = false;
@@ -1357,6 +1332,7 @@ void ColorGradingPanel::ensureColorGradingEffect()
  m_clip->effects().addEffect(std::move(fx));
  spdlog::info("ColorGradingPanel: auto-created ColorGrading effect on clip '{}'",
  m_clip->label());
+ emit effectAdded();
 }
 
 void ColorGradingPanel::applyToEffect()

@@ -391,16 +391,19 @@ QImage VideoFrameGrabber::decode(const Request& request)
     return result;
 }
 
-std::vector<QImage> VideoFrameGrabber::decodeAllFrames(const std::string& path, QSize size, int maxFrames)
+std::vector<QImage> VideoFrameGrabber::decodeAllFrames(const std::string& path, QSize size, int maxFrames,
+                                                       std::stop_token stop)
 {
     std::vector<QImage> frames;
+    if (stop.stop_requested()) return frames;
+    const auto source = utf8ToPath(path);
     VideoDecoder decoder;
-    if (!decoder.open(utf8ToPath(path), /*forceSoftware=*/true)) return frames;
+    if (!decoder.open(source, /*forceSoftware=*/true)) return frames;
     const auto& info = decoder.info();
     void* swsCtx = nullptr;
     int swsSrcW = 0, swsSrcH = 0, swsSrcFmt = -1, swsDstW = 0, swsDstH = 0;
     DecodedFrame frame;
-    while (static_cast<int>(frames.size()) < maxFrames && decoder.decodeNext(frame)) {
+    while (!stop.stop_requested() && static_cast<int>(frames.size()) < maxFrames && decoder.decodeNext(frame)) {
         if (frame.isHardware || !frame.data[0] || frame.width == 0 || frame.height == 0) continue;
         const int srcW = static_cast<int>(frame.width);
         const int srcH = static_cast<int>(frame.height);
@@ -409,7 +412,7 @@ std::vector<QImage> VideoFrameGrabber::decodeAllFrames(const std::string& path, 
         const int dstW = std::max(2, static_cast<int>(std::lround(srcW * scale)) & ~1);
         const int dstH = std::max(2, static_cast<int>(std::lround(srcH * scale)) & ~1);
         CachedFrame bgra;
-        if (!convertDecodedToBgra(frame, resolveDecodedAvFormat(frame), dstW, dstH, info, utf8ToPath(path),
+        if (!convertDecodedToBgra(frame, resolveDecodedAvFormat(frame), dstW, dstH, info, source,
                                   SwsCacheRef{swsCtx, swsSrcW, swsSrcH, swsSrcFmt, swsDstW, swsDstH},
                                   /*pool=*/nullptr, bgra) ||
             bgra.pixels.empty())
@@ -420,6 +423,7 @@ std::vector<QImage> VideoFrameGrabber::decodeAllFrames(const std::string& path, 
 #ifdef ROUNDTABLE_HAS_FFMPEG
     if (swsCtx) sws_freeContext(static_cast<SwsContext*>(swsCtx));
 #endif
+    if (stop.stop_requested()) frames.clear();
     return frames;
 }
 

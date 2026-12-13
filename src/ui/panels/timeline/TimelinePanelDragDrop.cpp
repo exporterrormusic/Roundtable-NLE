@@ -69,7 +69,7 @@ int64_t TimelinePanel::mediaDropDuration(uint64_t handle, const QString& path)
     if (!resolvedPath.isEmpty() && isStillImagePathDrag(resolvedPath))
         return stillDropDuration();
     if (m_mediaPool) {
-        const auto* info = handle != 0 ? m_mediaPool->getInfo(handle) : nullptr;
+        auto info = handle != 0 ? m_mediaPool->getInfo(handle) : nullptr;
         if ((!info || info->duration <= 0.0) && !path.isEmpty()) {
             const auto opened = m_mediaPool->open(path.toStdString());
             if (opened != 0) info = m_mediaPool->getInfo(opened);
@@ -533,7 +533,7 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
             int64_t clipDur = 0;
             QString resolvedPath;
             if (ok && handle != 0) {
-                const auto* info = m_mediaPool->getInfo(handle);
+                const auto info = m_mediaPool->getInfo(handle);
                 resolvedPath = QString::fromStdString(
                     pathToUtf8(m_mediaPool->getPath(handle)));
                 if (info && info->duration > 0.0 &&
@@ -550,7 +550,7 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
                 if (!path.isEmpty()) {
                     auto h = m_mediaPool->open(path.toStdString());
                     if (h != 0) {
-                        const auto* info = m_mediaPool->getInfo(h);
+                        const auto info = m_mediaPool->getInfo(h);
                         if (info && info->duration > 0.0 &&
                             !isStillImagePathDrag(path))
                             clipDur = static_cast<int64_t>(info->duration * 48000.0);
@@ -579,7 +579,7 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
             if (!path.isEmpty()) {
                 auto h = m_mediaPool->open(path.toStdString());
                 if (h != 0) {
-                    const auto* info = m_mediaPool->getInfo(h);
+                    const auto info = m_mediaPool->getInfo(h);
                     if (info && info->duration > 0.0 &&
                         !isStillImagePathDrag(path))
                         clipDur = static_cast<int64_t>(info->duration * 48000.0);
@@ -675,7 +675,7 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
         if (!firstPath.empty()) {
             uint64_t h = m_mediaPool->open(firstPath);
             if (h != 0) {
-                const auto* info = m_mediaPool->getInfo(h);
+                const auto info = m_mediaPool->getInfo(h);
                 if (info && info->hasAudio) {
                     mediaHasAudio = true;
                     // Cache the audio-stream count PER PATH so we don't

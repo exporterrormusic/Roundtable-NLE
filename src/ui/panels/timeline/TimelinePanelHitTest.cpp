@@ -2,7 +2,7 @@
  * TimelinePanelHitTest.cpp — Hit-testing and drag-reorder helpers.
  * Split from TimelinePanel.cpp for maintainability.
  *
- * Contains: hitTestClip(), hitTestTrack(), hitTestClipEdge(),
+ * Contains: hitTestClip(), hitTestTrack(), hitTestTransitionEdge(),
  *           computeReorderInsertionIndex(), updateReorderOverlay().
  */
 
@@ -14,8 +14,11 @@
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
 #include "timeline/EditOperations.h"
+#include "timeline/Transition.h"
+#include "ToolCursors.h"
 
 #include <QPoint>
+#include <QGuiApplication>
 
 #include <spdlog/spdlog.h>
 
@@ -92,6 +95,9 @@ std::optional<ClipRef> TimelinePanel::hitTestEdgeHalo(size_t ti, double px) cons
         if (!right && px > l) continue;      // inside the clip: not a halo
         const double dist = right ? px - r : l - px;
         double zone = edgeGrabPx(r - l);
+        // Neighbor gaps only shrink the grab zone. Skip distant edges
+        // before looking for neighbors on every pointer move.
+        if (dist >= zone || dist >= bestDist) continue;
 
         // Width of the empty space on that side, up to the next clip.
         double gapPx = std::numeric_limits<double>::max();
@@ -160,45 +166,152 @@ TimelinePanel::hitTestTransitionHandle(const QPointF& pos) const
     return std::nullopt;
 }
 
-void TimelinePanel::updateTransitionHandleHover(const QPointF& pos)
+std::optional<TimelinePanel::TransitionEdgeHit>
+TimelinePanel::hitTestTransitionEdge(size_t ti, double px, double tolerance) const
 {
-    size_t trackIndex = SIZE_MAX;
-    uint64_t clipId = 0;
+    if (!m_timeline || ti >= m_timeline->trackCount()) return std::nullopt;
+    const auto* track = m_timeline->track(ti);
+    if (!track || track->isLocked()) return std::nullopt;
+    for (size_t i = 0; i < track->transitionCount(); ++i) {
+        const auto* trans = track->transition(i);
+        if (!trans) continue;
+        int64_t start, end;
+        trans->getRange(start, end);
+        // A single-sided transition only exposes its inner edge.
+        if ((trans->rightClipId == 0 || trans->leftClipId != 0)
+            && std::abs(px - m_layoutEngine.timeToPixelX(start)) < tolerance)
+            return TransitionEdgeHit{i, ClipEdge::Head};
+        if ((trans->leftClipId == 0 || trans->rightClipId != 0)
+            && std::abs(px - m_layoutEngine.timeToPixelX(end)) < tolerance)
+            return TransitionEdgeHit{i, ClipEdge::Tail};
+    }
+    return std::nullopt;
+}
+
+bool TimelinePanel::rippleTail(const Clip& clip, double px) const
+{
+    const double left = m_layoutEngine.timeToPixelX(clip.timelineIn());
+    const double right = m_layoutEngine.timeToPixelX(clip.timelineOut());
+    return std::abs(px - right) < edgeGrabPx(right - left);
+}
+
+QCursor TimelinePanel::selectionCursor(const QPointF& pos, Qt::KeyboardModifiers mods)
+{
+    using Kind = ToolCursors::Kind;
+    const size_t ti = hitTestTrack(pos.y());
+    const double px = pos.x() - headerWidth();
+    const auto* track = ti < m_timeline->trackCount() ? m_timeline->track(ti) : nullptr;
+    int64_t edgeTick = -1;
+    uint64_t handleClip = 0;
     int hotEdge = -1;
-    if (m_timeline && m_activeTool == EditTool::Selection
-        && m_dragMode == DragMode::None) {
-        if (const auto handle = hitTestTransitionHandle(pos)) {
-            trackIndex = handle->trackIndex;
-            clipId = handle->clipId;
-            hotEdge = handle->edge == ClipEdge::Head ? 0 : 1;
-        } else if (const auto ref = hitTestClip(pos)) {
-            const Track* track = m_timeline->track(ref->trackIndex);
-            if (track && !track->isLocked() && !track->isCaptionTrack()) {
-                trackIndex = ref->trackIndex;
-                clipId = ref->clipId;
+    auto transition = [&](ClipEdge edge) {
+        return ToolCursors::get(edge == ClipEdge::Head ? Kind::TransitionIn : Kind::TransitionOut,
+                                devicePixelRatioF());
+    };
+
+    // Match the press order, including the wider transition fallback
+    // that only applies when the pointer is already in a clip-edge zone.
+    auto resolve = [&]() -> QCursor {
+        if (!track || track->isLocked()) return Qt::ArrowCursor;
+        if (auto hit = hitTestTransitionEdge(ti, px, 8.0))
+            return transition(hit->edge);
+        const bool handles = canGrabTransitionHandle(mods) && !track->isCaptionTrack();
+        if (handles) {
+            if (auto handle = hitTestTransitionHandle(pos)) {
+                handleClip = handle->clipId;
+                hotEdge = handle->edge == ClipEdge::Head ? 0 : 1;
+                return Qt::PointingHandCursor;
             }
         }
-    }
-    for (auto tw : m_trackWidgets) {
+        if (mods & Qt::ShiftModifier) return Qt::ArrowCursor;
+
+        auto ref = hitTestClip(pos);
+        if (ref && handles) handleClip = ref->clipId;
+        if (!ref) ref = hitTestEdgeHalo(ti, px);
+        if (!ref) return Qt::ArrowCursor;
+        const auto index = track->findClipIndexById(ref->clipId);
+        if (index >= track->clipCount()) return Qt::ArrowCursor;
+        const auto* clip = track->clip(index);
+        const double left = m_layoutEngine.timeToPixelX(clip->timelineIn());
+        const double right = m_layoutEngine.timeToPixelX(clip->timelineOut());
+        const double zone = edgeGrabPx(right - left);
+        const bool head = std::abs(px - left) < zone;
+        if (!head && std::abs(px - right) >= zone) return Qt::ArrowCursor;
+        if (auto hit = hitTestTransitionEdge(ti, px, 10.0))
+            return transition(hit->edge);
+        edgeTick = head ? clip->timelineIn() : clip->timelineOut();
+        return ToolCursors::get(head ? Kind::TrimIn : Kind::TrimOut, devicePixelRatioF());
+    };
+
+    const QCursor next = resolve();
+    for (const auto& tw : m_trackWidgets) {
         if (!tw) continue;
-        const bool here = tw->trackIndex() == trackIndex;
-        tw->setTransitionHandleHover(here ? clipId : 0, here ? hotEdge : -1);
+        const bool here = tw->trackIndex() == ti;
+        tw->setTransitionHandleHover(here ? handleClip : 0, here ? hotEdge : -1);
+        tw->setHoverEdgeTick(here ? edgeTick : -1);
+    }
+    return next;
+}
+
+void TimelinePanel::updateRazorHover()
+{
+    if (m_activeTool != EditTool::Razor || m_dragMode != DragMode::None) return;
+
+    TimelineTrackWidget* next = nullptr;
+    int64_t tick = -1;
+    const auto* viewport = m_verticalScroll->viewport();
+    if (m_timeline && m_toolHoverPos &&
+        viewport->rect().contains(viewport->mapFrom(this, m_toolHoverPos->toPoint()))) {
+        const auto ti = hitTestTrack(m_toolHoverPos->y());
+        const auto* track = ti < m_timeline->trackCount() ? m_timeline->track(ti) : nullptr;
+        if (track && !track->isLocked() && ti < m_trackWidgets.size()) {
+            tick = m_layoutEngine.pixelXToTime(m_toolHoverPos->x() - headerWidth());
+            // Usually still over the same clip. Recheck its current bounds
+            // after every edit and never keep a Clip* across events.
+            const auto canSplit = [tick](const Clip* clip) {
+                return clip && tick > clip->timelineIn() && tick < clip->timelineOut();
+            };
+            if (!canSplit(track->clip(m_razorHoverClip))) {
+                m_razorHoverClip = SIZE_MAX;
+                for (size_t i = 0; i < track->clipCount(); ++i) {
+                    const auto* clip = track->clip(i);
+                    if (clip->timelineIn() >= tick) break;
+                    if (canSplit(clip)) {
+                        m_razorHoverClip = i;
+                        break;
+                    }
+                }
+            }
+            if (m_razorHoverClip != SIZE_MAX) next = m_trackWidgets[ti];
+        }
+    }
+    if (m_razorHoverTrack != next) {
+        if (m_razorHoverTrack) m_razorHoverTrack->setRazorTick(-1);
+        m_razorHoverTrack = next;
+    }
+    if (next) next->setRazorTick(tick);
+}
+
+void TimelinePanel::clearToolHover()
+{
+    if (m_razorHoverTrack) m_razorHoverTrack->setRazorTick(-1);
+    m_razorHoverTrack.clear();
+    m_razorHoverClip = SIZE_MAX;
+    for (const auto& tw : m_trackWidgets) {
+        if (!tw) continue;
+        tw->setTransitionHandleHover(0, -1);
+        tw->setHoverEdgeTick(-1);
     }
 }
 
 void TimelinePanel::leaveEvent(QEvent* event)
 {
-    for (auto tw : m_trackWidgets)
-        if (tw) tw->setTransitionHandleHover(0, -1);
+    m_toolHoverPos.reset();
+    if (m_dragMode == DragMode::None) {
+        clearToolHover();
+        updateCursorForTool(QGuiApplication::keyboardModifiers());
+    }
     QWidget::leaveEvent(event);
-}
-
-ClipEdge TimelinePanel::hitTestClipEdge(const QPointF& pos, const ClipRef& ref) const
-{
-    // Default to head — the actual edge proximity check is done in mousePressEvent
-    (void)pos;
-    (void)ref;
-    return ClipEdge::Head;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

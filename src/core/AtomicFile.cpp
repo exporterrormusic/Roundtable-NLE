@@ -7,7 +7,8 @@
 
 #include <spdlog/spdlog.h>
 
-#include <fstream>
+#include <algorithm>
+#include <cstdio>
 #include <system_error>
 
 #ifdef _WIN32
@@ -29,18 +30,41 @@ bool writeFileAtomically(const std::filesystem::path& path, std::string_view dat
     staged += ".tmp";
     std::error_code ignored;
 
-    {
-        std::ofstream out(staged, std::ios::binary | std::ios::trunc);
-        if (out.is_open()) {
-            out.write(data.data(), static_cast<std::streamsize>(data.size()));
-            out.flush();
+    // Reserve the stage with one exclusive create. A competing writer or
+    // unrelated sibling (including a symlink) owns an existing .tmp path.
+    // Never truncate it and never run cleanup on a failed reservation.
+#ifdef _WIN32
+    HANDLE file = ::CreateFileW(staged.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        spdlog::warn("writeFileAtomically: cannot create '{}' (error {})",
+                     pathToUtf8(staged), ::GetLastError());
+        return false;
+    }
+    bool written = true;
+    while (!data.empty()) {
+        const auto chunk = static_cast<DWORD>(std::min<size_t>(data.size(), 1u << 30));
+        DWORD count = 0;
+        if (!::WriteFile(file, data.data(), chunk, &count, nullptr) || count == 0) {
+            written = false;
+            break;
         }
-        if (!out.is_open() || !out.good()) {
-            out.close();
-            std::filesystem::remove(staged, ignored);
-            spdlog::warn("writeFileAtomically: could not write '{}'", pathToUtf8(staged));
-            return false;
-        }
+        data.remove_prefix(count);
+    }
+    if (!::CloseHandle(file)) written = false;
+#else
+    auto* file = std::fopen(staged.c_str(), "wbx");
+    if (!file) {
+        spdlog::warn("writeFileAtomically: cannot create '{}'", pathToUtf8(staged));
+        return false;
+    }
+    bool written = data.empty() || std::fwrite(data.data(), 1, data.size(), file) == data.size();
+    if (std::fclose(file) != 0) written = false;
+#endif
+    if (!written) {
+        std::filesystem::remove(staged, ignored);
+        spdlog::warn("writeFileAtomically: could not write '{}'", pathToUtf8(staged));
+        return false;
     }
 
 #ifdef _WIN32

@@ -10,6 +10,7 @@
 #include "widgets/AudioFxSection.h"
 #include "widgets/ScrubbySpinBox.h"
 #include "Theme.h"
+#include "panels/effects/EffectControlsStyle.h"
 
 #include "timeline/Clip.h"
 #include "timeline/AudioClip.h"
@@ -199,11 +200,9 @@ void EffectControlsPanel::buildPropertyTree()
     auto makeSectionHeader = [&](const QString& title,
                                  bool hasFxToggle = true) -> QWidget* {
         auto* header = new QWidget(m_propContainer);
-        header->setFixedHeight(28);
+        effectStyle::setHeight(header, 28);
         header->setCursor(Qt::PointingHandCursor);
-        header->setStyleSheet(QStringLiteral(
-            "background: %1; border-bottom: 1px solid %2;")
-            .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+        header->setStyleSheet(effectStyle::header());
 
         auto* hl = new QHBoxLayout(header);
         hl->setContentsMargins(6, 0, 6, 0);
@@ -212,28 +211,24 @@ void EffectControlsPanel::buildPropertyTree()
         auto* arrow = new QToolButton(header);
         arrow->setText(QStringLiteral("\u25BC"));  // ▼
         arrow->setFixedSize(16, 20);
-        arrow->setStyleSheet(QStringLiteral(
-            "QToolButton { color: %1; font-size: %3px; background: transparent; border: none; padding: 0; }"
-            "QToolButton:hover { color: %2; }")
-            .arg(Theme::hex(tc.textTertiary), Theme::hex(tc.textPrimary))
-            .arg(Theme::typography().sizeXxs));
+        arrow->setStyleSheet(effectStyle::sectionArrow());
         hl->addWidget(arrow);
 
         if (hasFxToggle) {
             auto* fxLabel = new QLabel("fx", header);
             fxLabel->setFixedWidth(14);
             fxLabel->setStyleSheet(QStringLiteral(
-                "color: %1; font-size: %2px; font-weight: bold; font-style: italic; background: transparent;")
+                "QLabel { color: %1; font-size: %2px; font-weight: bold; font-style: italic; background: transparent; }")
                 .arg(Theme::hex(tc.accent))
-                .arg(Theme::typography().sizeXxs));
+                .arg(Theme::typography().sizeXxs)
+                + effectStyle::scoped(QStringLiteral("QLabel"),
+                      QStringLiteral("font-size: 12px; color: %1; border: none;")
+                          .arg(WorkspaceTheme::colors(true).textSecondary.name())));
             hl->addWidget(fxLabel);
         }
 
         auto* titleLabel = new QLabel(title, header);
-        titleLabel->setStyleSheet(QStringLiteral(
-            "color: %1; font-size: %2px; font-weight: bold; background: transparent;")
-            .arg(Theme::hex(tc.textPrimary))
-            .arg(Theme::typography().sizeXs));
+        titleLabel->setStyleSheet(effectStyle::sectionTitle());
         hl->addWidget(titleLabel);
         hl->addStretch();
 
@@ -403,12 +398,7 @@ void EffectControlsPanel::buildPropertyTree()
         // "Video" header label
         auto* videoLabel = new QLabel("Video", m_propContainer);
         videoLabel->setFixedHeight(24);
-        videoLabel->setStyleSheet(QStringLiteral(
-            "background: %1; color: %2; font-size: %4px; padding-left: 8px; "
-            "border-bottom: 1px solid %3;")
-            .arg(Theme::hex(tc.surface3), Theme::hex(tc.textSecondary),
-                 Theme::hex(tc.border))
-            .arg(Theme::typography().sizeXxs));
+        videoLabel->setStyleSheet(effectStyle::category());
         m_propLayout->addWidget(videoLabel);
 
         // ── Unassigned Masks (Premiere 26) ──────────────────────────────
@@ -428,7 +418,7 @@ void EffectControlsPanel::buildPropertyTree()
                 tr("Unassigned Masks (%1)").arg(unassignedCount),
                 m_propContainer);
             unassignedHeader->setObjectName(QStringLiteral("unassignedMasksHeader"));
-            unassignedHeader->setFixedHeight(26);
+            effectStyle::setHeight(unassignedHeader, 26);
             unassignedHeader->setToolTip(tr(
                 "Masks here affect nothing. Drag one onto Opacity or an "
                 "effect (or right-click it) to apply it."));
@@ -480,12 +470,19 @@ void EffectControlsPanel::buildPropertyTree()
         // Uniform Scale checkbox (no keyframe track — just a toggle)
         m_uniformScaleCheck = new QCheckBox("Uniform Scale", m_propContainer);
         m_uniformScaleCheck->setChecked(true);
-        m_uniformScaleCheck->setFixedHeight(28);
+        effectStyle::setHeight(m_uniformScaleCheck, 28);
         m_uniformScaleCheck->setStyleSheet(QStringLiteral(
             "QCheckBox { color: %1; font-size: %2px; padding-left: 36px; background: transparent; }"
             "QCheckBox::indicator { width: 14px; height: 14px; }")
             .arg(Theme::hex(tc.textPrimary))
-            .arg(Theme::typography().sizeXs));
+            .arg(Theme::typography().sizeXs)
+            + effectStyle::scoped(QStringLiteral("QCheckBox"),
+                  QStringLiteral("font-size: 12px; color: #bcbcbc; padding-left: 17px; "
+                                 "border-bottom: 1px solid #101010;"))
+            + effectStyle::scoped(QStringLiteral("QCheckBox::indicator"),
+                  QStringLiteral("width: 12px; height: 12px; border-radius: 2px; border: 1px solid #686868;"))
+            + effectStyle::scoped(QStringLiteral("QCheckBox::indicator:checked"),
+                  QStringLiteral("background: #4087ba; border-color: #4087ba;")));
         connect(m_uniformScaleCheck, &QCheckBox::toggled, this, [this](bool uniform) {
             if (m_scaleWRow) m_scaleWRow->setVisible(!uniform);
             if (m_scaleRow) {
@@ -617,20 +614,25 @@ void EffectControlsPanel::buildPropertyTree()
 
         m_blendModeCombo = new QComboBox(m_propContainer);
         m_blendModeCombo->setObjectName(QStringLiteral("blendModeCombo"));
-        m_blendModeCombo->setFixedHeight(22);
+        effectStyle::setHeight(m_blendModeCombo, 22, 20);
         m_blendModeCombo->addItems({"Normal", "Multiply", "Screen", "Add",
                                     "Overlay", "Soft Light", "Hard Light",
                                     "Difference", "Color Dodge", "Color Burn"});
         auto* blendWidget = new QWidget(m_propContainer);
-        blendWidget->setFixedHeight(28);
+        effectStyle::setHeight(blendWidget, 28);
         auto* blendLayout = new QHBoxLayout(blendWidget);
-        blendLayout->setContentsMargins(36, 2, 6, 2);
+        const int padding = WorkspaceTheme::enabled(blendWidget) ? 0 : 2;
+        blendLayout->setContentsMargins(36, padding, 6, padding);
         blendLayout->setSpacing(6);
         auto* blendLabel = new QLabel("Blend Mode", blendWidget);
-        blendLabel->setStyleSheet(QStringLiteral("color: %1; font-size: %2px; background: transparent;")
+        blendLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: %2px; background: transparent; }")
             .arg(Theme::hex(tc.textPrimary))
-            .arg(Theme::typography().sizeXs));
+            .arg(Theme::typography().sizeXs)
+            + effectStyle::scoped(QStringLiteral("QLabel"),
+                  QStringLiteral("color: %1; font-size: 12px;").arg(WorkspaceTheme::colors(true).textPrimary.name())));
         blendLayout->addWidget(blendLabel);
+        m_blendModeCombo->setStyleSheet(effectStyle::scoped(QStringLiteral("QComboBox"),
+            QStringLiteral("color: #bcbcbc; background: #242424; font-size: 12px; border: 1px solid #363636;")));
         blendLayout->addWidget(m_blendModeCombo, 1);
         m_propLayout->addWidget(blendWidget);
 
@@ -677,12 +679,7 @@ void EffectControlsPanel::buildPropertyTree()
 
         auto* audioLabel = new QLabel("Audio", m_propContainer);
         audioLabel->setFixedHeight(24);
-        audioLabel->setStyleSheet(QStringLiteral(
-            "background: %1; color: %2; font-size: %4px; padding-left: 8px; "
-            "border-bottom: 1px solid %3;")
-            .arg(Theme::hex(tc.surface3), Theme::hex(tc.textSecondary),
-                 Theme::hex(tc.border))
-            .arg(Theme::typography().sizeXxs));
+        audioLabel->setStyleSheet(effectStyle::category());
         m_propLayout->addWidget(audioLabel);
 
         if (audioClip) {
@@ -717,11 +714,9 @@ void EffectControlsPanel::buildPropertyTree()
 
             // Build a custom header with delete button and selection support
             auto* fxHeader = new QWidget(m_propContainer);
-            fxHeader->setFixedHeight(28);
+            effectStyle::setHeight(fxHeader, 28);
             fxHeader->setCursor(Qt::PointingHandCursor);
-            fxHeader->setStyleSheet(QStringLiteral(
-                "background: %1; border-bottom: 1px solid %2;")
-                .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+            fxHeader->setStyleSheet(effectStyle::header());
             fxHeader->setContextMenuPolicy(Qt::CustomContextMenu);
 
             auto* hl = new QHBoxLayout(fxHeader);
@@ -731,11 +726,7 @@ void EffectControlsPanel::buildPropertyTree()
             auto* arrow = new QToolButton(fxHeader);
             arrow->setText(QStringLiteral("\u25BC"));
             arrow->setFixedSize(16, 20);
-            arrow->setStyleSheet(QStringLiteral(
-                "QToolButton { color: %1; font-size: %3px; background: transparent; border: none; padding: 0; }"
-                "QToolButton:hover { color: %2; }")
-                .arg(Theme::hex(tc.textTertiary), Theme::hex(tc.textPrimary))
-                .arg(Theme::typography().sizeXxs));
+            arrow->setStyleSheet(effectStyle::sectionArrow());
             hl->addWidget(arrow);
 
             auto* fxLabel = new QToolButton(fxHeader);
@@ -752,24 +743,18 @@ void EffectControlsPanel::buildPropertyTree()
             hl->addWidget(fxLabel);
 
             auto* titleLabel = new QLabel(QString::fromUtf8(fx.name()), fxHeader);
-            titleLabel->setStyleSheet(QStringLiteral(
-                "color: %1; font-size: %2px; font-weight: bold; background: transparent;")
-                .arg(Theme::hex(tc.textPrimary))
-                .arg(Theme::typography().sizeXs));
+            titleLabel->setStyleSheet(effectStyle::sectionTitle());
             hl->addWidget(titleLabel);
             hl->addStretch();
 
             // Wire fx toggle button
             uint64_t fxId = fx.id();
-            connect(fxLabel, &QToolButton::toggled, this, [this, fxId, titleLabel, tc](bool checked) {
+            connect(fxLabel, &QToolButton::toggled, this, [this, fxId, titleLabel](bool checked) {
                 if (!m_clip || !m_commandStack) return;
                 executeTimelineEdit(m_commandStack, nullptr, 
                     std::make_unique<SetEffectEnabledCommand>(&m_clip->effects(), fxId, checked));
                 // Dim the title when disabled
-                titleLabel->setStyleSheet(QStringLiteral(
-                    "color: %1; font-size: %2px; font-weight: bold; background: transparent;")
-                    .arg(Theme::hex(checked ? tc.textPrimary : tc.textTertiary))
-                    .arg(Theme::typography().sizeXs));
+                titleLabel->setStyleSheet(effectStyle::sectionTitle(checked));
                 emit propertyChanged();
             });
 
@@ -914,11 +899,9 @@ void EffectControlsPanel::buildPropertyTree()
             auto* header = new QWidget(m_propContainer);
             header->setObjectName(QStringLiteral("audioFxHeader"));
             header->setProperty("audioFxTitle", title);
-            header->setFixedHeight(28);
+            effectStyle::setHeight(header, 28);
             header->setCursor(Qt::PointingHandCursor);
-            header->setStyleSheet(QStringLiteral(
-                "background: %1; border-bottom: 1px solid %2;")
-                .arg(Theme::hex(tc.surface2), Theme::hex(tc.border)));
+            header->setStyleSheet(effectStyle::header());
             header->setContextMenuPolicy(Qt::CustomContextMenu);
             auto* hl = new QHBoxLayout(header);
             hl->setContentsMargins(6, 0, 6, 0);
@@ -927,11 +910,7 @@ void EffectControlsPanel::buildPropertyTree()
             auto* arrow = new QToolButton(header);
             arrow->setText(QStringLiteral("\u25BC"));
             arrow->setFixedSize(16, 20);
-            arrow->setStyleSheet(QStringLiteral(
-                "QToolButton { color: %1; font-size: %3px; background: transparent; border: none; padding: 0; }"
-                "QToolButton:hover { color: %2; }")
-                .arg(Theme::hex(tc.textTertiary), Theme::hex(tc.textPrimary))
-                .arg(Theme::typography().sizeXxs));
+            arrow->setStyleSheet(effectStyle::sectionArrow());
             hl->addWidget(arrow);
 
             auto* fxToggle = new QToolButton(header);
@@ -950,10 +929,7 @@ void EffectControlsPanel::buildPropertyTree()
             hl->addWidget(fxToggle);
 
             auto* titleLabel = new QLabel(title, header);
-            titleLabel->setStyleSheet(QStringLiteral(
-                "color: %1; font-size: %2px; font-weight: bold; background: transparent;")
-                .arg(Theme::hex(proc.isEnabled() ? tc.textPrimary : tc.textTertiary))
-                .arg(Theme::typography().sizeXs));
+            titleLabel->setStyleSheet(effectStyle::sectionTitle(proc.isEnabled()));
             hl->addWidget(titleLabel);
             hl->addStretch();
 

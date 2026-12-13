@@ -211,8 +211,10 @@ bool TransitionRenderer::createDescriptorResources()
     // binding 1: combined image sampler (source A)
     // binding 2: combined image sampler (source B)
     // binding 3: storage buffer (per-source transforms SSBO)
+    // binding 4: combined image sampler (source A clip mask)
+    // binding 5: combined image sampler (source B clip mask)
 
-    VkDescriptorSetLayoutBinding bindings[4] = {};
+    VkDescriptorSetLayoutBinding bindings[6] = {};
 
     bindings[0].binding         = 0;
     bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -234,9 +236,19 @@ bool TransitionRenderer::createDescriptorResources()
     bindings[3].descriptorCount = 1;
     bindings[3].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
 
+    bindings[4].binding         = 4;
+    bindings[4].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[4].descriptorCount = 1;
+    bindings[4].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    bindings[5].binding         = 5;
+    bindings[5].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[5].descriptorCount = 1;
+    bindings[5].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
+
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
     layoutInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = 4;
+    layoutInfo.bindingCount = 6;
     layoutInfo.pBindings    = bindings;
 
     if (vkCreateDescriptorSetLayout(dev, &layoutInfo, nullptr, &m_descriptorSetLayout) != VK_SUCCESS)
@@ -250,7 +262,7 @@ bool TransitionRenderer::createDescriptorResources()
     poolSizes[0].type            = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     poolSizes[0].descriptorCount = kMaxRenderTargets;
     poolSizes[1].type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSizes[1].descriptorCount = 2 * kMaxRenderTargets;
+    poolSizes[1].descriptorCount = 4 * kMaxRenderTargets;
     poolSizes[2].type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     poolSizes[2].descriptorCount = kMaxRenderTargets;
 
@@ -441,8 +453,8 @@ TransitionRenderer::RenderTarget* TransitionRenderer::ensureRenderTarget(
 
 void TransitionRenderer::updateSourceDescriptors(
     RenderTarget& target,
-    const VkDescriptorImageInfo& sourceA,
-    const VkDescriptorImageInfo& sourceB)
+    const TransitionSourceInfo& sourceA,
+    const TransitionSourceInfo& sourceB)
 {
     VkDevice dev = m_device->handle();
 
@@ -456,7 +468,13 @@ void TransitionRenderer::updateSourceDescriptors(
     bufferInfo.offset = 0;
     bufferInfo.range  = sizeof(TransitionSourceParams);
 
-    VkWriteDescriptorSet writes[4] = {};
+    // Bindings 4/5 must always hold a valid image; the shader only samples
+    // them when the source has a mask.
+    const VkDescriptorImageInfo noMask = m_whitePlaceholderTexture.descriptorInfo();
+    const VkDescriptorImageInfo& maskA = sourceA.hasMask ? sourceA.maskInfo : noMask;
+    const VkDescriptorImageInfo& maskB = sourceB.hasMask ? sourceB.maskInfo : noMask;
+
+    VkWriteDescriptorSet writes[6] = {};
 
     writes[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstSet          = target.descriptorSet;
@@ -471,7 +489,7 @@ void TransitionRenderer::updateSourceDescriptors(
     writes[1].dstBinding      = 1;
     writes[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[1].descriptorCount = 1;
-    writes[1].pImageInfo      = &sourceA;
+    writes[1].pImageInfo      = &sourceA.textureInfo;
 
     // Binding 2: source B
     writes[2].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -479,7 +497,7 @@ void TransitionRenderer::updateSourceDescriptors(
     writes[2].dstBinding      = 2;
     writes[2].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[2].descriptorCount = 1;
-    writes[2].pImageInfo      = &sourceB;
+    writes[2].pImageInfo      = &sourceB.textureInfo;
 
     // Binding 3: source params SSBO
     writes[3].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -489,7 +507,22 @@ void TransitionRenderer::updateSourceDescriptors(
     writes[3].descriptorCount = 1;
     writes[3].pBufferInfo     = &bufferInfo;
 
-    vkUpdateDescriptorSets(dev, 4, writes, 0, nullptr);
+    // Bindings 4 and 5: clip masks
+    writes[4].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[4].dstSet          = target.descriptorSet;
+    writes[4].dstBinding      = 4;
+    writes[4].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[4].descriptorCount = 1;
+    writes[4].pImageInfo      = &maskA;
+
+    writes[5].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[5].dstSet          = target.descriptorSet;
+    writes[5].dstBinding      = 5;
+    writes[5].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[5].descriptorCount = 1;
+    writes[5].pImageInfo      = &maskB;
+
+    vkUpdateDescriptorSets(dev, 6, writes, 0, nullptr);
 }
 
 // ── getPipeline ─────────────────────────────────────────────────────────────
@@ -551,18 +584,26 @@ bool TransitionRenderer::render(VkCommandBuffer cmd,
 
     progress = std::clamp(progress, 0.0f, 1.0f);
 
-    // Upload per-source transform data to SSBO
-    TransitionSourceParams sp{};
-    sp.transformA = sourceA.transform;
-    sp.transformB = sourceB.transform;
-    sp.cropA      = sourceA.crop;
-    sp.cropB      = sourceB.crop;
-    sp.isPackedA  = sourceA.isPacked ? 1 : 0;
-    sp.isPackedB  = sourceB.isPacked ? 1 : 0;
+    // Upload per-source clip data to SSBO
+    auto clipParams = [](const TransitionSourceInfo& source) {
+        TransitionClipParams p{};
+        p.transform     = source.transform;
+        p.motionStart   = source.motionTransformStart;
+        p.motionEnd     = source.motionTransformEnd;
+        p.crop          = source.crop;
+        p.content       = source.content;
+        p.opacity       = source.opacity;
+        p.motionSamples = std::clamp(source.motionSampleCount, 1, 8);
+        p.hasMask       = source.hasMask ? 1 : 0;
+        p.isPMA         = source.isPMA ? 1 : 0;
+        p.swapRB        = source.needsSwapRB ? 1 : 0;
+        return p;
+    };
+    const TransitionSourceParams sp{clipParams(sourceA), clipParams(sourceB)};
     target->sourceParamsBuffer.upload(&sp, sizeof(sp));
 
     // Update descriptors
-    updateSourceDescriptors(*target, sourceA.textureInfo, sourceB.textureInfo);
+    updateSourceDescriptors(*target, sourceA, sourceB);
 
     // Timestamp begin
     const bool recordTiming = submissionSlot == 0 && transitionSlot == 0;

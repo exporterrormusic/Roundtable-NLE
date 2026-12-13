@@ -69,7 +69,7 @@ public:
     void bind(const Project* project, Timeline* activeSequence);
 
     void markDirty(DirtyScope scope) noexcept;
-    [[nodiscard]] bool isDirty() const noexcept { return m_dirty != DirtyScope::None; }
+    [[nodiscard]] bool isDirty() const noexcept;
 
     /// Copy the dirty sequences and swap in a new snapshot. No-op (returns
     /// false) when nothing is dirty. Also frees retired copies.
@@ -119,6 +119,7 @@ private:
     uint64_t        m_nextEditVersion{1};
 
     // Live sequence pointers the current snapshot was copied from, by index.
+    uint64_t m_publishedRevision{0};
     std::vector<const Timeline*> m_publishedFrom;
     // Hash of each published copy, computed on first verify (copies never
     // change, so one pass per copy). Parallel to the snapshot's sequences.

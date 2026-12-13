@@ -88,12 +88,12 @@ void AudioSync::runAutoSyncImpl()
         }
     };
     using Path = audiosync::AutoSyncResult::Path;
-    const auto result = audiosync::autoSyncClips(syncSource(), session().clips, options);
+    const auto result = audiosync::autoSyncClips(syncSource(), editSession().clips, options);
     if (result.path == Path::NothingToSync) return;
     if (result.path == Path::WordAligned) {
         if (session().script->isShotScript())
             m_displayedTakeId.clear();   // take ids were reassigned
-        session().syncDone = true;
+        editSession().syncDone = true;
         populateClipList();
         updateWorkflowState();
         if (m_syncStatus)
@@ -102,7 +102,7 @@ void AudioSync::runAutoSyncImpl()
         return;
     }
 
-    session().syncDone = true;
+    editSession().syncDone = true;
     populateClipList();
     updateWorkflowState();
     m_syncStatus->setText(
@@ -125,7 +125,7 @@ void AudioSync::createClipsFromTranscription()
 
 void AudioSync::createClipsFromAllTranscriptions()
 {
-    session().clips = audiosync::clipsFromTranscriptions(syncSource());
+    editSession().clips = audiosync::clipsFromTranscriptions(syncSource());
 }
 
 audiosync::SyncSource AudioSync::syncSource() const

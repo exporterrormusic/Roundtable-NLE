@@ -129,6 +129,7 @@ class SnapshotPublisher;
 class ShotPresetManager;
 class Texture;
 class Timeline;
+class RenderConfigProbe;
 class TitleClip;
 class TransitionRenderer;
 struct CachedFrame;
@@ -291,7 +292,8 @@ public:
     /// Isolated export services use their private converter and command pool;
     /// legacy live services retain the shared GpuContext path.
     std::shared_ptr<CachedFrame> tryBuild16fPassthrough(int64_t tick,
-                                                        uint32_t outW, uint32_t outH);
+                                                        uint32_t outW, uint32_t outH,
+                                                        bool preserveAlpha = true);
 
     /// Enqueue a prewarm request on the background thread.
     /// Returns immediately — the work runs asynchronously on m_prewarmThread.
@@ -414,7 +416,7 @@ public:
     /// the current playbackTier and config — used by the render bar to paint a
     /// pre-rendered ("green") span.  Cheap: hashes the config at `tick` and
     /// probes the cache without disturbing LRU order.
-    [[nodiscard]] bool isTickCached(int64_t tick) const;
+    [[nodiscard]] bool isTickCached(int64_t tick, RenderConfigProbe* probe = nullptr) const;
 
     /// Export write-through: store a finished EXPORT frame (full-res, CPU
     /// pixels already present) into the segment cache at the Full tier, keyed
@@ -671,6 +673,9 @@ private:
         bool measureRealtimeCost{false};
         bool nv12Output{false};   // export readback as NV12 (RenderOutputFormat)
         bool gpuSourceConvert{false};   // export decodes convert on the GPU
+        // Live playback and active scrubbing: optical flow analyses a smaller
+        // picture. The paused frame that follows uses the full network.
+        bool draftOpticalFlow{false};
     };
 
     /// Model graph and policy captured once for a render. Child sequence
@@ -696,7 +701,7 @@ private:
         const RenderExecutionPolicy& policy) const;
     /// Nested SequenceClip target for `context` (snapshot or project).
     [[nodiscard]] static Timeline* resolveSequence(
-        const RenderExecutionContext& context, size_t sequenceIndex);
+        const RenderExecutionContext& context, const SequenceClip& clip);
     /// Segment-cache config hash for `timeline` under `context`.
     [[nodiscard]] static uint64_t configHashFor(
         const RenderExecutionContext& context, const Timeline& timeline,

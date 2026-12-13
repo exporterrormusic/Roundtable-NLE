@@ -86,7 +86,7 @@ void rgba16fToBgra8(const std::vector<uint8_t>& rgba16f, uint32_t srcStride,
 } // namespace
 
 std::shared_ptr<CachedFrame> CompositeService::tryBuild16fPassthrough(
-    int64_t tick, uint32_t outW, uint32_t outH)
+    int64_t tick, uint32_t outW, uint32_t outH, bool preserveAlpha)
 {
     if (!m_timeline || !m_mediaPool) return nullptr;
 
@@ -107,13 +107,15 @@ std::shared_ptr<CachedFrame> CompositeService::tryBuild16fPassthrough(
         clip, /*playbackNonBlocking=*/false,
         /*forceFullResolution=*/true, skip);
     if (skip || handle == 0) return nullptr;
-    const VideoStreamInfo* info = m_mediaPool->getInfo(handle);
+    const auto info = m_mediaPool->getInfo(handle);
     if (!info) return nullptr;
 
     // ── 3. Source-level gates ───────────────────────────────────────────────
     if (info->bitDepth <= 8) return nullptr;                       // only >8-bit benefits
     if (!std::isfinite(info->fps) || info->fps <= 0.0) return nullptr;
-    if (info->hasAlpha && info->packedAlpha) return nullptr;       // packed-alpha needs the unpack path
+    // The native YUVA converter returns straight color. Dropping its alpha
+    // would expose hidden RGB instead of compositing against black.
+    if (info->hasAlpha && (info->packedAlpha || !preserveAlpha)) return nullptr;
     if (info->packedTiles > 0) return nullptr;                     // stacked-tile proxy unsupported here
     if (info->isVFR) return nullptr;                               // frame mapping assumes CFR
     if (info->rotation != 0) return nullptr;                       // passthrough packs the source frame
@@ -126,7 +128,7 @@ std::shared_ptr<CachedFrame> CompositeService::tryBuild16fPassthrough(
         return nullptr;                                            // 16F shaders hardcode BT.709-limited-SDR
 
     // ── 4. Source frame number (the ONE shared mapping authority) ───────────
-    const int64_t frameNum = mapTickToSourceFrame(*clip, tick, info).frame;
+    const int64_t frameNum = mapTickToSourceFrame(*clip, tick, info.get()).frame;
     if (frameNum < 0) return nullptr;
 
     // ── 5. Decode that source frame to native CPU planes ────────────────────
@@ -200,6 +202,7 @@ std::shared_ptr<CachedFrame> CompositeService::tryBuild16fPassthrough(
                 decoded.width, decoded.height, outW, outH, rgba16f);
             break;
         case HbdPlaneFormat::Yuva444p12:
+            if (!preserveAlpha) return nullptr;
             ok = conv->convertAndReadbackYuva444p12Scaled16F(
                 decoded.data[0], decoded.linesize[0],
                 decoded.data[1], decoded.linesize[1],

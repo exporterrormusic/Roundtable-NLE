@@ -39,25 +39,51 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <string>
+#include <utility>
 
 namespace rt {
 
 class Timeline;
 class Project;
 
-/// Resolves a nested SequenceClip's sequence index to its Timeline (nullptr
-/// when out of range). Lets render snapshots, which carry sequences but no
-/// Project, hash nested content the same way the live project does.
-using SequenceLookup = std::function<const Timeline*(size_t)>;
+class SequenceClip;
+
+/// Both the compositor and its cache key must resolve the same child.
+using SequenceLookup = std::function<const Timeline*(const SequenceClip&)>;
 
 enum RenderStateFlag : uint32_t {
     RenderStateNone           = 0,
     RenderStatePreserveAlpha  = 1u << 0,
 };
 
-/// 64-bit hash of the compositing configuration governing `tick`.  Pure
-/// (depends only on timeline/project state), so it is deterministic and unit-
-/// tested.  See the file header for what is / isn't covered.  Supply `project`
+/// The media watcher supplies the same UTF-8 path -> (size, write time)
+/// signatures it already obtains off-thread. Rendering never stats a path.
+using RenderSourceSignatures =
+    std::map<std::string, std::pair<std::uintmax_t, std::int64_t>>;
+void publishRenderSourceSignatures(RenderSourceSignatures signatures);
+void invalidateRenderSourceSignatures();
+
+/// Reuse the previous config until the next clip or transition boundary.
+/// Scope this object to ONE synchronous pass over an unchanged model, with
+/// no event pumping. It must not survive a model edit, undo or rebind.
+class RenderConfigProbe {
+public:
+    [[nodiscard]] uint64_t hashAt(const Timeline& timeline, int64_t tick,
+                                  const Project* project = nullptr);
+    [[nodiscard]] size_t evaluations() const noexcept { return m_evaluations; }
+
+private:
+    const Timeline* m_timeline{};
+    const Project* m_project{};
+    int64_t m_from{}, m_until{};
+    uint64_t m_hash{}, m_revision{};
+    size_t m_evaluations{};
+};
+
+/// 64-bit hash of the compositing configuration governing `tick`, including
+/// the published source revisions. Supply `project`
 /// so edits inside active NESTED sequences invalidate the parent's hash; pass
 /// nullptr (the default) for a flat timeline with no nested sequences.
 [[nodiscard]] uint64_t hashCompositeConfigAt(const Timeline& timeline, int64_t tick,

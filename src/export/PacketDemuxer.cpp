@@ -5,6 +5,7 @@
 #include "PacketDemuxer.h"
 
 #include <spdlog/spdlog.h>
+#include <limits>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -83,6 +84,7 @@ void PacketDemuxer::close()
     m_videoStream = -1;
     m_fps = 0.0;
     m_startPts = 0;
+    m_nextFrame = -1;
     m_path.clear();
     m_buffer.clear();
 }
@@ -94,6 +96,10 @@ bool PacketDemuxer::strictlyMatches(const AVCodecContext* target,
     if (!isOpen() || !m_codecContext || !target || fpsNum <= 0 || fpsDen <= 0)
         return false;
     const AVStream* st = m_fmtCtx->streams[m_videoStream];
+    if (av_packet_side_data_get(st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data,
+                                AV_PKT_DATA_DISPLAYMATRIX)) return false;
+    if (st->avg_frame_rate.num > 0 && st->r_frame_rate.num > 0 &&
+        av_cmp_q(st->avg_frame_rate, st->r_frame_rate) != 0) return false;
     const AVRational sourceRate = st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0
         ? st->avg_frame_rate : st->r_frame_rate;
     const AVRational targetRate{fpsNum, fpsDen};
@@ -122,48 +128,43 @@ bool PacketDemuxer::isOpen() const noexcept
 
 bool PacketDemuxer::readFrame(int64_t frameNumber, EncodedPacket& outPkt)
 {
-    if (!isOpen()) return false;
+    if (!isOpen() || !m_pkt || frameNumber < 0) return false;
 
     auto* st = m_fmtCtx->streams[m_videoStream];
 
-    // Convert frame number to timestamp in stream time_base
-    // target_seconds = frameNumber / fps
-    // target_pts = startPts + target_seconds / av_q2d(time_base)
-    double targetSeconds = static_cast<double>(frameNumber) / m_fps;
-    int64_t targetPts = m_startPts + static_cast<int64_t>(
-        targetSeconds / av_q2d(st->time_base));
+    const AVRational rate = st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0
+        ? st->avg_frame_rate : st->r_frame_rate;
+    if (rate.num <= 0 || rate.den <= 0 || st->time_base.num <= 0 || st->time_base.den <= 0)
+        return false;
+    const auto offset = av_rescale_q(frameNumber, av_inv_q(rate), st->time_base);
+    if (offset < 0 || m_startPts > std::numeric_limits<int64_t>::max() - offset) return false;
+    const int64_t targetPts = m_startPts + offset;
 
-    // Seek to the nearest keyframe at or before the target
-    int ret = av_seek_frame(m_fmtCtx, m_videoStream, targetPts,
-                            AVSEEK_FLAG_BACKWARD);
-    if (ret < 0) {
+    // Intra-frame runs are already in presentation order. Only seek on
+    // discontinuities, then require the exact requested presentation time.
+    const bool sequential = m_nextFrame == frameNumber;
+    m_nextFrame = -1;
+    if (!sequential && av_seek_frame(m_fmtCtx, m_videoStream, targetPts, AVSEEK_FLAG_BACKWARD) < 0) {
         spdlog::warn("PacketDemuxer: Seek failed for frame {} in '{}'",
                      frameNumber, m_path);
         return false;
     }
 
-    // Read packets until we find the video packet closest to our target PTS.
-    // After seeking to a keyframe, we need to skip forward to the exact frame.
     bool found = false;
     int maxAttempts = 500; // Safety limit
 
     while (maxAttempts-- > 0) {
         av_packet_unref(m_pkt);
-        ret = av_read_frame(m_fmtCtx, m_pkt);
+        const int ret = av_read_frame(m_fmtCtx, m_pkt);
         if (ret < 0) break; // EOF or error
 
         if (m_pkt->stream_index != m_videoStream)
             continue;
 
-        // Check if this packet's PTS matches our target (within 1 frame tolerance)
-        int64_t frameDurationPts = static_cast<int64_t>(
-            1.0 / (m_fps * av_q2d(st->time_base)));
-        if (frameDurationPts <= 0) frameDurationPts = 1;
-
-        if (m_pkt->pts >= targetPts - frameDurationPts / 2) {
-            found = true;
-            break;
-        }
+        if (m_pkt->pts == AV_NOPTS_VALUE || (m_pkt->flags & AV_PKT_FLAG_CORRUPT)) break;
+        if (m_pkt->pts < targetPts) continue;
+        found = m_pkt->pts == targetPts && m_pkt->data && m_pkt->size > 0;
+        break;
     }
 
     if (!found) {
@@ -182,6 +183,7 @@ bool PacketDemuxer::readFrame(int64_t frameNumber, EncodedPacket& outPkt)
     outPkt.duration = m_pkt->duration;
     outPkt.isKeyframe = (m_pkt->flags & AV_PKT_FLAG_KEY) != 0;
     outPkt.ownsData = false; // m_buffer owns it
+    if (frameNumber < std::numeric_limits<int64_t>::max()) m_nextFrame = frameNumber + 1;
 
     return true;
 }

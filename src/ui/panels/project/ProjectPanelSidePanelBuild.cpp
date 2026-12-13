@@ -90,7 +90,7 @@ void ProjectPanel::buildSidePanel()
             .arg(t.sizeXs)
             .arg(Theme::rgb(c.textPrimary));
     };
-    auto chipBtnStyle = [&](bool selected = false) -> QString {
+    auto chipBtnStyle = [&]() -> QString {
         return QStringLiteral(
             "QPushButton { background: %1; border: 1px solid %2;"
             "  color: %3; font-size: 18px; font-weight: 700;"
@@ -845,7 +845,13 @@ void ProjectPanel::buildSidePanel()
     browseRow->addWidget(browseBtn);
 
     // Delete button
-    auto* deleteBtn = new QPushButton("\U0001F5D1  Delete");
+    auto* deleteBtn = new QPushButton(tr("Move to Recovery"));
+    deleteBtn->setEnabled(false);
+    connect(m_openList, &QListWidget::currentItemChanged, this, [deleteBtn](QListWidgetItem* item) {
+        deleteBtn->setEnabled(item != nullptr);
+        deleteBtn->setText(item && item->data(Qt::UserRole + 3).toBool()
+                               ? tr("Remove from List") : tr("Move to Recovery"));
+    });
     deleteBtn->setMinimumHeight(44);
     deleteBtn->setCursor(Qt::PointingHandCursor);
     deleteBtn->setStyleSheet(QStringLiteral(
@@ -862,16 +868,10 @@ void ProjectPanel::buildSidePanel()
     connect(deleteBtn, &QPushButton::clicked, this, [this]() {
         auto* item = m_openList->currentItem();
         if (!item) return;
-        QString path = item->data(Qt::UserRole).toString();
+        const QString path = item->data(Qt::UserRole).toString();
         if (path.isEmpty()) return;
-        QFileInfo fi(path);
-        auto reply = QMessageBox::question(this, "Delete Project",
-            QString("Delete \"%1\"?\n\nThis cannot be undone.").arg(fi.fileName()),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (reply == QMessageBox::Yes) {
-            QFile::remove(path);
-            populateOpenList();
-        }
+        const auto name = item->data(Qt::UserRole + 1).toString();
+        emit deleteProject(name, path);
     });
     browseRow->addWidget(deleteBtn);
 

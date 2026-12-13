@@ -26,6 +26,7 @@
 #include "dialogs/SequenceDialog.h"
 #include "command/CommandStack.h"
 #include "command/LambdaCommand.h"
+#include "edit/EditSession.h"
 
 #include <QColorDialog>
 #include <QCoreApplication>
@@ -38,6 +39,10 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPointer>
+#include <QSignalBlocker>
+#include <QToolTip>
+#include <QTreeWidgetItemIterator>
 #include <QImage>
 #include <QProcess>
 #include <QProgressDialog>
@@ -138,9 +143,165 @@ void ProjectBin::editColorMatte(const std::filesystem::path& mattePath)
 //  Sequence creation
 // =============================================================================
 
+namespace {
+
+struct SequenceView {
+    size_t active;
+    std::vector<size_t> tabs;
+    Resolution resolution;
+    double fps;
+
+    explicit SequenceView(const Project& project)
+        : active(project.activeSequenceIndex()), tabs(project.openSequenceIndices()),
+          resolution(project.defaultSettings().resolution()), fps(project.defaultSettings().frameRate()) {}
+};
+
+bool editingTimeline(CommandStack* stack)
+{
+    return stack && stack->editSession() && stack->editSession()->isOpen();
+}
+
+} // namespace
+
+bool ProjectBin::changeSequence(size_t index, std::unique_ptr<Timeline> incoming,
+                                const std::string& description, bool open)
+{
+    auto* project = m_project;
+    if (!project || editingTimeline(m_commandStack)) return false;
+    const bool adding = static_cast<bool>(incoming);
+    if ((adding && index != project->sequenceCount()) ||
+        (!adding && !project->canRemoveSequence(index))) return false;
+
+    // Never destroy or reconstruct a timeline while another history entry
+    // or an observer can still refer to it. Deleting the sole sequence swaps
+    // it with one persistent replacement instead of leaving an empty project.
+    const bool replace = !adding && project->sequenceCount() == 1;
+    if (replace) {
+        incoming = std::make_unique<Timeline>();
+        incoming->setName(project->nextSequenceName());
+        incoming->setSettings(project->defaultSettings());
+        incoming->addVideoTrack("Video 1");
+        incoming->addAudioTrack("Audio 1");
+    }
+    const auto before = SequenceView(*project);
+    const auto originalId = adding ? 0 : project->sequence(index)->id();
+    const auto insertedId = incoming ? incoming->id() : 0;
+    auto after = std::make_shared<SequenceView>(before);
+    auto held = std::make_shared<std::unique_ptr<Timeline>>(std::move(incoming));
+    const auto apply = [bin = QPointer<ProjectBin>(this), project, index, adding,
+                        replace, open, originalId, insertedId, before, after, held](bool forward, bool first) {
+        if (!bin || bin->m_destroying.load(std::memory_order_acquire) || bin->m_project != project)
+            return false;
+        // An out-of-band change may have shifted a different object into
+        // this index. Never extract that object on a stale history replay.
+        if (replace || forward != adding) {
+            const auto* target = project->sequence(index);
+            if (!target || target->id() != (forward ? originalId : insertedId)) return false;
+        }
+        if (replace) {
+            // Insert first so extractSequence can always leave one live object.
+            if (project->sequenceCount() != 1 || !project->insertSequence(1, std::move(*held)))
+                return false;
+            *held = project->extractSequence(0);
+        } else if (forward == adding) {
+            if (!project->insertSequence(index, std::move(*held))) return false;
+        } else {
+            *held = project->extractSequence(index);
+            if (!*held) return false;
+        }
+
+        if (first) {
+            *after = SequenceView(*project);
+            if (open) {
+                after->active = index;
+                const auto& settings = project->sequence(index)->settings();
+                after->resolution = settings.resolution();
+                after->fps = settings.frameRate();
+            }
+            if (open || !adding)
+                after->tabs.push_back(after->active); // setOpenSequenceIndices removes duplicates
+        }
+        const auto& view = forward ? *after : before;
+        project->setActiveSequence(view.active);
+        project->setOpenSequenceIndices(view.tabs);
+        if (open) {
+            project->defaultSettings().setResolution(view.resolution);
+            project->defaultSettings().setFrameRate(view.fps);
+        }
+        // Direct UI connections rebind playback, export and timeline views
+        // before held can be released, even with no undo stack attached.
+        bin->refreshSequences();
+        emit bin->sequencesChanged();
+        if (bin && forward && open) emit bin->sequenceOpened(index);
+        return true;
+    };
+
+    // Insertion validates the copied sequence's nested targets. A rejected
+    // paste must leave both the undo history and its redo branch untouched.
+    if (!apply(true, true)) return false;
+    if (m_commandStack) {
+        m_commandStack->pushWithoutExecute(std::make_unique<LambdaCommand>(
+            description, [apply] { apply(true, false); }, [apply] { apply(false, false); }));
+    }
+    return true;
+}
+
+bool ProjectBin::deleteSequence(size_t index)
+{
+    if (!m_project || !m_project->sequence(index)) return false;
+    if (!m_project->canRemoveSequence(index)) {
+        QToolTip::showText(mapToGlobal(rect().center()),
+            tr("This sequence is in use. Remove its nested clips before deleting it."), this);
+        return false;
+    }
+    return changeSequence(index, nullptr, "Delete Sequence");
+}
+
+bool ProjectBin::renameSequence(size_t index, const QString& name)
+{
+    if (!m_project || editingTimeline(m_commandStack)) return false;
+    auto* sequence = m_project->sequence(index);
+    const auto newName = name.trimmed().toStdString();
+    if (!sequence || newName.empty() || sequence->name() == newName) return false;
+    const auto oldName = sequence->name();
+    const auto apply = [bin = QPointer<ProjectBin>(this), project = m_project, index,
+                        id = sequence->id()](const std::string& value) {
+        if (!bin || bin->m_destroying.load(std::memory_order_acquire) || bin->m_project != project) return;
+        auto* target = project->sequence(index);
+        if (!target || target->id() != id) return;
+        // Bin folder membership uses the sequence name. Update the key in
+        // place before observers rebuild the tree from the current folders.
+        if (bin->m_listViewFocused) {
+            for (auto& folder : bin->m_rootFolderState)
+                std::replace(folder.childKeys.begin(), folder.childKeys.end(), target->name(), value);
+        }
+        target->setName(value);
+        project->setModified(true);
+        {
+            const QSignalBlocker blocker(bin->m_listWidget);
+            for (QTreeWidgetItemIterator it(bin->m_listWidget); *it; ++it) {
+                if ((*it)->data(0, Qt::UserRole + 3).toBool() &&
+                    (*it)->data(0, Qt::UserRole + 4).toULongLong() == index) {
+                    (*it)->setText(0, QString::fromStdString(value));
+                    break;
+                }
+            }
+        }
+        if (!bin->m_listView) bin->syncIconView();
+        emit bin->sequencesChanged();
+    };
+    if (m_commandStack)
+        m_commandStack->execute(std::make_unique<LambdaCommand>("Rename Sequence",
+            [apply, newName] { apply(newName); }, [apply, oldName] { apply(oldName); }));
+    else
+        apply(newName);
+    return true;
+}
+
 void ProjectBin::createNewSequence()
 {
     // Show dialog FIRST — no project is created until user confirms
+    auto* projectAtOpen = m_project;
     SequenceDialog dlg(this);
     dlg.setWindowTitle(tr("New Sequence"));
 
@@ -155,7 +316,7 @@ void ProjectBin::createNewSequence()
         dlg.setSequenceName(QStringLiteral("Sequence 1"));
     }
 
-    if (dlg.exec() != QDialog::Accepted)
+    if (dlg.exec() != QDialog::Accepted || projectAtOpen != m_project)
         return;
 
     QString seqName = dlg.sequenceName();
@@ -178,45 +339,19 @@ void ProjectBin::createNewSequence()
         }
         emit projectCreated(newProj);
         if (!m_project) { delete newProj; return; }
-        // Bin already reflects the project — just signal the sequence
+        refreshSequences();
         emit sequencesChanged();
         emit sequenceOpened(0);
     } else {
-        // Existing project: add a new sequence with ITS OWN settings. Do NOT
-        // touch other sequences — they are independent (Premiere-style). The
-        // project default template is updated so the next New Sequence dialog
-        // remembers this choice.
-        m_project->defaultSettings().setResolution(w, h);
-        m_project->defaultSettings().setFrameRate(fps);
-        auto applyNewSeqSettings = [w, h, fps](Timeline* seq) {
-            if (seq) {
-                seq->settings().setResolution(w, h);
-                seq->settings().setFrameRate(fps);
-            }
-        };
-        if (m_commandStack) {
-            size_t newIdx = m_project->sequenceCount();
-            m_commandStack->execute(std::make_unique<LambdaCommand>(
-                "Add Sequence '" + name + "'",
-                [this, name, newIdx, applyNewSeqSettings]() {
-                    if (m_destroying.load(std::memory_order_acquire)) return;
-                    applyNewSeqSettings(m_project->addSequence(name));
-                    syncListView();
-                    emit sequencesChanged();
-                    emit sequenceOpened(newIdx);
-                },
-                [this, newIdx]() {
-                    if (m_destroying.load(std::memory_order_acquire)) return;
-                    m_project->removeSequence(newIdx);
-                    syncListView();
-                    emit sequencesChanged();
-                }));
-        } else {
-            applyNewSeqSettings(m_project->addSequence(name));
-            syncListView();
-            emit sequencesChanged();
-            emit sequenceOpened(m_project->sequenceCount() - 1);
-        }
+        auto sequence = std::make_unique<Timeline>();
+        sequence->setName(name.empty() ? m_project->nextSequenceName() : name);
+        sequence->setSettings(m_project->defaultSettings());
+        sequence->settings().setResolution(w, h);
+        sequence->settings().setFrameRate(fps);
+        sequence->addVideoTrack("Video 1");
+        sequence->addAudioTrack("Audio 1");
+        changeSequence(m_project->sequenceCount(), std::move(sequence),
+                       "Add Sequence '" + name + "'", true);
     }
 }
 
@@ -238,7 +373,7 @@ void ProjectBin::createSequenceFromMedia(const std::filesystem::path& filePath)
     if (m_pool) {
         uint64_t handle = m_pool->open(filePath);
         if (handle != 0) {
-            const auto* info = m_pool->getInfo(handle);
+            const auto info = m_pool->getInfo(handle);
             if (info) {
                 mediaW = info->width;
                 mediaH = info->height;
@@ -255,13 +390,6 @@ void ProjectBin::createSequenceFromMedia(const std::filesystem::path& filePath)
         mediaW = 1920;
         mediaH = 1080;
     }
-
-    // The NEW sequence matches the media (Premiere-style). Other sequences are
-    // untouched — settings are per-sequence. The new timeline's own settings
-    // are assigned on builtTimeline below; the project default template is
-    // updated so the next New Sequence dialog remembers this size.
-    m_project->defaultSettings().setResolution(mediaW, mediaH);
-    m_project->defaultSettings().setFrameRate(mediaFps);
 
     // Create a sequence named after the media file
     QString stem = QFileInfo(QString::fromStdString(pathToUtf8(filePath))).completeBaseName();
@@ -350,38 +478,8 @@ void ProjectBin::createSequenceFromMedia(const std::filesystem::path& filePath)
         aTrack->addClip(std::move(aClip));
     }
 
-    // Wrap in shared_ptr so we can move the unique_ptr through std::function captures
-    auto sharedTimeline = std::make_shared<std::unique_ptr<Timeline>>(
-        std::move(builtTimeline));
-
-    size_t newIdx = m_project->sequenceCount();
-
-    auto addSeqCmd = std::make_unique<LambdaCommand>(
-        "Add Sequence '" + seqName + "'",
-        [this, newIdx, sharedTimeline]() {
-            if (m_destroying.load(std::memory_order_acquire)) return;
-            m_project->insertSequence(newIdx, std::move(*sharedTimeline));
-            *sharedTimeline = nullptr;
-            syncListView();
-            emit sequencesChanged();
-            emit sequenceOpened(newIdx);
-        },
-        [this, newIdx, sharedTimeline]() {
-            if (m_destroying.load(std::memory_order_acquire)) return;
-            *sharedTimeline = m_project->extractSequence(newIdx);
-            syncListView();
-            emit sequencesChanged();
-        });
-
-    if (m_commandStack) {
-        m_commandStack->execute(std::move(addSeqCmd));
-    } else {
-        m_project->insertSequence(newIdx, std::move(*sharedTimeline));
-        *sharedTimeline = nullptr;
-        syncListView();
-        emit sequencesChanged();
-        emit sequenceOpened(newIdx);
-    }
+    changeSequence(m_project->sequenceCount(), std::move(builtTimeline),
+                   "Add Sequence '" + seqName + "'", true);
 }
 
 // -----------------------------------------------------------------------------

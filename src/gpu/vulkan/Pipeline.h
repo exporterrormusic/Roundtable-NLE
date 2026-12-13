@@ -65,6 +65,8 @@ struct ComputePipelineConfig
     VkPipelineLayout        layout{VK_NULL_HANDLE};
     std::vector<VkPushConstantRange>    pushConstants;
     std::vector<VkDescriptorSetLayout>  descriptorLayouts;
+    /// Optional specialization constants; must outlive the create call.
+    const VkSpecializationInfo* specialization{nullptr};
 };
 
 /// Pipeline manager — creates, caches, and destroys pipelines.

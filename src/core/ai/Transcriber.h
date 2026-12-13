@@ -200,6 +200,8 @@ public:
     [[nodiscard]] const std::string& lastError() const noexcept;
 
 private:
+    bool loadModelLocked(WhisperModelSize size, const TranscribeProgressFn& progress);
+
     /// Semantic split of a large segment based on punctuation/timing gaps.
     void semanticSplit(const TranscriptionSegment& input,
                        std::vector<TranscriptionSegment>& output) const;

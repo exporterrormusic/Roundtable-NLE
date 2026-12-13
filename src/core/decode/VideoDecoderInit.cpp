@@ -439,28 +439,32 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
 
     // Keyframe positions from the container index (MP4 stss, MKV cues),
     // already in memory after open.  MP4 index timestamps are decode times;
-    // a B-frame stream shows a keyframe up to video_delay frames later, so
-    // aim there (a seek then lands on the keyframe and decodes at most
-    // video_delay pictures).  Skipped where it can't help: VFR (frame
-    // numbers aren't times), intra-only (every frame is a keyframe).
+    // in a B-frame stream a keyframe is shown later than that, by
+    // keyframeShowDelay().  Skipped where it can't help: VFR (frame numbers
+    // aren't times), intra-only (every frame is a keyframe).
     m_info.keyframes.reset();
     if (!m_info.isVFR && m_info.fps > 0.0) {
         const int entries = avformat_index_get_entries_count(vs);
         std::vector<int64_t> keyFrames;
         keyFrames.reserve(static_cast<size_t>(std::max(0, entries / 8)));
         const double tb = av_q2d(vs->time_base);
-        const int64_t delay = std::max(0, codecpar->video_delay);
         for (int i = 0; i < entries; ++i) {
             const AVIndexEntry* e = avformat_index_get_entry(vs, i);
             if (!e || !(e->flags & AVINDEX_KEYFRAME) ||
                 e->timestamp == AV_NOPTS_VALUE)
                 continue;
             const int64_t frame = std::llround(
-                static_cast<double>(e->timestamp) * tb * m_info.fps) + delay;
-            if (frame >= 0) keyFrames.push_back(frame);
+                static_cast<double>(e->timestamp) * tb * m_info.fps);
+            keyFrames.push_back(frame);
         }
         if (keyFrames.size() >= 2 &&
             keyFrames.size() * 2 < static_cast<size_t>(std::max(1, entries))) {
+            const int64_t delay = keyframeShowDelay();
+            const int64_t firstDelay =
+                std::min<int64_t>(delay, std::max(0, codecpar->video_delay));
+            for (size_t i = 0; i < keyFrames.size(); ++i)
+                keyFrames[i] = std::max<int64_t>(
+                    0, keyFrames[i] + (i == 0 ? firstDelay : delay));
             m_info.keyframes = std::make_shared<const KeyframeIndex>(
                 KeyframeIndex::fromFrames(std::move(keyFrames)));
         }
@@ -900,6 +904,51 @@ bool VideoDecoder::initHardwareDecoder(int deviceTypeInt)
     spdlog::info("VideoDecoder: hardware decoder initialized ({})",
                  av_hwdevice_get_type_name(deviceType));
     return true;
+}
+
+int64_t VideoDecoder::keyframeShowDelay()
+{
+    AVStream* vs = m_fmtCtx->streams[m_info.videoStreamIndex];
+    const int64_t reorder = std::max(0, vs->codecpar->video_delay);
+    if (reorder == 0) return 0;
+
+    // Open GOP: pictures shown before a keyframe are stored after it, which
+    // delays it further than video_delay. Only the packet says how far, and
+    // it can vary, so read the first few and take the longest. (Not the very
+    // first: nothing is shown before it.)
+    constexpr size_t kProbes = 4;
+    std::vector<int64_t> stamps;   // copied: seeking may grow the index
+    const int entries = avformat_index_get_entries_count(vs);
+    for (int i = 0; i < entries && stamps.size() <= kProbes; ++i) {
+        const AVIndexEntry* e = avformat_index_get_entry(vs, i);
+        if (e && (e->flags & AVINDEX_KEYFRAME) && e->timestamp != AV_NOPTS_VALUE)
+            stamps.push_back(e->timestamp);
+    }
+
+    int64_t delay = -1;
+    const double perFrame = 1.0 / (m_info.fps * av_q2d(vs->time_base));
+    for (size_t k = 1; k < stamps.size(); ++k) {
+        // MP4 seeks by a time shifted by the reorder delay; without it the
+        // seek lands one keyframe early. Half a frame covers rounding.
+        const int64_t target = stamps[k] + std::llround((reorder + 0.5) * perFrame);
+        if (av_seek_frame(m_fmtCtx, m_info.videoStreamIndex, target,
+                          AVSEEK_FLAG_BACKWARD) < 0)
+            break;
+        for (int packets = 0; packets < 64; ++packets) {
+            if (av_read_frame(m_fmtCtx, m_packet) < 0) break;
+            const bool video = m_packet->stream_index == m_info.videoStreamIndex;
+            if (video && (m_packet->flags & AV_PKT_FLAG_KEY) &&
+                m_packet->pts != AV_NOPTS_VALUE) {
+                const int64_t shown = std::llround(
+                    static_cast<double>(m_packet->pts - stamps[k]) / perFrame);
+                if (shown >= 0 && shown <= 16) delay = std::max(delay, shown);
+            }
+            av_packet_unref(m_packet);
+            if (video) break;
+        }
+    }
+    av_seek_frame(m_fmtCtx, m_info.videoStreamIndex, 0, AVSEEK_FLAG_BACKWARD);
+    return delay >= 0 ? delay : reorder;
 }
 
 bool VideoDecoder::hardwareDecodesFirstPicture()

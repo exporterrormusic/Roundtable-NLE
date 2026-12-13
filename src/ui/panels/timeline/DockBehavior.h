@@ -33,6 +33,7 @@ class DockTabBarWatcher : public QObject
 public:
     explicit DockTabBarWatcher(QMainWindow* host, QObject* parent = nullptr);
     void setWorkspace(rt::TimelineWorkspace* ws);
+    void watchColumns(QSplitter* splitter);
     void setDragFilter(QObject* df);
     void watchTabBar(QTabBar* tabBar);
 
@@ -40,6 +41,8 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+    void scheduleScan();
+    void scanHosts();
     void forceSettings(QTabBar* tabBar);
     void setupTabBar(QTabBar* tabBar);
     void showTabContextMenu(QTabBar* tabBar, int tabIdx, const QPoint& globalPos);
@@ -50,10 +53,13 @@ private:
     QList<QDockWidget*> registeredDocks() const;
     void refreshTabBarState(QTabBar* tabBar);
 
-    QMainWindow*              m_host{nullptr};
-    rt::TimelineWorkspace*    m_workspace{nullptr};
-    QObject*                  m_dragFilter{nullptr};
+    QPointer<QMainWindow>      m_host;
+    QPointer<QSplitter>        m_splitter;
+    QPointer<QObject>          m_dragFilter;
+    QList<QPointer<QDockWidget>> m_docks;
+    QList<QPointer<QTabBar>>   m_bars;
     QPointer<QDockWidget>      m_activeDock;
+    bool                      m_scanPending{false};
     bool                      m_configuring{false};
 };
 
@@ -67,21 +73,21 @@ class DockTabDragFilter : public QObject
     Q_OBJECT
 public:
     explicit DockTabDragFilter(QMainWindow* dockHost, QObject* parent = nullptr);
-    void setEdgeDragWatcher(DockEdgeDragWatcher* watcher) { m_edgeWatcher = watcher; }
+    void setEdgeDragWatcher(DockEdgeDragWatcher* watcher);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     QDockWidget* dockForTabIndex(QTabBar* tabBar, int index) const;
-    void notifyEdgeWatcher(QDockWidget* dock);
+    void clearPress();
 
     QMainWindow*          m_dockHost{nullptr};
-    DockEdgeDragWatcher*  m_edgeWatcher{nullptr};
-    int                   m_pressedTab{-1};
+    QPointer<DockEdgeDragWatcher> m_edgeWatcher;
+    QPointer<QTabBar>     m_pressedBar;
+    QPointer<QDockWidget> m_pressedDock;
     QPoint                m_pressPos;
     bool                  m_dragging{false};
-    bool                  m_detached{false};
 };
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -116,6 +122,7 @@ protected:
 
 private:
     QPointer<QWidget> m_anchor;
+    QRect m_lastBounds;
     bool m_isTab{false};
 };
 
@@ -129,6 +136,7 @@ public:
     EdgeColumnGuard(QMainWindow* edgeCol, QMainWindow* host);
     static EdgeColumnGuard* forColumn(QMainWindow* edgeCol);
     void watchDock(QDockWidget* dock);
+    void cancelPending();
 
 private:
     void onDockFloated(QPointer<QDockWidget> dock);
@@ -149,39 +157,44 @@ public:
     explicit DockEdgeDragWatcher(QMainWindow* host, QSplitter* edgeSplitter,
                                  QObject* parent = nullptr);
     void beginExternalDrag(QDockWidget* dock);
+    void cancelTracking();
+
+signals:
+    void trackingCancelled();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+    friend struct DockDragTestAccess;
     enum class Edge { None, Left, Right };
     enum class DropMode
-        { None, NewColumn, TabWith, SplitAbove, SplitBelow, SplitLeft, SplitRight };
+        { None, NewColumn, EmptyColumn, TabWith, SplitAbove, SplitBelow, SplitLeft, SplitRight };
 
-    void commitEdgeDrop();
-    void commitInnerDrop();
+    void finishDrag(QPoint globalPos);
+    void commitDrop();
+    void commitEdgeDrop(QDockWidget* dock, QDockWidget* target, DropMode mode,
+                        bool isLeft, int previewWidth);
+    void commitInnerDrop(QDockWidget* dock, QDockWidget* target, DropMode mode);
     void poll();
-    QDockWidget* findDraggedDock() const;
     QMainWindow* findEdgeColumn(bool isLeft) const;
-    QRect computeColumnDropZone(QMainWindow* edgeCol, bool isLeft);
-    void updateEdgeHighlight();
-    void clearInner();
-    void updateInnerHighlight();
-    void setEdge(Edge edge, QRect zone = QRect());
+    QRect computeColumnDropZone(QMainWindow* edgeCol, QPoint globalPos);
+    QRect computeInnerDropZone(QPoint globalPos);
+    void updateEdgeHighlight(QPoint globalPos);
     void endTracking();
 
-    QMainWindow*                m_host;
+    QPointer<QMainWindow>      m_host;
     QSplitter*                  m_splitter;
     DockEdgeOverlay*            m_overlay;
     QTimer*                     m_pollTimer;
     QPointer<QDockWidget>       m_draggedDock;
-    QPointer<QDockWidget>       m_pressTargetDock;
     Edge                        m_activeEdge{Edge::None};
     DropMode                    m_dropMode{DropMode::None};
     QPointer<QDockWidget>       m_dropTarget;
-    QPointer<QDockWidget>       m_innerTarget;
-    DropMode                    m_innerMode{DropMode::None};
+    Qt::DockWidgetAreas         m_allowedAreas{Qt::AllDockWidgetAreas};
+    quint64                     m_generation{0};
     bool                        m_dragConfirmed{false};
+    bool                        m_externalDrag{false};
     bool                        m_committing{false};
     QPoint                      m_initialCursorPos;
     QPoint                      m_dragOffset;

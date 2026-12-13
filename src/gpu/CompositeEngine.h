@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -296,6 +297,15 @@ private:
     std::function<std::shared_ptr<rt::EffectProcessor>(uint32_t, uint32_t)>
         m_effectProcessorResolver;
 
+    // Flatten an Echo clip to one picture for a transition. Created on first
+    // use. Each compositor's output ring serves two groups (both sides of one
+    // transition) in every frame that can be in flight; more groups in one
+    // frame use the next compositor.
+    static constexpr size_t kEchoGroupsPerCompositor = 2;
+    std::vector<std::unique_ptr<rt::Compositor>> m_echoCompositors;
+    rt::CommandPool* m_renderPool{nullptr};
+    VkQueue m_renderQueue{VK_NULL_HANDLE};
+
     std::unique_ptr<rt::TemporalInterpolator> m_temporalInterpolator;
 
     // Cache coordinator (optional — for dynamic budgets + VRAM pressure)
@@ -349,6 +359,10 @@ private:
     void buildCompositeGraph(FrameRecording& frame);
     void prepareCompositorLayers(FrameRecording& frame);
     void uploadLayerMasks(FrameRecording& frame);
+    /// The finished picture of layer `index`'s clip before its transition:
+    /// the layer itself, or an echo group flattened into one layer.
+    [[nodiscard]] std::optional<rt::CompositorLayer> clipPicture(
+        FrameRecording& frame, size_t index);
     void recordPasses(FrameRecording& frame);
     void recordUploadPass(FrameRecording& frame, uint32_t passIdx);
     void recordEffectPass(FrameRecording& frame, uint32_t passIdx);

@@ -50,6 +50,7 @@
 #endif
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -114,12 +115,12 @@ CompositeService::RenderExecutionContext CompositeService::makeLiveContext(
 }
 
 Timeline* CompositeService::resolveSequence(const RenderExecutionContext& context,
-                                            size_t sequenceIndex)
+                                            const SequenceClip& clip)
 {
     if (context.sequenceSnapshot)
-        return const_cast<Timeline*>(context.sequenceSnapshot->sequenceAt(sequenceIndex));
-    if (context.project && sequenceIndex < context.project->sequenceCount())
-        return context.project->sequence(sequenceIndex);
+        return const_cast<Timeline*>(context.sequenceSnapshot->resolveNested(clip));
+    if (auto* project = context.project)
+        return project->sequence(project->resolveSequenceIndex(clip));
     return nullptr;
 }
 
@@ -128,8 +129,8 @@ uint64_t CompositeService::configHashFor(const RenderExecutionContext& context,
                                          uint32_t renderFlags)
 {
     if (context.sequenceSnapshot) {
-        const SequenceLookup lookup = [&context](size_t index) -> const Timeline* {
-            return context.sequenceSnapshot->sequenceAt(index);
+        const SequenceLookup lookup = [&context](const SequenceClip& clip) -> const Timeline* {
+            return context.sequenceSnapshot->resolveNested(clip);
         };
         return hashCompositeConfigAt(timeline, tick, lookup, renderFlags);
     }
@@ -184,6 +185,9 @@ RenderResult CompositeService::renderFrame(
         request.outputFormat == RenderOutputFormat::Nv12 &&
             request.forceFullResolution && !request.preserveAlpha,
         request.gpuSourceConvert && request.forceFullResolution,
+        request.isRealtimePlaybackPass() ||
+            (request.type == RenderRequestType::Scrub &&
+             !request.forceFullResolution),
     });
     context.outcome = &executionOutcome;
     context.diagnostics = &result.diagnostics;
@@ -221,22 +225,30 @@ RenderResult CompositeService::renderFrame(
         // Nested sequences resolve through the snapshot's own sequences when
         // it has no Project (resolveSequence / configHashFor).
         context.sequenceSnapshot = request.snapshot->project ? nullptr : request.snapshot;
-    } else if (request.targetSequenceIndex && context.sequenceSnapshot) {
-        context.timeline = resolveSequence(context, *request.targetSequenceIndex);
+    } else if (request.targetSequenceIndex) {
+        const auto index = *request.targetSequenceIndex;
+        if (context.sequenceSnapshot) {
+            const auto& snapshot = *context.sequenceSnapshot;
+            const auto* target = snapshot.sequenceAt(index);
+            if (request.targetSequenceId && (!target || target->id() != request.targetSequenceId)) {
+                target = nullptr;
+                for (const auto& seq : snapshot.sequences) {
+                    if (seq && seq->id() == request.targetSequenceId) {
+                        target = seq.get();
+                        break;
+                    }
+                }
+            }
+            context.timeline = const_cast<Timeline*>(target);
+        } else {
+            context.timeline = m_project ? m_project->sequence(index) : nullptr;
+            if (context.timeline && request.targetSequenceId &&
+                context.timeline->id() != request.targetSequenceId)
+                context.timeline = nullptr;
+        }
         if (!context.timeline)
             return fail(RenderResultStatus::Failed,
                         "render request selected an unavailable sequence");
-    } else if (request.targetSequenceIndex) {
-        if (!m_project || *request.targetSequenceIndex >= m_project->sequenceCount()) {
-            spdlog::error("CompositeService: live sequence target {} is invalid",
-                          *request.targetSequenceIndex);
-            return fail(RenderResultStatus::Failed,
-                        "render request selected an invalid live sequence");
-        }
-        context.timeline = m_project->sequence(*request.targetSequenceIndex);
-        if (!context.timeline)
-            return fail(RenderResultStatus::Failed,
-                        "render request selected an unavailable live sequence");
     }
 
     if (!context.timeline)
@@ -489,6 +501,14 @@ std::shared_ptr<CachedFrame> CompositeService::renderTitleClip(
 
 
 namespace {
+bool canCachePixels(const CachedFrame& frame)
+{
+    if (frame.provisionalSource || !frame.width || !frame.height) return false;
+    const uint64_t row = uint64_t(frame.width) * 4;
+    const uint64_t stride = frame.stride ? frame.stride : row;
+    return stride >= row && stride <= frame.pixels.size() / frame.height;
+}
+
 // Clean CPU-only snapshot of a composite output frame.  compositeFrame returns
 // the SHARED last good composite which the next tick reuses, so the cache must
 // own an independent copy (the same aliasing the nested-sequence builder guards
@@ -515,7 +535,7 @@ void CompositeService::cacheExportFrame(
     int64_t tick, const std::shared_ptr<CachedFrame>& frame)
 {
     if (!frame || !m_segmentRenderCache || !m_timeline) return;
-    if (frame->pixels.empty()) return;   // caller hands us pixel-ready frames
+    if (!canCachePixels(*frame) || m_hold.isHeldFromAnotherTick(frame, tick)) return;
 
     // Export is always full-resolution → key at the Full tier (what the
     // export consult and full-res playback look up).
@@ -551,7 +571,7 @@ float CompositeService::measuredFrameCostMs(int64_t tick) const
     return it != m_frameCostMs.end() ? it->second : -1.0f;
 }
 
-bool CompositeService::isTickCached(int64_t tick) const
+bool CompositeService::isTickCached(int64_t tick, RenderConfigProbe* probe) const
 {
     if (!m_segmentRenderCache || !m_timeline) return false;
     // "Render In to Out" pre-renders at Full (it serves export + full-res
@@ -566,7 +586,9 @@ bool CompositeService::isTickCached(int64_t tick) const
     const bool tierCandidate = tier != ResolutionTier::Full
                             && m_segmentRenderCache->hasCandidate(tick, tier);
     if (!fullCandidate && !tierCandidate) return false;
-    const uint64_t cfgHash = boundConfigHash(tick, RenderStateNone);
+    const uint64_t cfgHash = probe && !m_boundSnapshot
+        ? probe->hashAt(*m_timeline, tick, m_project)
+        : boundConfigHash(tick, RenderStateNone);
     return (fullCandidate && m_segmentRenderCache->hasFresh(tick, ResolutionTier::Full, cfgHash))
         || (tierCandidate && m_segmentRenderCache->hasFresh(tick, tier, cfgHash));
 }
@@ -586,52 +608,53 @@ int CompositeService::renderRangeToCache(
     // sequence fps.  Render exactly the frame-aligned ticks the playback
     // clock would land on (see RenderQueue's frame->tick mapping), so the
     // 2c-read consult later keys identically.
+    // Pin the same published model for both the cache keys and the render.
+    // A progress callback may pump events that replace the live project.
+    auto rangeContext = makeLiveContext({
+        /*preferGpuOutput=*/false, forceFullResolution,
+        /*preserveAlpha=*/false, /*measureRealtimeCost=*/false,
+    });
+    if (!rangeContext.timeline) return 0;
     const RationalFrameRate fps = canonicalFrameRate(
-        m_timeline->settings().frameRate());
-    const double ticksPerFrame = static_cast<double>(kTicksPerSecond)
-                               * fps.denominator / fps.numerator;
+        rangeContext.timeline->settings().frameRate());
 
     // Frame indices whose tick falls within [fromTick, toTick] (inclusive).
-    const int64_t firstFrame = static_cast<int64_t>(
-        std::ceil(static_cast<double>(fromTick) / ticksPerFrame));
-    const int64_t lastFrame = static_cast<int64_t>(
-        std::floor(static_cast<double>(toTick) / ticksPerFrame));
+    const int64_t firstFrame = firstFrameAtOrAfter(fromTick, fps);
+    const int64_t lastFrame = tickToFrameIndex(toTick, fps);
     if (lastFrame < firstFrame) return 0;
+    if (uint64_t(lastFrame) - uint64_t(firstFrame) >= uint64_t(INT_MAX)) return 0;
 
     const ResolutionTier tier = forceFullResolution
         ? ResolutionTier::Full : playbackTier();
     const int            total = static_cast<int>(lastFrame - firstFrame + 1);
 
-    // Force CPU readback so the composited pixels are materialised before we
-    // snapshot them — GPU display mode leaves CachedFrame::pixels empty (the
-    // same convention as the thumbnail grab in ProjectControllerMisc).
-    const RenderExecutionContext rangeContext{
-        m_timeline,
-        m_project,
-        {
-            /*preferGpuOutput=*/false,
-            forceFullResolution,
-            /*preserveAlpha=*/false,
-            /*measureRealtimeCost=*/false,
-        },
-    };
-
     int rendered  = 0;
     int processed = 0;
-    for (int64_t f = firstFrame; f <= lastFrame; ++f) {
-        if (shouldCancel && shouldCancel()) break;
+    while (processed < total) {
+        if (shouldCancel && shouldCancel()) return rendered;
 
-        const int64_t tick = frameIndexToTick(f, fps);
-        const uint64_t cfgHash = hashCompositeConfigAt(*m_timeline, tick, m_project);
+        const int64_t tick = frameIndexToTick(firstFrame + processed, fps);
+        const uint64_t cfgHash = configHashFor(
+            rangeContext, *rangeContext.timeline, tick, RenderStateNone);
 
         // Skip frames already cached under the current config (idempotent /
         // resumable — re-running over an unchanged range is nearly free).
         if (!m_segmentRenderCache->hasFresh(tick, tier, cfgHash)) {
+            RenderExecutionOutcome outcome;
+            rangeContext.outcome = &outcome;
+            auto exceptionStatus = RenderResultStatus::Pending;
             auto frame = compositeFrameImpl(
                 tick, outW, outH, /*scrubMode=*/true,
                 /*isNestedRecursion=*/false, /*stillMode=*/false,
-                tier, rangeContext);
-            if (frame && frame->ensurePixels() && !frame->pixels.empty()) {
+                tier, rangeContext, &exceptionStatus);
+            rangeContext.outcome = nullptr;
+            if (exceptionStatus != RenderResultStatus::Failed &&
+                outcome.status != RenderResultStatus::Failed &&
+                outcome.status != RenderResultStatus::MissingMedia &&
+                !outcome.provisional && frame && !frame->provisionalSource &&
+                frame->width == outW && frame->height == outH &&
+                !m_hold.isHeldFromAnotherTick(frame, tick) &&
+                frame->ensurePixels() && canCachePixels(*frame)) {
                 m_segmentRenderCache->put(tick, tier, cfgHash,
                                           snapshotForCache(*frame, tier));
                 ++rendered;
@@ -642,10 +665,9 @@ int CompositeService::renderRangeToCache(
         if (onProgress) onProgress(processed, total);
     }
 
-    spdlog::debug("renderRangeToCache: [{}, {}] tier={} -> {} of {} frames "
-                  "rendered ({} MB cached)",
-                  fromTick, toTick, static_cast<int>(tier), rendered, total,
-                  m_segmentRenderCache->sizeBytes() / (1024 * 1024));
+    // No member access after the final callback. It may have torn down the UI.
+    spdlog::debug("renderRangeToCache: [{}, {}] tier={} -> {} of {} frames rendered",
+                  fromTick, toTick, static_cast<int>(tier), rendered, total);
     return rendered;
 }
 

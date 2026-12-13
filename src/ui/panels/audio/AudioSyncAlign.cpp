@@ -11,7 +11,7 @@ namespace rt {
 bool AudioSync::alignClipsToScript()
 {
     const bool aligned = audiosync::alignClipsToScript(
-        syncSource(), session().clips, m_syncFrontPaddingSec, m_syncEndPaddingSec);
+        syncSource(), editSession().clips, m_syncFrontPaddingSec, m_syncEndPaddingSec);
     if (aligned && session().script && session().script->isShotScript())
         m_displayedTakeId.clear();   // take ids were reassigned
     return aligned;
@@ -20,7 +20,7 @@ bool AudioSync::alignClipsToScript()
 bool AudioSync::alignShotTakes()
 {
     const bool aligned = audiosync::alignShotTakes(
-        syncSource(), session().clips, m_syncFrontPaddingSec, m_syncEndPaddingSec);
+        syncSource(), editSession().clips, m_syncFrontPaddingSec, m_syncEndPaddingSec);
     if (aligned)
         m_displayedTakeId.clear();   // take ids were reassigned
     return aligned;

@@ -70,7 +70,7 @@ struct AnimCacheEntry
     uint64_t              fileSizeBytes{0};
     MediaHandle           mediaHandle{0};   ///< Handle in MediaPool (0 = not opened)
 
-    // Staleness tracking
+    // Render generation time used to detect subsequent input changes.
     std::filesystem::file_time_type skelModTime{};
 };
 
@@ -338,6 +338,7 @@ private:
 
     // Inventory: key → entry
     mutable std::mutex m_mutex;
+    uint64_t m_inventoryRevision{0};
     std::unordered_map<std::string, AnimCacheEntry> m_entries;
 
     // In-progress / queued renders — concurrent worker thread pool

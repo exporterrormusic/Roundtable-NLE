@@ -46,14 +46,24 @@ struct ExportFileValidation
 
 using ExportValidationProgressFn = std::function<void(int64_t, int64_t)>;
 
+struct ExportAudioExpectation
+{
+    int64_t  frames{0};  ///< zero disables audio validation
+    uint32_t rate{0};
+    uint16_t channels{0};
+};
+
 /// Open and fully decode a staged export.  The decoded picture count,
 /// dimensions, and presentation timestamp of every frame must exactly match
-/// the requested constant-frame-rate timeline.
+/// the requested constant-frame-rate timeline. Set expectedFrames to zero
+/// with a positive audio frame count to validate an audio-only export.
 [[nodiscard]] ExportFileValidation validateExportFile(
     const std::filesystem::path& path, int64_t expectedFrames,
     uint32_t expectedWidth, uint32_t expectedHeight,
     int fpsNum, int fpsDen,
-    const ExportValidationProgressFn& progress = nullptr);
+    const ExportValidationProgressFn& progress = nullptr,
+    ExportAudioExpectation audio = {},
+    const std::function<bool()>& cancelled = {});
 
 size_t cleanupAbandonedStagedExports(
     const std::filesystem::path& directory,

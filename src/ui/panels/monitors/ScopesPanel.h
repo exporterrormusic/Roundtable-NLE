@@ -24,6 +24,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -33,6 +34,8 @@
 class QResizeEvent;
 
 namespace rt {
+
+struct CachedFrame;
 
 class ScopesPanel : public QWidget
 {
@@ -54,6 +57,9 @@ public:
     /// Throttled internally: calls arriving faster than ~15fps are skipped.
     void feedFrame(const uint8_t* pixels, int width, int height);
 
+    /// GUI-thread display path: reserve analysis time before a GPU readback.
+    void feedDisplayedFrame(const std::shared_ptr<CachedFrame>& frame);
+
     /// Set the scope display mode.
     void setScopeMode(ScopeMode mode);
     [[nodiscard]] ScopeMode scopeMode() const noexcept { return m_mode; }
@@ -72,6 +78,10 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 
 private:
+    quint64 reserveFeed();
+    void submitFeed(quint64 ticket, const uint8_t* pixels, int width, int height, size_t stride);
+    quint64 m_feedTicket{0};
+
     // ── Worker thread (all heavy work runs here, never on UI thread) ────
     void startWorker();
     void stopWorker();

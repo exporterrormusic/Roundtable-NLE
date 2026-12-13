@@ -151,21 +151,99 @@ std::wstring quoteWindowsArg(const std::wstring& value)
 #endif
 #endif
 
-bool downloadFile(const std::string& url, const std::string& destination,
-                  std::string& error)
-{
+struct Activity {
+    std::atomic<bool>& flag;
+    explicit Activity(std::atomic<bool>& active) : flag(active) { flag.store(true); }
+    ~Activity() { flag.store(false); }
+};
+
 #ifdef _WIN32
-    std::wstring wurl(url.begin(), url.end());
-    std::wstring wdest(destination.begin(), destination.end());
-    const HRESULT hr = URLDownloadToFileW(nullptr, wurl.c_str(), wdest.c_str(), 0, nullptr);
-    if (hr == S_OK)
-        return true;
-    error = "Download failed (HRESULT: " + std::to_string(hr) + ")";
-#else
-    error = "Auto-download is only supported on Windows. Please download: " + url;
+// URLDownloadToFileW is synchronous. The binding releases its callback
+// before returning, so this object can share the caller's stack lifetime.
+struct DownloadProgress final : IBindStatusCallback
+{
+    explicit DownloadProgress(const std::atomic<bool>& cancelled) : cancel(cancelled) {}
+    const std::atomic<bool>& cancel;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(IBindStatusCallback)) return E_NOINTERFACE;
+        *out = static_cast<IBindStatusCallback*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE OnStartBinding(DWORD, IBinding*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetPriority(LONG*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE OnLowResource(DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnProgress(ULONG, ULONG, ULONG, LPCWSTR) override
+    {
+        return cancel.load() ? E_ABORT : S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnStopBinding(HRESULT, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetBindInfo(DWORD*, BINDINFO*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE OnDataAvailable(DWORD, DWORD, FORMATETC*, STGMEDIUM*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnObjectAvailable(REFIID, IUnknown*) override { return S_OK; }
+};
 #endif
-    return false;
-}
+
+// Hold the download lock until the native loader accepts the staged data.
+// Other panels can then reuse the complete file without another download.
+struct ModelDownload
+{
+    std::filesystem::path staging;
+    std::unique_lock<std::timed_mutex> lock;
+
+    ~ModelDownload()
+    {
+        std::error_code ec;
+        if (!staging.empty()) std::filesystem::remove(staging, ec);
+    }
+
+    bool fetch(const std::string& url, const std::filesystem::path& destination,
+               std::atomic<bool>& cancelled, std::string& error)
+    {
+#ifdef _WIN32
+        static std::timed_mutex whisper, vad;
+        lock = std::unique_lock(destination.filename() == kVadModelFileName ? vad : whisper, std::defer_lock);
+        while (!cancelled.load()) {
+            if (lock.try_lock_for(std::chrono::milliseconds(100))) break;
+        }
+        if (cancelled.load()) { error = "Download cancelled"; return false; }
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(destination, ec)) return true;
+        std::filesystem::create_directories(destination.parent_path(), ec);
+        if (ec) { error = "Cannot create model directory: " + ec.message(); return false; }
+        staging = destination;
+        staging += L"." + std::to_wstring(GetCurrentProcessId()) + L".partial";
+        std::filesystem::remove(staging, ec);
+        if (ec) { error = "Cannot stage model download: " + ec.message(); return false; }
+        const std::wstring source(url.begin(), url.end());
+        DownloadProgress progress(cancelled);
+        const HRESULT hr = URLDownloadToFileW(nullptr, source.c_str(), staging.c_str(), 0, &progress);
+        if (cancelled.load()) { error = "Download cancelled"; return false; }
+        if (hr == S_OK && std::filesystem::is_regular_file(staging, ec)
+            && std::filesystem::file_size(staging, ec) > 0 && !ec) return true;
+        error = "Download failed (HRESULT: " + std::to_string(hr) + ")";
+#else
+        error = "Auto-download is only supported on Windows. Please download: " + url;
+#endif
+        return false;
+    }
+
+    bool commit(const std::filesystem::path& destination)
+    {
+        if (staging.empty()) return true;
+        std::error_code ec;
+        std::filesystem::rename(staging, destination, ec);
+        if (ec) return false;
+        staging.clear();
+        return true;
+    }
+};
 
 } // namespace
 
@@ -229,10 +307,12 @@ struct Transcriber::Impl
     HANDLE crisperProcess{nullptr};
     HANDLE crisperStdin{nullptr};
     HANDLE crisperStdout{nullptr};
+    std::mutex processMutex;
     std::string crisperReadBuffer;
 
     void stopCrisper()
     {
+        loaded.store(false);
         if (crisperStdin) {
             CloseHandle(crisperStdin);
             crisperStdin = nullptr;
@@ -240,6 +320,7 @@ struct Transcriber::Impl
         if (crisperProcess) {
             if (WaitForSingleObject(crisperProcess, 500) == WAIT_TIMEOUT)
                 TerminateProcess(crisperProcess, 1);
+            std::lock_guard lock(processMutex);
             CloseHandle(crisperProcess);
             crisperProcess = nullptr;
         }
@@ -367,7 +448,10 @@ struct Transcriber::Impl
             return false;
         }
         CloseHandle(process.hThread);
-        crisperProcess = process.hProcess;
+        {
+            std::lock_guard lock(processMutex);
+            crisperProcess = process.hProcess;
+        }
 
         while (true) {
             std::string line;
@@ -401,8 +485,8 @@ struct Transcriber::Impl
         return true;
     }
 #endif
-    WhisperModelSize modelSize{kDefaultWhisperModel};
-    bool             loaded{false};
+    std::atomic<WhisperModelSize> modelSize{kDefaultWhisperModel};
+    std::atomic<bool> loaded{false};
     std::atomic<bool> loading{false};
     std::atomic<bool> transcribing{false};
     std::atomic<bool> cancelRequested{false};
@@ -410,7 +494,7 @@ struct Transcriber::Impl
     bool             cudaAvailable{false};
     std::string      lastError;
     std::string      modelsDir{"models"};
-    mutable std::mutex mu;
+    std::recursive_mutex mu;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -440,14 +524,25 @@ Transcriber::~Transcriber()
 
 bool Transcriber::loadModel(WhisperModelSize size, const TranscribeProgressFn& progress)
 {
-    if (m_impl->loading.load()) return false;
+    std::unique_lock lock(m_impl->mu, std::try_to_lock);
+    if (!lock || isLoading() || isTranscribing()) return false;
+    m_impl->cancelRequested.store(false);
+    return loadModelLocked(size, progress);
+}
 
-    m_impl->loading.store(true);
+bool Transcriber::loadModelLocked(WhisperModelSize size, const TranscribeProgressFn& progress)
+{
+    if (size == WhisperModelSize::Count) {
+        m_impl->lastError = "Unknown transcription model";
+        return false;
+    }
+    Activity activity(m_impl->loading);
+    m_impl->loaded.store(false);
+    m_impl->modelSize = size;
     m_impl->lastError.clear();
 
 #ifdef ROUNDTABLE_HAS_CRISPERWHISPER
     if (size == WhisperModelSize::CrisperWhisper2Large) {
-        m_impl->cancelRequested.store(false);
         if (progress)
             progress(0.0f, "Starting CrisperWhisper 2 Large (first use downloads the model)...");
 #ifdef ROUNDTABLE_HAS_WHISPER
@@ -459,21 +554,18 @@ bool Transcriber::loadModel(WhisperModelSize size, const TranscribeProgressFn& p
 #ifdef _WIN32
         if (!m_impl->startCrisper()) {
             m_impl->loaded = false;
-            m_impl->loading.store(false);
             if (progress) progress(0.0f, m_impl->lastError);
             spdlog::error("Transcriber: {}", m_impl->lastError);
             return false;
         }
         m_impl->modelSize = size;
         m_impl->loaded = true;
-        m_impl->loading.store(false);
         if (progress) progress(100.0f, "CrisperWhisper 2 Large ready");
         spdlog::info("Transcriber: CrisperWhisper 2 Large worker ready");
         return true;
 #else
         m_impl->lastError = "The personal CrisperWhisper adapter currently supports Windows only";
         m_impl->loaded = false;
-        m_impl->loading.store(false);
         if (progress) progress(0.0f, m_impl->lastError);
         return false;
 #endif
@@ -494,45 +586,42 @@ bool Transcriber::loadModel(WhisperModelSize size, const TranscribeProgressFn& p
     }
 
     const std::string modelName = whisperModelName(size);
-    const std::string modelFile = m_impl->modelsDir + "/ggml-" + modelName + ".bin";
+    const auto finalPath = utf8ToPath(m_impl->modelsDir) / ("ggml-" + modelName + ".bin");
+    std::string modelFile = pathToUtf8(finalPath);
+    ModelDownload download;
+    std::error_code fileError;
 
     // If model not found locally, try downloading from HuggingFace
-    if (!std::filesystem::exists(modelFile)) {
+    if (!std::filesystem::is_regular_file(finalPath, fileError)) {
         spdlog::info("Transcriber: Model not found at '{}' — attempting download",
                      modelFile);
 
         if (progress)
             progress(5.0f, std::string("Downloading Whisper ") + modelName + " model (this may take a while)...");
 
-        // Create the models directory
-        std::error_code ec;
-        std::filesystem::create_directories(m_impl->modelsDir, ec);
-
         // Download from HuggingFace whisper.cpp repo
         const std::string url = std::string("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-")
                               + modelName + ".bin";
 
-        const bool downloadOk = downloadFile(url, modelFile, m_impl->lastError);
+        const bool downloadOk = download.fetch(url, finalPath, m_impl->cancelRequested, m_impl->lastError);
         if (!downloadOk)
             spdlog::error("Transcriber: {}", m_impl->lastError);
 
         if (!downloadOk) {
-            m_impl->loading.store(false);
             if (progress)
                 progress(0.0f, m_impl->lastError);
             return false;
         }
 
-        spdlog::info("Transcriber: Model downloaded to '{}'", modelFile);
+        if (!download.staging.empty()) modelFile = pathToUtf8(download.staging);
         if (progress)
             progress(50.0f, "Model downloaded, loading...");
     }
 
     // Verify the file exists (should after download or was already there)
-    if (!std::filesystem::exists(modelFile)) {
+    if (!std::filesystem::is_regular_file(utf8ToPath(modelFile), fileError)) {
         m_impl->lastError = "Model file not found: " + modelFile;
         spdlog::error("Transcriber: {}", m_impl->lastError);
-        m_impl->loading.store(false);
         if (progress)
             progress(0.0f, m_impl->lastError);
         return false;
@@ -541,13 +630,22 @@ bool Transcriber::loadModel(WhisperModelSize size, const TranscribeProgressFn& p
     // VAD is deliberately optional: a missing network connection must not make
     // the main Whisper model unusable. The transcription path falls back to
     // processing the full audio when this tiny companion model is unavailable.
-    const std::string vadModelFile = m_impl->modelsDir + "/" + kVadModelFileName;
-    if (m_impl->vadEnabled.load() && !std::filesystem::exists(vadModelFile)) {
+    const auto vadPath = finalPath.parent_path() / kVadModelFileName;
+    if (!m_impl->cancelRequested.load() && m_impl->vadEnabled.load()
+        && !std::filesystem::exists(vadPath, fileError)) {
         if (progress)
             progress(55.0f, "Downloading Silero voice-activity model...");
         std::string vadError;
-        if (downloadFile(kVadModelUrl, vadModelFile, vadError)) {
-            spdlog::info("Transcriber: VAD model downloaded to '{}'", vadModelFile);
+        ModelDownload vad;
+        if (vad.fetch(kVadModelUrl, vadPath, m_impl->cancelRequested, vadError)) {
+            if (!vad.staging.empty()) {
+                auto params = whisper_vad_default_context_params();
+                params.use_gpu = false;
+                if (auto* ctx = whisper_vad_init_from_file_with_params(pathToUtf8(vad.staging).c_str(), params)) {
+                    whisper_vad_free(ctx);
+                    if (!vad.commit(vadPath)) spdlog::warn("Transcriber: could not save VAD model");
+                }
+            }
         } else {
             spdlog::warn("Transcriber: VAD model unavailable ({}); full-audio fallback will be used",
                          vadError);
@@ -588,6 +686,10 @@ bool Transcriber::loadModel(WhisperModelSize size, const TranscribeProgressFn& p
     case WhisperModelSize::Count: break;
     }
 
+    if (m_impl->cancelRequested.load()) {
+        m_impl->lastError = "Model load cancelled";
+        return false;
+    }
     m_impl->ctx = whisper_init_from_file_with_params(modelFile.c_str(), cparams);
     if (!m_impl->ctx) {
         spdlog::warn("Transcriber: init with DTW timestamps failed for '{}' — retrying without",
@@ -599,13 +701,17 @@ bool Transcriber::loadModel(WhisperModelSize size, const TranscribeProgressFn& p
     if (!m_impl->ctx) {
         m_impl->lastError = "Failed to load whisper model: " + modelFile;
         spdlog::error("Transcriber: {}", m_impl->lastError);
-        m_impl->loading.store(false);
         return false;
     }
 
+    if (m_impl->cancelRequested.load() || !download.commit(finalPath)) {
+        whisper_free(m_impl->ctx);
+        m_impl->ctx = nullptr;
+        m_impl->lastError = m_impl->cancelRequested.load() ? "Model load cancelled" : "Cannot save model download";
+        return false;
+    }
     m_impl->modelSize = size;
     m_impl->loaded = true;
-    m_impl->loading.store(false);
     spdlog::info("Transcriber: Loaded model '{}' (GPU: {})",
                  whisperModelName(size), m_impl->cudaAvailable ? "yes" : "no");
     if (progress)
@@ -615,7 +721,6 @@ bool Transcriber::loadModel(WhisperModelSize size, const TranscribeProgressFn& p
 #else
     m_impl->lastError = "Whisper transcription backend is not available in this build";
     m_impl->loaded = false;
-    m_impl->loading.store(false);
     spdlog::error("Transcriber: {}", m_impl->lastError);
     if (progress)
         progress(0.0f, m_impl->lastError);
@@ -625,6 +730,7 @@ bool Transcriber::loadModel(WhisperModelSize size, const TranscribeProgressFn& p
 
 void Transcriber::setModelsDirectory(const std::string& dir)
 {
+    std::lock_guard lock(m_impl->mu);
     m_impl->modelsDir = dir;
 }
 
@@ -635,6 +741,9 @@ const std::string& Transcriber::modelsDirectory() const noexcept
 
 void Transcriber::unloadModel()
 {
+    std::lock_guard lock(m_impl->mu);
+    if (isLoading() || isTranscribing()) { cancelAsync(); return; }
+    m_impl->loaded.store(false);
 #if defined(ROUNDTABLE_HAS_CRISPERWHISPER) && defined(_WIN32)
     m_impl->stopCrisper();
 #endif
@@ -648,7 +757,17 @@ void Transcriber::unloadModel()
     spdlog::debug("Transcriber: Model unloaded");
 }
 
-bool Transcriber::isModelLoaded() const noexcept { return m_impl->loaded; }
+bool Transcriber::isModelLoaded() const noexcept
+{
+    if (!m_impl->loaded.load()) return false;
+#if defined(ROUNDTABLE_HAS_CRISPERWHISPER) && defined(_WIN32)
+    if (currentModel() == WhisperModelSize::CrisperWhisper2Large) {
+        std::lock_guard lock(m_impl->processMutex);
+        return m_impl->crisperProcess && WaitForSingleObject(m_impl->crisperProcess, 0) == WAIT_TIMEOUT;
+    }
+#endif
+    return true;
+}
 bool Transcriber::isLoading() const noexcept { return m_impl->loading.load(); }
 WhisperModelSize Transcriber::currentModel() const noexcept { return m_impl->modelSize; }
 void Transcriber::setVadEnabled(bool enabled) noexcept { m_impl->vadEnabled.store(enabled); }
@@ -680,6 +799,14 @@ TranscriptionResult Transcriber::transcribe(
     const std::string& language,
     const TranscribeProgressFn& progress)
 {
+    std::unique_lock lock(m_impl->mu, std::try_to_lock);
+    if (!lock || isLoading() || isTranscribing()) {
+        TranscriptionResult busy;
+        busy.status = TranscriptionStatus::Unavailable;
+        busy.error = {TranscriptionErrorCode::ModelUnavailable, "Transcriber is busy"};
+        return busy;
+    }
+    m_impl->cancelRequested.store(false);
     m_impl->lastError.clear();
     auto failure = [&](TranscriptionStatus status, TranscriptionErrorCode code) {
         TranscriptionResult failed;
@@ -694,22 +821,20 @@ TranscriptionResult Transcriber::transcribe(
                        TranscriptionErrorCode::BackendUnavailable);
     }
 
-    if (!m_impl->loaded) {
-        loadModel(m_impl->modelSize, progress);
-        if (!m_impl->loaded)
+    if (!isModelLoaded()) {
+        if (!loadModelLocked(currentModel(), progress) || !isModelLoaded())
             return failure(TranscriptionStatus::Unavailable,
                            TranscriptionErrorCode::ModelUnavailable);
     }
 
-    if (!std::filesystem::exists(audioPath)) {
+    if (!std::filesystem::exists(utf8ToPath(audioPath))) {
         m_impl->lastError = "Audio file not found: " + audioPath;
         spdlog::error("Transcriber: {}", m_impl->lastError);
         return failure(TranscriptionStatus::Failed,
                        TranscriptionErrorCode::AudioNotFound);
     }
 
-    m_impl->transcribing.store(true);
-    m_impl->cancelRequested.store(false);
+    Activity activity(m_impl->transcribing);
 
     if (progress)
         progress(0.0f, "Starting transcription...");
@@ -722,12 +847,10 @@ TranscriptionResult Transcriber::transcribe(
         if (progress)
             progress(10.0f, "Running CrisperWhisper 2 Large...");
         if (!m_impl->crisperProcess && !m_impl->startCrisper()) {
-            m_impl->transcribing.store(false);
             return failure(TranscriptionStatus::Unavailable,
                            TranscriptionErrorCode::BackendUnavailable);
         }
         if (!m_impl->sendCrisperRequest(audioPath, language)) {
-            m_impl->transcribing.store(false);
             return failure(TranscriptionStatus::Failed,
                            TranscriptionErrorCode::InferenceFailed);
         }
@@ -739,7 +862,6 @@ TranscriptionResult Transcriber::transcribe(
             std::string line;
             if (!m_impl->readCrisperLine(line)) {
                 const bool cancelled = m_impl->cancelRequested.load(std::memory_order_acquire);
-                m_impl->transcribing.store(false);
                 return failure(cancelled ? TranscriptionStatus::Cancelled
                                          : TranscriptionStatus::Failed,
                                cancelled ? TranscriptionErrorCode::Cancelled
@@ -751,7 +873,6 @@ TranscriptionResult Transcriber::transcribe(
             if (fields[0] == "ERROR") {
                 m_impl->lastError = fields.size() >= 2
                     ? base64Decode(fields[1]) : "CrisperWhisper transcription failed";
-                m_impl->transcribing.store(false);
                 return failure(TranscriptionStatus::Failed,
                                TranscriptionErrorCode::InferenceFailed);
             }
@@ -791,7 +912,6 @@ TranscriptionResult Transcriber::transcribe(
         }
 #else
         m_impl->lastError = "The personal CrisperWhisper adapter currently supports Windows only";
-        m_impl->transcribing.store(false);
         return failure(TranscriptionStatus::Unavailable,
                        TranscriptionErrorCode::BackendUnavailable);
 #endif
@@ -807,7 +927,6 @@ TranscriptionResult Transcriber::transcribe(
         if (!audioFile.open(audioPath)) {
             m_impl->lastError = "Failed to open audio file: " + audioPath;
             spdlog::error("Transcriber: {}", m_impl->lastError);
-            m_impl->transcribing.store(false);
             return failure(TranscriptionStatus::Failed,
                            TranscriptionErrorCode::AudioDecodeFailed);
         }
@@ -843,7 +962,6 @@ TranscriptionResult Transcriber::transcribe(
             !m_impl->cancelRequested.load(std::memory_order_acquire)) {
             m_impl->lastError = "Failed to read audio samples from: " + audioPath;
             spdlog::error("Transcriber: {}", m_impl->lastError);
-            m_impl->transcribing.store(false);
             return failure(TranscriptionStatus::Failed,
                            TranscriptionErrorCode::AudioDecodeFailed);
         }
@@ -855,7 +973,6 @@ TranscriptionResult Transcriber::transcribe(
 #else
         m_impl->lastError = "Audio file loading requires libsndfile (ROUNDTABLE_HAS_SNDFILE)";
         spdlog::error("Transcriber: {}", m_impl->lastError);
-        m_impl->transcribing.store(false);
         return failure(TranscriptionStatus::Unavailable,
                        TranscriptionErrorCode::BackendUnavailable);
 #endif
@@ -863,7 +980,6 @@ TranscriptionResult Transcriber::transcribe(
 
     if (m_impl->cancelRequested.load(std::memory_order_acquire)) {
         m_impl->lastError = "Transcription cancelled";
-        m_impl->transcribing.store(false);
         return failure(TranscriptionStatus::Cancelled,
                        TranscriptionErrorCode::Cancelled);
     }
@@ -985,7 +1101,7 @@ TranscriptionResult Transcriber::transcribe(
     bool vadSucceeded = false;
     const std::string vadModelFile = m_impl->modelsDir + "/" + kVadModelFileName;
 
-    if (m_impl->vadEnabled.load() && std::filesystem::exists(vadModelFile)) {
+    if (m_impl->vadEnabled.load() && std::filesystem::exists(utf8ToPath(vadModelFile))) {
         if (progress)
             progress(10.0f, "Detecting speech regions...");
 
@@ -1071,7 +1187,6 @@ TranscriptionResult Transcriber::transcribe(
         m_impl->lastError = cancelled
             ? "Transcription cancelled"
             : "Whisper transcription failed";
-        m_impl->transcribing.store(false);
         return failure(cancelled ? TranscriptionStatus::Cancelled
                                  : TranscriptionStatus::Failed,
                        cancelled ? TranscriptionErrorCode::Cancelled
@@ -1086,7 +1201,6 @@ TranscriptionResult Transcriber::transcribe(
     // Stub: return empty result
     spdlog::info("Transcriber (stub): transcribe('{}') — returning empty result", audioPath);
     m_impl->lastError = "Whisper transcription backend is not available in this build";
-    m_impl->transcribing.store(false);
     return failure(TranscriptionStatus::Unavailable,
                    TranscriptionErrorCode::BackendUnavailable);
 #endif
@@ -1096,7 +1210,6 @@ TranscriptionResult Transcriber::transcribe(
     for (size_t i = 0; i < result.segments.size(); ++i)
         result.segments[i].id = static_cast<int>(i);
 
-    m_impl->transcribing.store(false);
     result.status = result.segments.empty()
         ? TranscriptionStatus::NoSpeech
         : TranscriptionStatus::Success;
