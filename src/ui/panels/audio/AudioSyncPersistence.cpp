@@ -321,7 +321,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
         if (session().script) {
             // Rebuild the Match-tab character filter list; restoreSession()
             // does not do this, so without it the Match tab shows no characters.
-            populateScriptFilter();
+            populateCharacterTabs();
             if (isVisible()) {
                 populateCards();      // <-- also calls populateLeftList() internally
             } else {
@@ -379,7 +379,6 @@ void AudioSync::restoreProjectState(const QString& projectName)
     if (!session().audioPaths.empty()) {
         editSession().audioImported = true;
         editSession().audioPath = editSession().audioPaths.back();
-        if (m_audioPathEdit) m_audioPathEdit->setText(QString::fromStdString(session().audioPath));
         m_audioStatus->setText(QString("%1 file(s) imported").arg(session().audioPaths.size()));
         loadAudioSamples();
         if (m_audioFileList) {
@@ -437,7 +436,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
     if (session().script) {
         // Rebuild the Match-tab character filter list (see restoreProjectState
         // multi-session path above for why this is required).
-        populateScriptFilter();
+        populateCharacterTabs();
         if (isVisible()) {
             populateCards();      // <-- also calls populateLeftList() internally
         } else {
@@ -450,38 +449,6 @@ void AudioSync::restoreProjectState(const QString& projectName)
     if (!session().clips.empty() && session().syncDone)
         showAudioSidePanel(3);
     emit voiceContextChanged();
-}
-
-void AudioSync::restoreAudioPaths(const QString& projectName)
-{
-    if (projectName.isEmpty() || !session().audioPaths.empty()) return;
-
-    auto settings = rt::appSettings();
-    QString prefix = "Project/" + projectName + "/AudioSync/";
-
-    QStringList audioPaths = settings.value(prefix + "audioPaths").toStringList();
-    if (audioPaths.isEmpty()) return;
-
-    editSession().audioPaths.clear();
-    if (m_audioFileList) m_audioFileList->clear();
-    for (const auto& path : audioPaths) {
-        if (!path.isEmpty() && QFile::exists(path))
-            editSession().audioPaths.push_back(path.toStdString());
-    }
-    if (!session().audioPaths.empty()) {
-        editSession().audioImported = true;
-        editSession().audioPath = editSession().audioPaths.back();
-        if (m_audioPathEdit) m_audioPathEdit->setText(QString::fromStdString(session().audioPath));
-        m_audioStatus->setText(QString("%1 file(s) imported").arg(session().audioPaths.size()));
-        loadAudioSamples();
-        if (m_audioFileList) {
-            for (const auto& p : session().audioPaths)
-                addAudioFileListItem(QString::fromStdString(p));
-        }
-        spdlog::info("AudioSync::restoreAudioPaths: supplemented {} paths from QSettings",
-                     session().audioPaths.size());
-        emit voiceContextChanged();
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -932,8 +899,6 @@ void AudioSync::refreshBoundSession()
         QScopedValueRollback<bool> restoring(m_restoring, true);
         const auto& current = session();
         m_lastScriptSource = QString::fromStdString(current.sourceUrl);
-        if (m_audioPathEdit)
-            m_audioPathEdit->setText(QString::fromStdString(current.audioPath));
         if (!current.audioPaths.empty()) loadAudioSamples();
         if (m_audioFileList) {
             const QSignalBlocker blocker(m_audioFileList);
@@ -947,7 +912,7 @@ void AudioSync::refreshBoundSession()
 
     populateScriptSessionList();
     updateWorkflowState();
-    populateScriptFilter();
+    populateCharacterTabs();
     if (session().script) {
         if (m_scriptStatus)
             m_scriptStatus->setText(tr("%1 lines, %2 characters")

@@ -844,12 +844,4 @@ void MediaPool::openWorkerLoop(std::stop_token stop)
     }
 }
 
-void MediaPool::setPackedAlpha(MediaHandle handle, bool packed)
-{
-    std::lock_guard lock(m_mutex);
-    auto* entry = findEntry(handle);
-    if (entry)
-        entry->packedAlpha = packed;
-}
-
 } // namespace rt

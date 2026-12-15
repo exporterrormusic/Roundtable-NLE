@@ -167,11 +167,6 @@ static void refineSpeechBounds(const SampleBuffer& samples, int sr,
     }
 }
 
-bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
-                        double frontPadSec, double endPadSec)
-{
-    return alignWithSpeakers(source,clips,frontPadSec,endPadSec,{});
-}
 bool alignWithSpeakers(const SyncSource& source, std::vector<SyncClip>& clips,
                        double frontPadSec, double endPadSec,const Speakers& names)
 {
@@ -229,7 +224,6 @@ bool alignWithSpeakers(const SyncSource& source, std::vector<SyncClip>& clips,
             if (c.scriptLineNumber >= 0) confirmedLines.insert(c.scriptLineNumber);
         }
     }
-    const size_t confirmedCount = result.size();
 
     // Per-character script word stream (line-tagged), in script order.
     struct SWord { std::string w; int line; };

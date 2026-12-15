@@ -225,11 +225,6 @@ public:
     QSize sizeHint() const override;
 
 signals:
-    /// Emitted when the user wants to insert the source region into the timeline.
-    void insertRequested(SourceRegion region);
-
-    /// Emitted when the user wants to overwrite the source region into the timeline.
-    void overwriteRequested(SourceRegion region);
 
     /// Emitted when the playhead changes in the source monitor.
     void playheadChanged(int64_t tick);

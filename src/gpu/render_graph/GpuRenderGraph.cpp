@@ -166,11 +166,9 @@ bool GpuRenderGraph::compile(VkDevice device,
         }
     }
 
-    // 4. Allocate transient resources
-    if (!allocateTransientResources(device)) {
-        spdlog::error("[RENDER_GRAPH] Failed to allocate transient resources");
-        return false;
-    }
+    // 4. Transient resources are not allocated by the graph: the caller
+    //    (CompositeEngine) declares every resource external.
+    warnUnsupportedTransients();
 
     m_compiled = true;
 
@@ -390,32 +388,9 @@ void GpuRenderGraph::computeBarriers()
             }
         }
 
-        // For the last pass that uses a resource, add a post-barrier to
-        // transition to SHADER_READ_ONLY or leave as-is.  We don't insert
-        // post-barriers eagerly — the NEXT pass's pre-barriers handle this.
-        // Post-barriers are only needed for Present (→ PRESENT_SRC_KHR).
-        if (pass.type == PassType::Present) {
-            for (ResourceId resId : pass.inputs) {
-                if (resId >= m_resources.size()) continue;
-                auto& state = resState[resId];
-                // No post-barrier needed — Present takes care of itself
-                // via the semaphore.
-            }
-        }
+        // No post-barriers: the NEXT pass's pre-barriers handle each
+        // transition, and Present synchronises through its semaphore.
     }
-}
-
-int GpuRenderGraph::findLastWriter(ResourceId resId) const
-{
-    int lastWriter = -1;
-    for (int pi = static_cast<int>(m_passes.size()) - 1; pi >= 0; --pi) {
-        for (auto outId : m_passes[pi].outputs) {
-            if (outId == resId) {
-                return pi;
-            }
-        }
-    }
-    return lastWriter;
 }
 
 // ============================================================================
@@ -431,8 +406,6 @@ bool GpuRenderGraph::execute(VkCommandBuffer cmd,
         spdlog::error("[RENDER_GRAPH] execute() called but graph not compiled");
         return false;
     }
-
-    m_currentFrameIndex = frameIndex;
 
     // Reset timestamp query pool
     if (m_timestampQueryPool != VK_NULL_HANDLE) {
@@ -654,68 +627,12 @@ void GpuRenderGraph::insertImageBarrier(VkCommandBuffer cmd, const ImageBarrier&
 }
 
 // ============================================================================
-// Timestamp resolution
-// ============================================================================
-
-void GpuRenderGraph::resolveTimestampQueries(GpuRenderGraphFrameStats& stats)
-{
-    if (!m_timestampQueriesEnabled || m_timestampQueryPool == VK_NULL_HANDLE)
-        return;
-
-    if (m_device == VK_NULL_HANDLE)
-        return;
-
-    // Get physical device properties for timestamp period
-    VkPhysicalDeviceProperties physProps{};
-    // We cache the timestamp period in a static since it doesn't change
-    static double s_timestampPeriod = 0.0;
-    if (s_timestampPeriod == 0.0) {
-        // Caller should provide this — we approximate
-        s_timestampPeriod = 1.0; // nanoseconds
-    }
-
-    std::vector<uint64_t> timestamps(m_nextTimestampIndex * 2);
-    VkResult result = vkGetQueryPoolResults(m_device, m_timestampQueryPool,
-        0, static_cast<uint32_t>(timestamps.size()),
-        timestamps.size() * sizeof(uint64_t), timestamps.data(),
-        sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-
-    if (result != VK_SUCCESS)
-        return;
-
-    for (uint32_t passIdx : m_topologicalOrder) {
-        const auto& pass = m_passes[passIdx];
-        if (pass.timestampQueryIndex >= m_nextTimestampIndex)
-            continue;
-
-        uint64_t start = timestamps[pass.timestampQueryIndex * 2];
-        uint64_t end = timestamps[pass.timestampQueryIndex * 2 + 1];
-
-        if (end > start) {
-            double deltaNs = static_cast<double>(end - start) * s_timestampPeriod;
-            double deltaMs = deltaNs / 1000000.0;
-
-            GpuRenderGraphFrameStats::PassTiming timing;
-            timing.passName = pass.name;
-            timing.gpuTimeMs = deltaMs;
-            stats.passTimings.push_back(timing);
-        }
-    }
-}
-
-// ============================================================================
 // Lifecycle
 // ============================================================================
 
 void GpuRenderGraph::reset()
 {
-    // Free transient resources from the previous frame
-    if (m_device != VK_NULL_HANDLE) {
-        freeTransientResources(m_device);
-    }
-
     // Reset per-frame state
-    m_currentFrameIndex = 0;
     m_nextTimestampIndex = 0;
 
     // Reset resource ref counts and state tracking
@@ -740,8 +657,6 @@ void GpuRenderGraph::destroy(VkDevice device)
     if (device == VK_NULL_HANDLE)
         return;
 
-    freeTransientResources(device);
-
     if (m_timestampQueryPool != VK_NULL_HANDLE) {
         vkDestroyQueryPool(device, m_timestampQueryPool, nullptr);
         m_timestampQueryPool = VK_NULL_HANDLE;
@@ -758,33 +673,15 @@ void GpuRenderGraph::destroy(VkDevice device)
 // Resource management
 // ============================================================================
 
-bool GpuRenderGraph::allocateTransientResources(VkDevice device)
+void GpuRenderGraph::warnUnsupportedTransients() const
 {
-    // For now, transient resources are expected to be pre-allocated by
-    // the caller (CompositeEngine) via declareResource with external=true.
-    // Full VMA-based transient allocation will be added in a later phase.
-
-    // Validate that all external resources have non-null handles
     for (const auto& res : m_resources) {
-        if (res.external) {
-            // External resources are validated by the caller
-            continue;
-        }
-        if (res.transient) {
-            // Transient resources must be allocated externally for now
-            spdlog::warn("[RENDER_GRAPH] Transient resource '{}' (id={}) not yet "
+        if (!res.external && res.transient) {
+            spdlog::warn("[RENDER_GRAPH] Transient resource '{}' (id={}) not "
                          "supported — caller must pre-allocate with external=true",
                          res.name, res.id);
         }
     }
-
-    return true;
-}
-
-void GpuRenderGraph::freeTransientResources(VkDevice device)
-{
-    // No-op for now — transient allocation/deallocation is caller-managed.
-    // Will be implemented when TransientResourcePool is added.
 }
 
 // ============================================================================

@@ -161,6 +161,23 @@ inline bool isInteractivePlaybackActive(const std::atomic<int64_t>& untilMs)
     return untilMs.load(std::memory_order_acquire) > steadyClockMillis();
 }
 
+/// How long after the last interactive frame request playback counts as
+/// interactive.
+constexpr int64_t kInteractivePlaybackDeferMs = 2500;
+
+/// Push the interactive-playback deadline out to now + kInteractivePlaybackDeferMs
+/// (never pulls it in).
+inline void extendInteractivePlaybackWindow(std::atomic<int64_t>& untilMs)
+{
+    const int64_t candidate = steadyClockMillis() + kInteractivePlaybackDeferMs;
+    int64_t current = untilMs.load(std::memory_order_relaxed);
+    while (current < candidate &&
+           !untilMs.compare_exchange_weak(current, candidate,
+                                          std::memory_order_release,
+                                          std::memory_order_relaxed)) {
+    }
+}
+
 /// Consecutive slow single-frame hardware decodes before a reduced-tier
 /// preview decoder is reopened in software.
 constexpr int kSlowHardwareFramesBeforeFallback = 3;

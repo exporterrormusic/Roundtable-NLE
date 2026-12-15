@@ -91,7 +91,6 @@ public:
     void setAdaptiveEnabled(bool enabled) noexcept;
     [[nodiscard]] bool isAdaptiveEnabled() const noexcept;
     void setAdaptiveTierCallback(AdaptiveTierCallback cb);
-    [[nodiscard]] int currentResDivisor() const noexcept;
 
     /// External suspend — the FrameClock keeps running (so audio sync
     /// state stays current) but its tick callback stops dispatching
@@ -102,7 +101,6 @@ public:
     /// composite work and producing the choppy-video / smooth-audio
     /// symptom users report during 60 fps ProRes preview playback.
     void setExternallySuspended(bool suspended) noexcept;
-    [[nodiscard]] bool isExternallySuspended() const noexcept;
 
     // ── Lifecycle ────────────────────────────────────────────────────
 
@@ -121,7 +119,6 @@ public:
 
     [[nodiscard]] std::shared_ptr<CachedFrame> lastDisplayedFrame() const;
     [[nodiscard]] int droppedFrames() const noexcept;
-    void resetDroppedFrames() noexcept;
 
     // ── Scheduling (intelligent frame dispatch) ──────────────────────
 
@@ -166,7 +163,6 @@ private:
     uint64_t m_nextRequestId{0};
     uint64_t m_generation{0};
     int64_t m_lastPlaybackTick{-1};
-    int m_playbackDirection{0};
     uint64_t m_latestScrubRequestId{0};
     PlaybackSchedulerStats m_stats;
 

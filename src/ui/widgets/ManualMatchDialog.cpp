@@ -35,26 +35,16 @@ ManualMatchDialog::ManualMatchDialog(
     int lineNumber,
     const std::vector<std::string>& audioFiles,
     const std::unordered_map<std::string, AudioData>& audioSamples,
-    const std::vector<std::pair<double,double>>& confirmedRegions,
-    const std::vector<std::pair<double,double>>& tentativeRegions,
     const std::string& preselectedFile,
     AudioEngine* engine,
     QWidget* parent)
     : QDialog(parent)
     , m_character(character)
     , m_dialogue(dialogue)
-    , m_lineNumber(lineNumber)
     , m_audioFiles(audioFiles)
     , m_audioSamples(audioSamples)
     , m_audioEngine(engine)
 {
-    // Store confirmed/tentative regions (currently global — could be per-file)
-    // For now we store them globally and filter per file once we figure out
-    // which clips belong to which file. The caller should pass per-file data.
-    // We'll just use them as-is for the selected file.
-    (void)confirmedRegions;
-    (void)tentativeRegions;
-
     // Parent ownership and modality keep this dialog above Roundtable itself.
     // Do not use WindowStaysOnTopHint: on Windows that makes the dialog a
     // system-wide topmost window, covering unrelated applications too.

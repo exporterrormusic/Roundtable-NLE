@@ -51,10 +51,6 @@ public:
 
     [[nodiscard]] AudioClip* clip() const noexcept { return m_clip; }
 
-    /// Hide the built-in "Audio Effects" title when the host already shows one
-    /// (Effect Controls puts the editor under its own section header).
-    void setTitleVisible(bool visible);
-
     /// Show only the processor at `index`, as a bare body (no title, Add
     /// button, enable checkbox or remove button): Effect Controls draws its
     /// own Premiere-style header for each audio effect. -1 = whole chain.

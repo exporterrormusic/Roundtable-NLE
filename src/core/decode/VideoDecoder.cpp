@@ -120,7 +120,6 @@ bool VideoDecoder::seek(double, SeekMode) { return false; }
 bool VideoDecoder::seekToFrame(int64_t, SeekMode) { return false; }
 bool VideoDecoder::advanceTo(double) { return false; }
 bool VideoDecoder::decodeNext(DecodedFrame&) { return false; }
-bool VideoDecoder::decodeAt(double, DecodedFrame&) { return false; }
 bool VideoDecoder::isHardwareAccelerated() const noexcept { return false; }
 bool VideoDecoder::transferHardwareFrame(const DecodedFrame&, DecodedFrame&) { return false; }
 const std::string& VideoDecoder::lastError() const noexcept { return m_lastError; }

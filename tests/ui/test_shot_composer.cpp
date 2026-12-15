@@ -24,10 +24,12 @@
 #include <QComboBox>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QScopeGuard>
 #include <QTest>
+#include <QTimer>
 
 #include <chrono>
 #include <filesystem>
@@ -1384,6 +1386,84 @@ TEST_F(ShotComposerUITest, PresetManagerIntegration)
     EXPECT_EQ(m_panel->shotList()->count(), 1);   // shot strip stays in sync
 }
 
+TEST_F(ShotComposerUITest, LegacyShotMigrationRequiresConfirmedPreview)
+{
+    const auto dir = std::filesystem::path(m_presetsDir.path().toStdWString());
+    ShotPreset shot("Opening");
+    shot.setShow("News");
+    const auto source = dir / "older.json";
+    const auto destination = dir / "News/Opening.json";
+    std::ofstream(source, std::ios::binary) << shot.toJson();
+    m_panel->setPresetsDirectory(dir);
+    auto* button = m_panel->showFilterColumn()->findChild<QPushButton*>("MigrateLegacyShots");
+    ASSERT_TRUE(button);
+    ASSERT_FALSE(button->isHidden());
+    bool accept = false;
+    int previews = 0;
+    QTimer answer;
+    QObject::connect(&answer, &QTimer::timeout, &answer, [&] {
+        auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        if (dialog->icon() != QMessageBox::Question) {
+            ADD_FAILURE() << dialog->text().toStdString();
+            dialog->reject();
+            return;
+        }
+        ++previews;
+        EXPECT_TRUE(dialog->detailedText().contains("older.json"));
+        EXPECT_TRUE(dialog->detailedText().contains("Opening.json"));
+        EXPECT_EQ(dialog->defaultButton(), dialog->button(QMessageBox::Cancel));
+        if (auto* choice = dialog->button(accept ? QMessageBox::Yes : QMessageBox::Cancel))
+            choice->click();
+        else
+            dialog->reject();
+    });
+    answer.start(10);
+    button->click();
+    EXPECT_EQ(previews, 1);
+    EXPECT_TRUE(std::filesystem::exists(source));
+    EXPECT_FALSE(std::filesystem::exists(destination));
+    accept = true;
+    button->click();
+    EXPECT_EQ(previews, 2);
+    EXPECT_FALSE(std::filesystem::exists(source));
+    EXPECT_TRUE(std::filesystem::exists(destination));
+    EXPECT_TRUE(std::filesystem::exists(dir / "_legacy/older.json"));
+    EXPECT_TRUE(button->isHidden());
+    EXPECT_TRUE(m_panel->presetManager().hasPreset("News", "Opening"));
+}
+
+TEST_F(ShotComposerUITest, RestoringLibraryAliasesDoesNotWriteSidecars)
+{
+    m_panel->setCharacterDisplayAlias("Actor", "Library name", false);
+    EXPECT_EQ(m_panel->presetManager().displayNameFor("Actor"), "Library name");
+    EXPECT_EQ(m_panel->presetManager().realNameFor("Library name"), "Actor");
+    m_panel->setCharacterDisplayAlias("Another", "Explicit name");
+    ShotPresetManager reopened;
+    reopened.scan(m_panel->presetManager().directory());
+    EXPECT_EQ(reopened.displayNameFor("Actor"), "Actor");
+    EXPECT_EQ(reopened.displayNameFor("Another"), "Explicit name");
+}
+
+TEST_F(ShotComposerUITest, RenameCollisionKeepsBothSavedShots)
+{
+    auto& manager = m_panel->presetManager();
+    ShotPreset old("Original");
+    ShotPreset other("Taken");
+    other.setCameraZoom(3);
+    ASSERT_TRUE(manager.saveNew(old));
+    ASSERT_TRUE(manager.saveNew(other));
+    m_panel->setCurrentShot(old);
+    m_panel->shotNameEdit()->setText("Taken");
+    EXPECT_FALSE(m_panel->saveCurrentShot());
+    EXPECT_FALSE(manager.lastError().empty());
+    ShotPresetManager reopened;
+    ASSERT_EQ(reopened.scan(manager.directory()), 2);
+    ASSERT_TRUE(reopened.hasPreset("Original"));
+    ASSERT_TRUE(reopened.load("Taken"));
+    EXPECT_FLOAT_EQ(reopened.load("Taken")->cameraZoom(), 3);
+}
+
 TEST_F(ShotComposerUITest, FailedRenameSavePreservesPreviousPreset)
 {
     TempDir tmpDir;
@@ -1415,6 +1495,10 @@ TEST_F(ShotComposerUITest, FailedRenameSavePreservesPreviousPreset)
 
 namespace rt {
 struct ShotComposerTestAccess {
+    static QString thumbnailPath(ShotComposer& composer, const std::string& key)
+    {
+        return composer.shotThumbnailPath(key);
+    }
     static bool openVideo(ShotComposer& composer, const std::string& path)
     {
         return composer.getOrCreateVideoPlayer(path) != nullptr;
@@ -1426,6 +1510,30 @@ struct ShotComposerTestAccess {
     }
 };
 } // namespace rt
+
+TEST_F(ShotComposerUITest, ThumbnailsSeparateShowKeysAndPreserveTheLegacyImage)
+{
+    const auto root = m_panel->presetManager().directory();
+    ASSERT_TRUE(std::filesystem::create_directories(root / "thumbnails"));
+    const auto old = root / "thumbnails/A_B.png";
+    std::ofstream(old) << "legacy";
+    ShotPreset rootShot("A_B");
+    ShotPreset showShot("B");
+    showShot.setShow("A");
+    m_panel->setCurrentShot(rootShot);
+    ASSERT_TRUE(m_panel->saveCurrentShot());
+    m_panel->setCurrentShot(showShot);
+    ASSERT_TRUE(m_panel->saveCurrentShot());
+    const auto first = ShotComposerTestAccess::thumbnailPath(*m_panel, "A_B");
+    const auto second = ShotComposerTestAccess::thumbnailPath(*m_panel, "A/B");
+    EXPECT_NE(first, second);
+    EXPECT_FALSE(QImage(first).isNull());
+    EXPECT_FALSE(QImage(second).isNull());
+    std::ifstream previous(old);
+    std::string contents;
+    previous >> contents;
+    EXPECT_EQ(contents, "legacy");
+}
 
 TEST(ShotComposerVideo, DestroyingTheComposerStopsItsIdleVideoWorkers)
 {

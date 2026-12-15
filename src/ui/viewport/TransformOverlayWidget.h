@@ -281,16 +281,12 @@ public:
         m_maskTime = clipLocalTime;
         update();
     }
-    [[nodiscard]] int64_t maskTime() const noexcept { return m_maskTime; }
 
     /// Get the currently active mask index (-1 = none).
     [[nodiscard]] int activeMaskIndex() const noexcept { return m_activeMaskIndex; }
 
     /// Are safe areas currently visible?
     [[nodiscard]] bool safeAreasVisible() const noexcept { return m_showSafeAreas; }
-
-    /// Is the grid overlay currently visible?
-    [[nodiscard]] bool gridVisible() const noexcept { return m_showGrid; }
 
     /// Get current overlay info.
     [[nodiscard]] const TransformOverlayInfo& transformOverlay() const noexcept { return m_overlay; }
@@ -681,9 +677,6 @@ private:
     double           m_inlineRendererLineAdvancePx{1.0};
     double           m_inlineRendererCaretHeightPx{1.0};
     int              m_inlineFontStretch{100};
-    /// Legacy screen-space center retained for transform-overlay bookkeeping.
-    QPoint           m_inlineEditCenter{0, 0};
-    int              m_inlineEditHeight{32};
     /// Alignment-anchor screen-X coords for the inline editor (snapshotted
     /// from the layer's content rect at edit start). The textChanged
     /// handler picks one of these as the fixed pivot depending on the
@@ -692,7 +685,6 @@ private:
     int              m_inlineEditAnchorLeftX{0};
     int              m_inlineEditAnchorRightX{0};
     int              m_inlineEditAnchorCenterX{0};
-    int              m_inlineEditAnchorCenterY{0};
     /// Screen-space top of the first line. Point text grows downward from
     /// here, so Return never pushes already-entered lines upward.
     int              m_inlineEditAnchorTopY{0};

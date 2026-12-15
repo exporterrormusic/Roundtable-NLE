@@ -49,8 +49,6 @@
 #include "effects/Blur.h"
 
 #include <QFont>
-#include <QFontMetrics>
-#include <QImage>
 #include <QPainter>
 #include <QPolygonF>
 #include <QTimer>

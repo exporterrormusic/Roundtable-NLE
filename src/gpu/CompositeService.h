@@ -33,7 +33,7 @@
  *                             (pipelines, descriptor sets, blend modes).
  *                             ICompositor exists so tests can mock it.
  *
- * Specialised renderers (SpineRenderer, TransitionRenderer, TextRenderer,
+ * Specialised renderers (SpineRenderer, TransitionRenderer,
  * EffectProcessor, Nv12Converter) are siblings invoked by CompositeEngine /
  * CompositeService, not layers of this stack.
  *
@@ -154,9 +154,6 @@ public:
     static void setModalDialogActive(bool active) noexcept {
         s_modalDialogActive.store(active, std::memory_order_release);
     }
-    [[nodiscard]] static bool isModalDialogActive() noexcept {
-        return s_modalDialogActive.load(std::memory_order_acquire);
-    }
 
     /// Thread-local re-entrancy counter for compositeFrame().
     /// Unlike the mutex try_lock, this detects recursive calls on the
@@ -193,9 +190,6 @@ public:
     // The flag itself lives in core (playback/GpuResidentDecode.h).
     static void setGpuResidentDecode(bool on) noexcept {
         GpuResidentDecode::setEnabled(on);
-    }
-    [[nodiscard]] static bool gpuResidentDecodeEnabled() noexcept {
-        return GpuResidentDecode::enabled();
     }
 
 private:
@@ -346,14 +340,6 @@ public:
         m_hold.clearAll();
     }
 
-    /// A3: range-scoped invalidation.  Drops only LRU entries whose
-    /// tick is in [fromTick, toTick].  Cheap enough to call
-    /// directly without the atomic-flag dance (acquires
-    /// m_compositeMutex with try_lock; if busy, falls back to full
-    /// invalidation via requestCacheInvalidation()).  Edits that
-    /// modify a known time range should prefer this.
-    void requestCacheInvalidationRange(int64_t fromTick, int64_t toTick);
-
     /// Try to invalidate immediately (used when caller holds no lock).
     void invalidateCacheDirect();
 
@@ -436,9 +422,6 @@ public:
     /// a range has been pre-rendered.  Kept as a kill switch.
     void setSegmentCacheReadEnabled(bool on) noexcept {
         m_segmentCacheReadEnabled.store(on, std::memory_order_relaxed);
-    }
-    [[nodiscard]] bool segmentCacheReadEnabled() const noexcept {
-        return m_segmentCacheReadEnabled.load(std::memory_order_relaxed);
     }
 
     // Force Full resolution — used by ExportPanel for preview and export
@@ -866,8 +849,6 @@ private:
     // Composite engine (owns GPU compositing pipeline)
     std::unique_ptr<CompositeEngine> m_engine;
 
-    bool m_isCompositing{false};
-
     // Also protects Spine cache lookup, mutation and destruction by the UI.
     // A render retains borrowed engines for this whole lock.
     mutable std::recursive_mutex m_compositeMutex;
@@ -1057,22 +1038,6 @@ private:
     // Alpha export override — set by ExportPanel for the duration of an alpha
     // export so the GPU compositor emits straight-alpha (transparent) output.
     std::atomic<bool> m_exportAlpha{false};
-
-    // Rolling per-second playback perf summary (auto-emitted to perf_log.txt)
-    struct PlaybackPerfWindow {
-        std::chrono::steady_clock::time_point windowStart{};
-        int    frameCount{0};
-        int    slowFrameCount{0};      // > 33ms
-        int    veryslowFrameCount{0};  // > 50ms
-        double totalMs{0.0};
-        double maxMs{0.0};
-        int    layerSum{0};
-        int    gpuHitSum{0};
-        int    uploadSum{0};
-        int    effectPassSum{0};
-        int    transitionSum{0};
-    };
-    PlaybackPerfWindow m_perfWindow;
 
 #ifdef ROUNDTABLE_HAS_SPINE
     std::unordered_map<std::string, std::shared_ptr<SpineSharedData>> m_spineSharedCache;

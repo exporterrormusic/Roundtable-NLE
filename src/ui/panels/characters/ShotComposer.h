@@ -171,8 +171,6 @@ public:
 
     void moveSelectedLayerUp();
     void moveSelectedLayerDown();
-    void moveSelectedLayerToFront();
-    void moveSelectedLayerToBack();
 
     // ── Group operations ────────────────────────────────────────────────
 
@@ -181,9 +179,6 @@ public:
 
     /// Ungroup the currently selected group layer.
     void ungroupSelectedGroup();
-
-    /// Add an empty group at the end of the layer list.
-    void addEmptyGroup();
 
     /// UI-only layer group for organizing layers in the compose panel.
     struct LayerGroupInfo {
@@ -230,7 +225,6 @@ public:
     [[nodiscard]] QPushButton*  addCharBtn()          const noexcept { return m_addCharBtn; }
     [[nodiscard]] QPushButton*  addBgBtn()            const noexcept { return m_addBgBtn; }
     [[nodiscard]] QPushButton*  removeLayerBtn()      const noexcept { return m_removeLayerBtn; }
-    [[nodiscard]] QPushButton*  addGroupBtn()         const noexcept { return m_addGroupBtn; }
     [[nodiscard]] QPushButton*  layerUpBtn()          const noexcept { return m_layerUpBtn; }
     [[nodiscard]] QPushButton*  layerDownBtn()        const noexcept { return m_layerDownBtn; }
 
@@ -242,30 +236,22 @@ public:
     [[nodiscard]] ScrubbySpinBox* scaleSpin()         const noexcept { return m_scaleSpin; }
     [[nodiscard]] ScrubbySpinBox* rotationSpin()      const noexcept { return m_rotationSpin; }
     [[nodiscard]] ScrubbySpinBox* opacitySpin()       const noexcept { return m_opacitySpin; }
-    [[nodiscard]] ScrubbySpinBox* blurSpin()          const noexcept { return m_blurSpin; }
     [[nodiscard]] QComboBox*      outfitCombo()       const noexcept { return m_outfitCombo; }
     [[nodiscard]] QComboBox*      stanceCombo()       const noexcept { return m_stanceCombo; }
     [[nodiscard]] QComboBox*      animCombo()       const noexcept { return m_animCombo; }
     [[nodiscard]] QCheckBox*      talkingCheck()      const noexcept { return m_talkingCheck; }
     [[nodiscard]] QCheckBox*      flipXCheck()        const noexcept { return m_flipXCheck; }
-    [[nodiscard]] QCheckBox*      flipYCheck()        const noexcept { return m_flipYCheck; }
     [[nodiscard]] QCheckBox*      visibleCheck()      const noexcept { return m_visibleCheck; }
     [[nodiscard]] ScrubbySpinBox* cropLeftSpin()      const noexcept { return m_cropLeftSpin; }
-    [[nodiscard]] ScrubbySpinBox* cropRightSpin()     const noexcept { return m_cropRightSpin; }
-    [[nodiscard]] ScrubbySpinBox* cropTopSpin()       const noexcept { return m_cropTopSpin; }
-    [[nodiscard]] ScrubbySpinBox* cropBottomSpin()    const noexcept { return m_cropBottomSpin; }
 
     // Background properties
     [[nodiscard]] ScrubbySpinBox* bgPosXSpin()        const noexcept { return m_bgPosXSpin; }
     [[nodiscard]] ScrubbySpinBox* bgPosYSpin()        const noexcept { return m_bgPosYSpin; }
     [[nodiscard]] ScrubbySpinBox* bgScaleSpin()       const noexcept { return m_bgScaleSpin; }
     [[nodiscard]] ScrubbySpinBox* bgOpacitySpin()     const noexcept { return m_bgOpacitySpin; }
-    [[nodiscard]] ScrubbySpinBox* bgBlurSpin()        const noexcept { return m_bgBlurSpin; }
 
     // Camera
     [[nodiscard]] ScrubbySpinBox* cameraZoomSpin()    const noexcept { return m_cameraZoomSpin; }
-    [[nodiscard]] ScrubbySpinBox* cameraPanXSpin()    const noexcept { return m_cameraPanXSpin; }
-    [[nodiscard]] ScrubbySpinBox* cameraPanYSpin()    const noexcept { return m_cameraPanYSpin; }
 
     // Splitter
     [[nodiscard]] QSplitter*    mainSplitter()        const noexcept { return m_splitter; }
@@ -288,9 +274,6 @@ public:
 signals:
     /// Emitted when the shot composition changes.
     void shotChanged();
-
-    /// Emitted when the user wants to drag the shot to the timeline.
-    void dragToTimeline(const ShotPreset& preset);
 
     /// Emitted when a layer is selected.
     void layerSelected(int index);

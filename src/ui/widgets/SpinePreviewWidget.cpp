@@ -130,11 +130,6 @@ void SpinePreviewWidget::setCharacterLayers(std::vector<PreviewCharLayer> layers
     m_boundsCached = false;
 }
 
-void SpinePreviewWidget::clearCharacterLayers()
-{
-    m_layers.clear();
-}
-
 void SpinePreviewWidget::setSelectedLayer(int layerIndex)
 {
     m_selectedLayerIdx = layerIndex;
@@ -170,15 +165,6 @@ void SpinePreviewWidget::resetViewport()
 void SpinePreviewWidget::setBackgroundColor(const QColor& color)
 {
     m_bgColor = color;
-    update();
-}
-
-void SpinePreviewWidget::setBackgroundImage(const QImage& image)
-{
-    if (image.isNull())
-        m_bgImage = QImage();
-    else
-        m_bgImage = image.convertToFormat(QImage::Format_ARGB32);
     update();
 }
 

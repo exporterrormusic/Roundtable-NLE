@@ -1,7 +1,7 @@
 /*
  * test_audio.cpp — tests for Step 7: Audio Engine
  *
- * Tests AudioFile, AudioEngine, AVSyncClock, and WaveformCache.
+ * Tests AudioFile, AudioEngine and AVSyncClock.
  * Most tests use synthetic data (generated sine waves) to avoid
  * dependency on external audio files.
  */
@@ -30,22 +30,35 @@ extern "C" {
 #endif
 
 #include "audio/AudioFile.h"
+#include "audio/AudioRegionReader.h"
 #include "audio/AudioEngine.h"
+#include "audio/SampleBuffer.h"
 #include "audiofx/FxChain.h"
 #include "audiofx/Delay.h"
 #include "audio/AudioPlaybackService.h"
 #include "playback/PlaybackController.h"
+#include "project/Project.h"
+#include "project/ProjectSerializer.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/AudioClip.h"
+#include "timeline/SequenceClip.h"
 #include "playback/AVSyncClock.h"
 #include "playback/FrameClock.h"
-#include "audio/WaveformCache.h"
+
+#if defined(_WIN32) && defined(ROUNDTABLE_HAS_FFMPEG)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace rt {
 
 struct AudioEngineTestAccess
 {
+    static void enterReader(AudioEngine& engine) { ++engine.m_callbackReaders; }
+    static void exitReader(AudioEngine& engine) { --engine.m_callbackReaders; }
     static void setPlaying(AudioEngine& engine)
     {
         engine.m_state.store(TransportState::Playing);
@@ -537,6 +550,29 @@ TEST(AudioEngineTest, ChannelFillIsPreparedBeforeCallbackMixing)
     EXPECT_EQ(engine.callbackStats().callbackCount, 0u);
 }
 
+TEST(AudioEngineTest, ReplacingAnAuditionRetainsItsLeasePastTheLastReader)
+{
+    AudioEngine engine;
+    SampleBuffer samples(std::vector<float>(8192, 0.375f));
+    AudioTrackSource source;
+    source.channels = 1;
+    source.totalFrames = static_cast<int64_t>(samples.size());
+    source.sampleLease = samples.share();
+    source.samples = source.sampleLease.get();
+    std::weak_ptr<const float> held = source.sampleLease;
+    engine.setTrackSources({source});
+    source = {};
+    samples.reset();
+    ASSERT_FALSE(held.expired());
+    AudioEngineTestAccess::enterReader(engine);
+    engine.clearTrackSources();
+    EXPECT_FALSE(held.expired());
+    AudioEngineTestAccess::exitReader(engine);
+    EXPECT_FALSE(held.expired()); // no callback-thread deallocation
+    engine.setTrackSources({});
+    EXPECT_TRUE(held.expired());
+}
+
 TEST(AudioEngineTest, SourceSnapshotsRemainValidDuringLivePublication)
 {
     AudioEngine engine;
@@ -739,6 +775,73 @@ TEST(AudioEngineTest, TransportAndLevelsPreserveSourceRevision)
     EXPECT_EQ(engine.trackSourcesRevision(), installed);
     engine.clearTrackSources();
     EXPECT_NE(engine.trackSourcesRevision(), installed);
+}
+
+TEST(AudioPlaybackServiceTest, NestedAudioStaysOnChildAcrossSiblingEditsAndReopen)
+{
+    auto project = Project::createNew("A");
+    project->addSequence("B");
+    auto* child = project->addSequence("C");
+    auto* other = project->addSequence("D");
+    auto attachAudio = [](Timeline& timeline, float level) {
+        const auto path = testTempDir() / (timeline.name() + ".wav");
+        const std::vector<float> samples(48000, level);
+        ASSERT_TRUE(writeWavFloat32(path, samples.data(), samples.size(), 1, 48000));
+        auto audio = std::make_unique<AudioClip>(path.string());
+        audio->setDuration(48000);
+        timeline.track(1)->addClip(std::move(audio));
+    };
+    attachAudio(*child, 0.4f);
+    attachAudio(*other, -0.4f);
+    auto nested = std::make_unique<SequenceClip>();
+    nested->setDuration(48000);
+    nested->setSequenceIndex(2);
+    auto* link = nested.get();
+    project->timeline()->track(1)->addClip(std::move(nested));
+    ASSERT_TRUE(project->refreshSequenceReferences());
+
+    // A fresh mixer forces each check to resolve and decode the actual child.
+    // C produces positive samples, D produces negative ones, silence fails too.
+    auto expectAudio = [](Project& owner, Timeline* timeline, float sign) {
+        AudioEngine engine;
+        PlaybackController playback;
+        playback.setTimeline(timeline);
+        AudioPlaybackService service;
+        service.setProject(&owner);
+        service.setTimeline(timeline);
+        service.setAudioEngine(&engine);
+        service.setPlaybackController(&playback);
+        service.loadSources(true);
+        ASSERT_TRUE(engine.hasTrackSources());
+        engine.seekToFrame(0);
+        AudioEngineTestAccess::setPlaying(engine);
+        std::vector<float> output(128);
+        AudioEngineTestAccess::process(engine, output.data(), 64);
+        EXPECT_GT(sign * output[126], 0.1f);
+        EXPECT_GT(sign * output[127], 0.1f);
+    };
+    expectAudio(*project, other, -1.0f);
+    expectAudio(*project, project->timeline(), 1.0f);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        SCOPED_TRACE(cycle);
+        auto sibling = project->extractSequence(1);
+        ASSERT_TRUE(sibling);
+        ASSERT_EQ(project->sequence(2), other);
+        expectAudio(*project, project->timeline(), 1.0f);
+        if (cycle == 0) {
+            // A pre-edit snapshot can still carry the original cached slot.
+            link->setSequenceReference(2, child->id());
+            expectAudio(*project, project->timeline(), 1.0f);
+            const auto path = testTempDir() / "nested.rtp";
+            ProjectSerializer serializer;
+            ASSERT_TRUE(serializer.save(*project, path));
+            auto reopened = serializer.load(path);
+            ASSERT_TRUE(reopened);
+            expectAudio(*reopened, reopened->timeline(), 1.0f);
+        }
+        ASSERT_TRUE(project->insertSequence(1, std::move(sibling)));
+        expectAudio(*project, project->timeline(), 1.0f);
+    }
 }
 
 TEST(AudioPlaybackServiceTest, RecoversAudioAfterSharedMixerIsClearedOrReplaced)
@@ -1023,6 +1126,52 @@ TEST(AudioFileTest, ReadRegion)
     std::filesystem::remove(path);
 }
 
+#if defined(_WIN32) && defined(ROUNDTABLE_HAS_FFMPEG)
+TEST(AudioFileTest, RegionReaderDistinguishesReadFailureFromEndOfFile)
+{
+    const auto path = testTempDir() / "locked_audio_region.wav";
+    const auto sine = generateSine(440.0f, 48000, 4.0);
+    const auto frames = static_cast<int64_t>(sine.size());
+    ASSERT_TRUE(writeWavFloat32(path, sine.data(), frames, 1, 48000));
+    AudioFile file;
+    // A non-first ordinal forces FFmpeg, with fallback to the only stream.
+    ASSERT_TRUE(file.open(path, 1));
+    ASSERT_EQ(file.backend(), AudioBackend::FFmpeg);
+    AudioRegionReader reader;
+    ASSERT_TRUE(reader.begin(file, 0, frames, 48000));
+    std::vector<float> samples;
+    ASSERT_EQ(reader.read(512, samples), 512);
+    ASSERT_FALSE(reader.failed());
+
+    // The file stays present and the decoder stays open. A second handle's
+    // exclusive byte lock makes the next AVIO refill fail with an I/O error.
+    HANDLE lock = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(lock, INVALID_HANDLE_VALUE);
+    const BOOL locked = ::LockFile(lock, 0, 0, MAXDWORD, 0);
+    const int64_t got = locked ? reader.read(frames, samples) : 0;
+    if (locked) ::UnlockFile(lock, 0, 0, MAXDWORD, 0);
+    ::CloseHandle(lock);
+    ASSERT_TRUE(locked);
+    EXPECT_EQ(got, 0);
+    EXPECT_TRUE(samples.empty());
+    EXPECT_TRUE(reader.failed());
+    EXPECT_FALSE(file.lastError().empty());
+    EXPECT_EQ(reader.read(1, samples), 0);
+    EXPECT_TRUE(reader.failed());
+
+    // Reusing the reader clears the failure. A short final block is normal.
+    ASSERT_TRUE(file.open(path, 1));
+    ASSERT_TRUE(reader.begin(file, frames - 100, 500, 48000));
+    EXPECT_EQ(reader.read(500, samples), 100);
+    EXPECT_EQ(reader.read(500, samples), 0);
+    EXPECT_FALSE(reader.failed());
+    file.close();
+    std::filesystem::remove(path);
+}
+#endif
+
 #ifdef ROUNDTABLE_HAS_FFMPEG
 TEST(AudioFileTest, ReadRegionResampledKeepsCoarseTimestampPcmContinuous)
 {
@@ -1118,234 +1267,6 @@ TEST(AudioFileTest, FileInfo)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// WaveformCache tests
-// ═════════════════════════════════════════════════════════════════════════════
-
-TEST(WaveformCacheTest, DefaultState)
-{
-    WaveformCache cache;
-    EXPECT_EQ(cache.status(0), WaveformStatus::NotStarted);
-    EXPECT_EQ(cache.get(0), nullptr);
-    EXPECT_EQ(cache.totalMemoryUsage(), 0u);
-}
-
-TEST(WaveformCacheTest, ComputeFromSamples)
-{
-    WaveformCache cache;
-
-    // Generate 1 second of mono 440 Hz sine
-    auto sine = generateSine(440.0f, 48000, 1.0f, 1);
-
-    bool ok = cache.computeFromSamples(
-        42, sine.data(), static_cast<int64_t>(sine.size()), 1, 48000);
-    EXPECT_TRUE(ok);
-
-    EXPECT_EQ(cache.status(42), WaveformStatus::Ready);
-    EXPECT_NE(cache.get(42), nullptr);
-
-    const auto* data = cache.get(42);
-    ASSERT_NE(data, nullptr);
-    EXPECT_EQ(data->mediaId, 42u);
-    EXPECT_EQ(data->sampleRate, 48000u);
-    EXPECT_EQ(data->channels, 1);
-    EXPECT_EQ(data->totalFrames, 48000);
-    EXPECT_GT(data->mipLevels.size(), 0u);
-}
-
-TEST(WaveformCacheTest, MipLevels)
-{
-    WaveformCache cache;
-    auto sine = generateSine(440.0f, 48000, 1.0f, 1);
-
-    cache.computeFromSamples(
-        1, sine.data(), static_cast<int64_t>(sine.size()), 1, 48000);
-
-    const auto* data = cache.get(1);
-    ASSERT_NE(data, nullptr);
-
-    // Should have 4 mip levels
-    EXPECT_EQ(data->mipLevels.size(), 4u);
-
-    // Level 0: 256 samples per peak → 48000/256 ≈ 188 peaks
-    EXPECT_EQ(data->mipLevels[0].samplesPerPeak, 256u);
-    EXPECT_GT(data->mipLevels[0].peaksPerChannel(), 0u);
-
-    // Level 3: 16384 samples per peak → 48000/16384 ≈ 3 peaks
-    EXPECT_EQ(data->mipLevels[3].samplesPerPeak, 16384u);
-    EXPECT_GT(data->mipLevels[3].peaksPerChannel(), 0u);
-
-    // Each peak should have valid min/max for a sine wave
-    for (const auto& peak : data->mipLevels[0].peaks) {
-        EXPECT_GE(peak.maxVal, -1.0f);
-        EXPECT_LE(peak.minVal, 1.0f);
-        EXPECT_LE(peak.minVal, peak.maxVal);
-    }
-}
-
-TEST(WaveformCacheTest, BestLevel)
-{
-    WaveformCache cache;
-    auto sine = generateSine(440.0f, 48000, 1.0f, 1);
-
-    cache.computeFromSamples(
-        1, sine.data(), static_cast<int64_t>(sine.size()), 1, 48000);
-
-    const auto* data = cache.get(1);
-    ASSERT_NE(data, nullptr);
-
-    // Request at different zoom levels
-    auto* level256  = data->bestLevel(256);
-    auto* level1024 = data->bestLevel(1024);
-    auto* level5000 = data->bestLevel(5000);
-
-    ASSERT_NE(level256, nullptr);
-    ASSERT_NE(level1024, nullptr);
-    ASSERT_NE(level5000, nullptr);
-
-    EXPECT_EQ(level256->samplesPerPeak, 256u);
-    EXPECT_EQ(level1024->samplesPerPeak, 1024u);
-    EXPECT_EQ(level5000->samplesPerPeak, 4096u); // Best fit ≤ 5000
-}
-
-TEST(WaveformCacheTest, GetPeaks)
-{
-    WaveformCache cache;
-    auto sine = generateSine(440.0f, 48000, 1.0f, 1);
-
-    cache.computeFromSamples(
-        1, sine.data(), static_cast<int64_t>(sine.size()), 1, 48000);
-
-    // Get peaks for the first 10000 frames at 256 spp
-    auto peaks = cache.getPeaks(1, 0, 10000, 256, 0);
-    EXPECT_GT(peaks.size(), 0u);
-
-    // Peaks should capture the sine wave envelope
-    for (const auto& peak : peaks) {
-        EXPECT_LE(peak.minVal, peak.maxVal);
-        EXPECT_GE(peak.minVal, -1.1f);  // Allow slight overshoot
-        EXPECT_LE(peak.maxVal, 1.1f);
-    }
-}
-
-TEST(WaveformCacheTest, StereoWaveform)
-{
-    WaveformCache cache;
-    auto sine = generateSine(440.0f, 48000, 0.5f, 2);
-
-    bool ok = cache.computeFromSamples(
-        2, sine.data(), static_cast<int64_t>(sine.size() / 2), 2, 48000);
-    EXPECT_TRUE(ok);
-
-    const auto* data = cache.get(2);
-    ASSERT_NE(data, nullptr);
-    EXPECT_EQ(data->channels, 2);
-
-    // Get peaks for channel 0
-    auto peaksL = cache.getPeaks(2, 0, 24000, 256, 0);
-    EXPECT_GT(peaksL.size(), 0u);
-
-    // Get peaks for channel 1
-    auto peaksR = cache.getPeaks(2, 0, 24000, 256, 1);
-    EXPECT_GT(peaksR.size(), 0u);
-
-    // Both channels have same data in this test
-    EXPECT_EQ(peaksL.size(), peaksR.size());
-}
-
-TEST(WaveformCacheTest, RemoveAndClear)
-{
-    WaveformCache cache;
-    auto sine = generateSine(440.0f, 48000, 0.1f, 1);
-
-    cache.computeFromSamples(
-        1, sine.data(), static_cast<int64_t>(sine.size()), 1, 48000);
-    cache.computeFromSamples(
-        2, sine.data(), static_cast<int64_t>(sine.size()), 1, 48000);
-
-    EXPECT_NE(cache.get(1), nullptr);
-    EXPECT_NE(cache.get(2), nullptr);
-
-    cache.remove(1);
-    EXPECT_EQ(cache.get(1), nullptr);
-    EXPECT_NE(cache.get(2), nullptr);
-
-    cache.clearAll();
-    EXPECT_EQ(cache.get(2), nullptr);
-    EXPECT_EQ(cache.totalMemoryUsage(), 0u);
-}
-
-TEST(WaveformCacheTest, MemoryUsage)
-{
-    WaveformCache cache;
-    auto sine = generateSine(440.0f, 48000, 1.0f, 1);
-
-    EXPECT_EQ(cache.totalMemoryUsage(), 0u);
-
-    cache.computeFromSamples(
-        1, sine.data(), static_cast<int64_t>(sine.size()), 1, 48000);
-
-    EXPECT_GT(cache.totalMemoryUsage(), 0u);
-}
-
-TEST(WaveformCacheTest, DiskCacheRoundTrip)
-{
-    auto cacheDir = testTempDir() / "wf_cache";
-
-    WaveformCache cache;
-    cache.setCacheDirectory(cacheDir);
-    EXPECT_EQ(cache.cacheDirectory(), cacheDir);
-
-    // Generate test WAV
-    auto sine = generateSine(440.0f, 48000, 0.5f, 1);
-    auto wavPath = testTempDir() / "test_disk_cache.wav";
-    ASSERT_TRUE(writeWavFloat32(wavPath, sine.data(),
-                static_cast<int64_t>(sine.size()), 1, 48000));
-
-    // Compute and save
-    cache.computeFromSamples(
-        99, sine.data(), static_cast<int64_t>(sine.size()), 1, 48000);
-
-    // Manually set filePath so saveToDisk can generate key
-    // (computeFromSamples doesn't set it, so we need loadFromDisk to work)
-    cache.saveToDisk(99);
-    // saveToDisk may fail if filePath is empty — that's okay for this test
-
-    // Test loadFromDisk with a separate cache
-    WaveformCache cache2;
-    cache2.setCacheDirectory(cacheDir);
-
-    // Since computeFromSamples doesn't set filePath, loadFromDisk would need
-    // the file. Let's verify the basic disk cache mechanism works.
-    // (A full round-trip needs a filePath, which computeFromSamples does not set.)
-
-    // Cleanup
-    std::error_code ec;
-    std::filesystem::remove_all(cacheDir, ec);
-    std::filesystem::remove(wavPath, ec);
-}
-
-TEST(WaveformCacheTest, InvalidInputs)
-{
-    WaveformCache cache;
-
-    EXPECT_FALSE(cache.computeFromSamples(1, nullptr, 100, 1, 48000));
-    EXPECT_FALSE(cache.computeFromSamples(1, nullptr, 0, 1, 48000));
-
-    float dummy = 0.0f;
-    EXPECT_FALSE(cache.computeFromSamples(1, &dummy, -1, 1, 48000));
-    EXPECT_FALSE(cache.computeFromSamples(1, &dummy, 1, 0, 48000));
-}
-
-TEST(WaveformCacheTest, EmptyGetPeaks)
-{
-    WaveformCache cache;
-
-    // Non-existent media ID
-    auto peaks = cache.getPeaks(999, 0, 1000, 256, 0);
-    EXPECT_TRUE(peaks.empty());
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
 // AudioTrackSource tests (mixer logic verification)
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -1409,8 +1330,6 @@ testing::Environment* const cleanup_env =
 } // namespace
 } // namespace rt
 
-#include "project/Project.h"
-#include "project/ProjectSerializer.h"
 // Marian replay harness (manual): ROUNDTABLE_TEST_RTP=<.rtp> ROUNDTABLE_TEST_AUDIO=<scarlet.mp4>
 // [REPLAY_APPLIKE=1 REPLAY_START=<sec>]. Prints Audio 1 lag vs the source every 2 s.
 namespace rt {

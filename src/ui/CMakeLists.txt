@@ -123,7 +123,6 @@ add_library(roundtable_ui STATIC
     panels/audio/AudioSync.cpp
     panels/audio/AudioSyncPlayer.cpp
     panels/audio/AudioSyncUI.cpp
-    panels/audio/AudioSyncAlign.cpp
     panels/audio/AudioSyncCards.cpp
     panels/audio/AudioSyncData.cpp
     panels/audio/AudioSyncExport.cpp
@@ -175,7 +174,6 @@ add_library(roundtable_ui STATIC
     panels/characters/CharactersPanel.cpp
     panels/characters/PuppetLibrary.cpp
     panels/characters/PuppetLibraryPanel.cpp
-    panels/characters/PuppetCreatorDialog.cpp
     panels/library/LibraryPanel.cpp
     panels/library/LibraryImport.cpp
     panels/backgrounds/BackgroundDownloadPanel.cpp
@@ -235,8 +233,6 @@ add_library(roundtable_ui STATIC
     widgets/TimelineClipWidget.cpp
     widgets/TimelineRuler.cpp
     widgets/NLEScrollBar.cpp
-    widgets/TransportBar.cpp
-    widgets/WaveformWidget.cpp
     widgets/MiniWaveformWidget.cpp
     widgets/VUMeter.cpp
     widgets/ColorWheelWidget.cpp
@@ -257,6 +253,7 @@ add_library(roundtable_ui STATIC
     widgets/ManualMatchDialog.cpp
     widgets/VideoFrameView.cpp
     widgets/DockTitleBar.cpp
+    widgets/NavRail.cpp
     widgets/MediaDragTreeWidget.cpp
 
     # Dialogs

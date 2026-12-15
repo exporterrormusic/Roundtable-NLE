@@ -90,17 +90,12 @@ public:
     /// Load a SPIR-V shader from file.
     VkShaderModule loadShader(const std::filesystem::path& spirvPath);
 
-    /// Destroy a shader module.
-    void destroyShader(VkShaderModule shader);
-
     // ── Pipeline layout ─────────────────────────────────────────────────
 
     /// Create a pipeline layout from push constants and descriptor set layouts.
     VkPipelineLayout createLayout(
         const std::vector<VkPushConstantRange>& pushConstants = {},
         const std::vector<VkDescriptorSetLayout>& descriptorLayouts = {});
-
-    void destroyLayout(VkPipelineLayout layout);
 
     // ── Pipeline creation ───────────────────────────────────────────────
 
@@ -110,15 +105,10 @@ public:
     /// Create a compute pipeline.
     VkPipeline createComputePipeline(const ComputePipelineConfig& config);
 
-    /// Destroy a pipeline.
-    void destroyPipeline(VkPipeline pipeline);
-
     // ── Cache ───────────────────────────────────────────────────────────
 
     /// Save pipeline cache to disk for faster startup next time.
     bool savePipelineCache(const std::filesystem::path& path);
-
-    [[nodiscard]] VkPipelineCache pipelineCache() const noexcept { return m_pipelineCache; }
 
 private:
     VkDevice                        m_device{VK_NULL_HANDLE};

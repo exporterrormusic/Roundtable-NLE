@@ -98,10 +98,6 @@ public:
     /// Unpin a previously pinned texture.
     void unpin(uint64_t mediaId, int64_t frameNumber, uint8_t tier);
 
-    /// Unpin ALL entries (safe to call after fence signals since the GPU
-    /// is done with all previously-submitted work).
-    void unpinAll();
-
     // ── Maintenance ─────────────────────────────────────────────────────
 
     /// Evict all entries (skips pinned entries).

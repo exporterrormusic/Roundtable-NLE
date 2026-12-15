@@ -120,9 +120,6 @@ public:
     [[nodiscard]] bool compile(VkDevice device,
                                const GpuRenderGraphCompileOptions& options = {});
 
-    /// Returns true if compile() has been called successfully.
-    [[nodiscard]] bool isCompiled() const noexcept { return m_compiled; }
-
     // ── Execution ──────────────────────────────────────────────────
 
     /// Execute all passes in topological order into the given command buffer.
@@ -153,16 +150,12 @@ public:
     // ── Accessors ──────────────────────────────────────────────────
 
     [[nodiscard]] size_t passCount() const noexcept { return m_passes.size(); }
-    [[nodiscard]] size_t resourceCount() const noexcept { return m_resources.size(); }
     [[nodiscard]] const RenderPass& pass(uint32_t index) const noexcept { return m_passes[index]; }
     [[nodiscard]] const RenderResource& resource(ResourceId id) const noexcept { return m_resources[id]; }
 
     /// Topological ordering of pass indices.  Only valid after compile().
     [[nodiscard]] const std::vector<uint32_t>& topologicalOrder() const noexcept
         { return m_topologicalOrder; }
-
-    /// Mutable access to passes (for setting up pipeline state before compile).
-    [[nodiscard]] std::vector<RenderPass>& mutablePasses() noexcept { return m_passes; }
 
     /// Debug dump of the graph topology to spdlog.
     void dumpGraph(const char* label = nullptr) const;
@@ -175,7 +168,6 @@ private:
     bool                        m_compiled{false};
 
     // Per-frame state (cleared in reset())
-    uint64_t                    m_currentFrameIndex{0};
     VkQueryPool                 m_timestampQueryPool{VK_NULL_HANDLE};
     bool                        m_timestampQueriesEnabled{false};
     uint32_t                    m_nextTimestampIndex{0};
@@ -192,9 +184,6 @@ private:
     /// resource access transitions.
     void computeBarriers();
 
-    /// Find the last pass that wrote to a given resource.
-    [[nodiscard]] int findLastWriter(ResourceId resId) const;
-
     // ── Execution helpers ──────────────────────────────────────────
 
     /// Execute a single pass into the command buffer.
@@ -203,16 +192,11 @@ private:
     /// Insert a single image barrier into the command buffer.
     void insertImageBarrier(VkCommandBuffer cmd, const ImageBarrier& barrier);
 
-    /// Resolve GPU timestamp queries after a fence signal.
-    void resolveTimestampQueries(GpuRenderGraphFrameStats& stats);
-
     // ── Resource management ────────────────────────────────────────
 
-    /// Allocate transient resources (textures, buffers) for this frame.
-    bool allocateTransientResources(VkDevice device);
-
-    /// Free transient resources.
-    void freeTransientResources(VkDevice device);
+    /// Warn about resources declared transient: the graph does not allocate
+    /// them, so the caller must declare every resource external.
+    void warnUnsupportedTransients() const;
 };
 
 } // namespace rt::render_graph

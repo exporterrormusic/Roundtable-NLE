@@ -120,9 +120,6 @@ public:
     /// overlay + border to indicate the effect will be applied on drop.
     void setEffectHighlightClipIds(std::unordered_set<uint64_t> clipIds);
 
-    /// Convenience wrapper for a single highlighted clip.
-    void setEffectHighlightClipId(uint64_t clipId);
-
     /// Set / clear the gap selection highlight.  Draws a translucent rectangle
     /// between startTick and endTick to indicate a selected gap.
     void setGapHighlight(int64_t startTick, int64_t endTick);
@@ -155,10 +152,8 @@ private:
     const TimelineLayoutEngine* m_engine{nullptr};
     const Track*                m_track{nullptr};
     size_t                      m_trackIndex{0};
-    std::vector<size_t>         m_selectedClips;
     std::unordered_set<size_t>   m_selectedSet;     // O(1) lookup during paint
     size_t                      m_selectedTransitionIndex{SIZE_MAX};
-    std::vector<size_t>         m_draggedClips;
     std::unordered_set<size_t>   m_draggedSet;      // O(1) lookup during paint
     int64_t                     m_playheadTick{0};
     double                      m_lastPaintedPlayheadPx{-1000};

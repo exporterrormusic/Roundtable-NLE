@@ -691,9 +691,7 @@ void SpinePreviewWidget::renderMultiLayer(QPainter& painter)
             layer.boundsCached = true;
         }
 
-        float bw = layer.boundsW;
         float bh = layer.boundsH;
-        if (bw < 1.0f) bw = 400.0f;
         if (bh < 1.0f) bh = 700.0f;
 
         // Fit character to ~85% of widget height, then multiply by preset scale

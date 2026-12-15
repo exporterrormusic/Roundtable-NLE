@@ -6,10 +6,216 @@
  */
 
 #include <gtest/gtest.h>
+#include "spine/ShotPreset.h"
+
+#include <filesystem>
+#include <fstream>
+#include <random>
+
+namespace {
+class ShotPresetSafety : public ::testing::Test {
+protected:
+    std::filesystem::path root;
+    rt::ShotPresetManager manager;
+
+    void SetUp() override
+    {
+        auto candidate = std::filesystem::temp_directory_path() /
+                         ("roundtable-presets-" + std::to_string(std::random_device{}()));
+        ASSERT_TRUE(std::filesystem::create_directory(candidate));
+        root = std::move(candidate);
+    }
+
+    void TearDown() override
+    {
+        if (!root.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+            EXPECT_FALSE(ec) << ec.message();
+        }
+    }
+
+    static std::string bytes(const std::filesystem::path& path)
+    {
+        std::ifstream file(path, std::ios::binary);
+        return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    }
+
+    static rt::ShotPreset shot(const std::string& show, const std::string& name, float zoom = 1.0f)
+    {
+        rt::ShotPreset preset(name);
+        preset.setShow(show);
+        preset.setCameraZoom(zoom);
+        return preset;
+    }
+};
+
+TEST_F(ShotPresetSafety, ScanNeverMovesLegacyFilesOrWritesRegistry)
+{
+    const auto legacy = shot("Show", "Intro").toJson();
+    std::ofstream(root / "original.json", std::ios::binary) << legacy;
+    EXPECT_EQ(manager.scan(root), 1);
+    EXPECT_TRUE(manager.hasPreset("Show", "Intro"));
+    EXPECT_EQ(bytes(root / "original.json"), legacy);
+    EXPECT_FALSE(std::filesystem::exists(root / "Show"));
+    EXPECT_FALSE(std::filesystem::exists(root / "_shows.json"));
+}
+
+TEST_F(ShotPresetSafety, ConflictingLegacyAndShowCopiesBothSurviveScan)
+{
+    const auto legacy = shot("Show", "Intro", 2).toJson();
+    const auto current = shot("Show", "Intro", 3).toJson();
+    ASSERT_TRUE(std::filesystem::create_directory(root / "Show"));
+    std::ofstream(root / "Intro.json", std::ios::binary) << legacy;
+    std::ofstream(root / "Show/Intro.json", std::ios::binary) << current;
+    ASSERT_EQ(manager.scan(root), 1);
+    ASSERT_TRUE(manager.load("Show", "Intro"));
+    EXPECT_FLOAT_EQ(manager.load("Show", "Intro")->cameraZoom(), 3);
+    EXPECT_EQ(bytes(root / "Show/Intro.json"), current);
+    EXPECT_EQ(bytes(root / "Intro.json"), legacy);
+}
+
+TEST_F(ShotPresetSafety, FilenameAliasesAndReservedNamesCannotOverwriteExistingFiles)
+{
+    manager.scan(root);
+    ASSERT_TRUE(manager.save(shot("", "A_B")));
+    const auto original = bytes(root / "A_B.json");
+    EXPECT_FALSE(manager.save(shot("", "A:B", 2)));
+    EXPECT_FALSE(manager.save(shot("", "a_b", 3)));
+    EXPECT_EQ(bytes(root / "A_B.json"), original);
+    std::ofstream(root / "_shows.json") << "[]";
+    EXPECT_FALSE(manager.save(shot("", "_shows")));
+    EXPECT_EQ(bytes(root / "_shows.json"), "[]");
+}
+
+TEST_F(ShotPresetSafety, SaveAndDeleteRefuseExternallyReplacedPreset)
+{
+    manager.scan(root);
+    ASSERT_TRUE(manager.save(shot("", "Scene")));
+    const auto content = shot("", "Changed externally", 4).toJson();
+    std::ofstream(root / "Scene.json", std::ios::binary) << content;
+    EXPECT_FALSE(manager.save(shot("", "Scene", 2)));
+    EXPECT_FALSE(manager.remove("Scene"));
+    EXPECT_EQ(bytes(root / "Scene.json"), content);
+    EXPECT_TRUE(manager.hasPreset("Scene"));
+}
+
+TEST_F(ShotPresetSafety, FailedSidecarWriteReportsErrorAndKeepsPreviousAlias)
+{
+    manager.scan(root);
+    manager.setAlias("A", "Original");
+    const auto original = bytes(root / "_aliases.json");
+    ASSERT_FALSE(original.empty());
+    ASSERT_TRUE(std::filesystem::create_directory(root / "_aliases.json.tmp"));
+    EXPECT_FALSE(manager.setAlias("A", "Changed"));
+    EXPECT_FALSE(manager.lastError().empty());
+    EXPECT_EQ(manager.displayNameFor("A"), "Original");
+    EXPECT_EQ(bytes(root / "_aliases.json"), original);
+}
+
+TEST_F(ShotPresetSafety, ExplicitMigrationVerifiesUnknownFieldsAndArchivesOriginalBytes)
+{
+    const auto source = root / "Old shot.json";
+    const std::string json = R"({"name":"Intro","show":"Talk","future":{"option":123}})";
+    std::ofstream(source, std::ios::binary) << json;
+    ASSERT_EQ(manager.scan(root), 1);
+    ASSERT_EQ(manager.legacyPresets().size(), 1u);
+    EXPECT_EQ(manager.legacyPresets().front().destination, root / "Talk/Intro.json");
+    ASSERT_TRUE(manager.migrateLegacyPreset(source)) << manager.lastError();
+    EXPECT_TRUE(manager.legacyPresets().empty());
+    EXPECT_FALSE(std::filesystem::exists(source));
+    EXPECT_EQ(bytes(root / "Talk/Intro.json"), json);
+    EXPECT_EQ(bytes(root / "_legacy/Old shot.json"), json);
+    EXPECT_EQ(manager.scan(root), 1);
+    EXPECT_FALSE(manager.migrateLegacyPreset(source));
+}
+
+TEST_F(ShotPresetSafety, MigrationKeepsConflictsAndCanResumeAfterArchiveFailure)
+{
+    const auto source = root / "Old.json";
+    const auto destination = root / "Talk/Intro.json";
+    const auto original = shot("Talk", "Intro").toJson();
+    const auto different = shot("Talk", "Intro", 4).toJson();
+    std::ofstream(source, std::ios::binary) << original;
+    ASSERT_TRUE(std::filesystem::create_directory(root / "Talk"));
+    std::ofstream(destination, std::ios::binary) << different;
+    manager.scan(root);
+    EXPECT_FALSE(manager.migrateLegacyPreset(source));
+    EXPECT_EQ(bytes(source), original);
+    EXPECT_EQ(bytes(destination), different);
+    ASSERT_TRUE(std::filesystem::remove(destination));
+    manager.scan(root);
+    ASSERT_TRUE(std::filesystem::create_directory(root / "_legacy"));
+    const auto archive = root / "_legacy/Old.json";
+    std::ofstream(archive) << "previous archive";
+    EXPECT_FALSE(manager.migrateLegacyPreset(source));
+    EXPECT_EQ(bytes(source), original);
+    EXPECT_EQ(bytes(destination), original);
+    EXPECT_EQ(bytes(archive), "previous archive");
+    ASSERT_TRUE(std::filesystem::remove(archive));
+    manager.scan(root);
+    EXPECT_TRUE(manager.migrateLegacyPreset(source)) << manager.lastError();
+    EXPECT_EQ(bytes(archive), original);
+}
+
+TEST_F(ShotPresetSafety, RenameRefusesCollisionAndInterruptedStagingThenPreservesUnicode)
+{
+    manager.scan(root);
+    ASSERT_TRUE(manager.saveNew(shot("", "Original")));
+    ASSERT_TRUE(manager.saveNew(shot("", "Existing")));
+    const auto before = bytes(root / "Original.json");
+    const auto other = bytes(root / "Existing.json");
+    EXPECT_FALSE(manager.saveRenamed("Original", shot("", "Existing", 3)));
+    EXPECT_EQ(bytes(root / "Existing.json"), other);
+    std::ofstream(root / "New.json.tmp") << "partial";
+    EXPECT_FALSE(manager.saveRenamed("Original", shot("", "New")));
+    EXPECT_EQ(bytes(root / "New.json.tmp"), "partial");
+    EXPECT_EQ(bytes(root / "Original.json"), before);
+    const std::string show = "\xe6\x9d\xb1";
+    const std::string name = "\xc3\x89pisode 1";
+    ASSERT_TRUE(manager.saveRenamed("Original", shot(show, name))) << manager.lastError();
+    EXPECT_TRUE(std::filesystem::exists(root / u8"東/Épisode 1.json"));
+    EXPECT_FALSE(std::filesystem::exists(root / "Original.json"));
+    EXPECT_EQ(manager.scan(root), 2);
+    EXPECT_TRUE(manager.hasPreset(show, name));
+}
+
+TEST_F(ShotPresetSafety, RefusesTraversalDeviceNamesAndRedirectedShowDirectories)
+{
+    const auto dir = root / "shots";
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    manager.scan(dir);
+    for (auto name : {"..", "CON", "aux.txt", "lpt3", "a.", "a ", "A/B", "B\\C", "_aliases"})
+        EXPECT_FALSE(manager.save(shot("", name))) << name;
+    EXPECT_FALSE(manager.save(shot("..", "Escape")));
+    EXPECT_FALSE(manager.save(shot("Thumbnails", "Escape")));
+    EXPECT_FALSE(std::filesystem::exists(root / "Escape.json"));
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(root, dir / "Redirect", ec);
+    if (!ec) {
+        EXPECT_FALSE(manager.save(shot("Redirect", "Escape")));
+        EXPECT_FALSE(std::filesystem::exists(root / "Escape.json"));
+    }
+}
+
+TEST_F(ShotPresetSafety, MalformedSidecarsAndUntrackedDestinationsStayIntact)
+{
+    std::ofstream(root / "_shows.json") << "[\"Broken\"";
+    manager.scan(root);
+    EXPECT_FALSE(manager.addShow("News"));
+    EXPECT_TRUE(manager.knownShows().empty());
+    EXPECT_EQ(bytes(root / "_shows.json"), "[\"Broken\"");
+    std::ofstream(root / "New.json") << "recording";
+    EXPECT_FALSE(manager.saveNew(shot("", "New")));
+    EXPECT_EQ(bytes(root / "New.json"), "recording");
+}
+} // namespace
 
 #ifdef ROUNDTABLE_HAS_SPINE
 
 #include "spine/SpineAtlas.h"
+#include "spine/AnimationVideoCache.h"
+#include "PathUtils.h"
 #include "spine/SpineAnimation.h"
 #include "spine/SpineEngine.h"
 #include "spine/ModelManager.h"
@@ -18,6 +224,33 @@
 #include <spine/Animation.h>
 #include <spine/AnimationState.h>
 #include <spine/SkeletonData.h>
+
+TEST_F(ShotPresetSafety, AnimationScanPreservesMastersAndPartialFiles)
+{
+    namespace fs = std::filesystem;
+    const auto outfit = root / "ProRes" / "Person" / "Outfit";
+    ASSERT_TRUE(fs::create_directories(outfit));
+    std::ofstream(outfit / "idle.rendering") << "unknown owner";
+    std::ofstream(outfit / "idle.mov") << "master";
+    std::ofstream(outfit / "idle.mp4") << "partial";
+    std::ofstream(outfit / "empty.webm") << "";
+    std::ofstream(outfit / "run.mov") << "legacy";
+    std::ofstream(outfit / "run.mp4") << "packed";
+    rt::AnimationVideoCache cache(nullptr, rt::pathToUtf8(root), rt::pathToUtf8(root));
+    cache.scanCacheDirectory();
+    cache.scanCacheDirectory();
+    EXPECT_EQ(cache.entryCount(), 1u);
+    EXPECT_FALSE(cache.hasVideo("Person", "Outfit", "idle"));
+    EXPECT_EQ(bytes(outfit / "idle.mov"), "master");
+    EXPECT_EQ(bytes(outfit / "idle.mp4"), "partial");
+    EXPECT_EQ(bytes(outfit / "idle.rendering"), "unknown owner");
+    EXPECT_TRUE(fs::exists(outfit / "empty.webm"));
+    const auto* run = cache.getEntry("Person", "Outfit", "run");
+    ASSERT_NE(run, nullptr);
+    EXPECT_EQ(run->videoPath, outfit / "run.mp4");
+    EXPECT_EQ(run->skelModTime, fs::last_write_time(outfit / "run.mp4"));
+    EXPECT_EQ(bytes(outfit / "run.mov"), "legacy");
+}
 
 #include <filesystem>
 #include <fstream>

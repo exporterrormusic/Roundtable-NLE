@@ -49,6 +49,9 @@ public:
     int         frees{0};
     QJsonObject freeRequest;
     QStringList released;
+    QStringList kept;
+    QStringList cancelled;
+    QByteArray video{"FAKE-MP4-BYTES"};
     QStringList sweeps;
     bool        batchNodesInstalled{true};
     QStringList nodeQueries;
@@ -98,6 +101,9 @@ private:
             return;
         }
         if (path == QLatin1String("/queue")) {
+            if (method == "POST")
+                for (const auto& id : QJsonDocument::fromJson(body).object().value("delete").toArray())
+                    cancelled << id.toString();
             reply(s, 200, R"({"queue_running":[[1,"other-job"]],"queue_pending":[]})");
             return;
         }
@@ -161,7 +167,7 @@ private:
         }
         if (path.startsWith(QLatin1String("/view"))) {
             downloads << QUrlQuery(QUrl(path)).queryItemValue("filename");
-            reply(s, 200, "FAKE-MP4-BYTES", "video/mp4"); return;
+            reply(s, 200, video, "video/mp4"); return;
         }
         if (path.startsWith(QLatin1String("/object_info/"))) {   // real shape: {type: info}, or {} if unknown
             const QString type = QUrl::fromPercentEncoding(path.mid(13).toUtf8());
@@ -177,6 +183,10 @@ private:
         if (path == QLatin1String("/free")) { ++frees; freeRequest = QJsonDocument::fromJson(body).object(); reply(s, 200, "{}"); return; }
         if (path == QLatin1String("/roundtable_batch/sweep")) {
             sweeps << QJsonDocument::fromJson(body).object().value("batch_id").toString();
+            reply(s, 200, "{}"); return;
+        }
+        if (path == QLatin1String("/roundtable_batch/keep")) {
+            kept << QJsonDocument::fromJson(body).object().value("artifact_key").toString();
             reply(s, 200, "{}"); return;
         }
         if (path == QLatin1String("/roundtable_batch/release")) {
@@ -333,7 +343,7 @@ TEST_F(ComfyRunnerTest, SwitchingInstallationsDoesNotSubmitToThePreviousQueue)
     ASSERT_TRUE(waitFinished(runner, &stopped));
     EXPECT_TRUE(stopped);
     EXPECT_TRUE(fake.prompts.isEmpty());
-    EXPECT_TRUE(logs.join('\n').contains("queue must be idle"));
+    EXPECT_TRUE(logs.join('\n').contains("Another ComfyUI installation"));
 }
 
 TEST_F(ComfyRunnerTest, RendersEveryShotAndFillsTheWorkflow)
@@ -375,7 +385,7 @@ TEST_F(ComfyRunnerTest, RendersEveryShotAndFillsTheWorkflow)
     EXPECT_EQ(inputs(p2, "10").value("image").toString(), "rt_ref_closeup_cu.png");
     EXPECT_EQ(inputs(p2, "87").value("value").toString(), "calm");   // workflow's
     EXPECT_EQ(inputs(p2, "84").value("seed").toInt(), 153);          // workflow's
-    EXPECT_TRUE(QTest::qWaitFor([&]() { return fake.frees == 1; }, 3000));   // VRAM back to editing
+    EXPECT_EQ(fake.frees, 0);
 }
 
 TEST_F(ComfyRunnerTest, ReferencesAreCappedAt1080pBeforeUploadWithoutChangingOriginals)
@@ -464,9 +474,8 @@ TEST_F(ComfyRunnerTest, StagedBatchGroupsReferencesWithoutChangingShotIdentity)
     }
     EXPECT_EQ(inputs(fake.prompts[0], "10").value("image").toString(), "rt_ref_wide_wide.png");
     EXPECT_EQ(inputs(fake.prompts[2], "10").value("image").toString(), "rt_ref_closeup_cu.png");
-    ASSERT_TRUE(QTest::qWaitFor([&]() { return fake.frees == 1 && fake.released.size() == 3; }, 3000));
-    EXPECT_FALSE(fake.freeRequest.value("free_memory").toBool());
-    EXPECT_TRUE(fake.freeRequest.value("unload_models").toBool());
+    EXPECT_EQ(fake.released.size(), 3);
+    EXPECT_EQ(fake.frees, 0);
     EXPECT_EQ(fake.uploads.size(), 5); // two references and three driving clips, uploaded once
     EXPECT_EQ(fake.downloads, (QStringList{"out_7.mov", "out_8.mov", "out_9.mov"}));
     EXPECT_FALSE(QFileInfo::exists(dir.filePath("ComfyUI Cache")));
@@ -481,9 +490,17 @@ TEST_F(ComfyRunnerTest, StagedBatchGroupsReferencesWithoutChangingShotIdentity)
     EXPECT_EQ(single.released, (QStringList{runner.jobs().front().artifactKey}));
     EXPECT_EQ(single.downloads, (QStringList{"out_3.mov"}));
     EXPECT_FALSE(QFileInfo::exists(dir.filePath("ComfyUI Cache")));
-    ASSERT_EQ(single.sweeps.size(), 1);
-    EXPECT_TRUE(runner.jobs().front().artifactKey.startsWith(single.sweeps.front() + "_"));
-    EXPECT_EQ(fake.sweeps.size(), 1);
+    EXPECT_TRUE(single.sweeps.isEmpty());
+    EXPECT_TRUE(fake.sweeps.isEmpty());
+
+    single.video.clear();
+    runner.start(c, {jobs.front()});
+    ASSERT_TRUE(waitFinished(runner));
+    const auto& failed = runner.jobs().front();
+    EXPECT_EQ(failed.state, RenderJob::State::Failed);
+    EXPECT_TRUE(failed.outputFile.isEmpty());
+    ASSERT_TRUE(QTest::qWaitFor([&]() { return single.kept.contains(failed.artifactKey); }, 3000));
+    EXPECT_FALSE(single.released.contains(failed.artifactKey));
 }
 
 TEST_F(ComfyRunnerTest, LiveStagedBatch)
@@ -841,23 +858,52 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), Stats).serve_forever()
     EXPECT_EQ(lines.filter("Switching ComfyUI installations").size(), 2);
 }
 
-TEST_F(ComfyRunnerTest, StopInterruptsTheRunningRender)
+TEST_F(ComfyRunnerTest, StopDetachesOnlyOurPromptOnSharedServer)
 {
     FakeComfy fake;
-    ComfyRunner runner;
+    ComfyRunner runner, other;
     auto cfg = config(fake);
     cfg.pollIntervalMs = 60000;   // stay "rendering"
     runner.start(cfg, twoJobs());
     ASSERT_TRUE(QTest::qWaitFor([&]() { return fake.prompts.size() == 1; }, 10000));
+    other.start(cfg, twoJobs());
+    ASSERT_TRUE(QTest::qWaitFor([&]() { return fake.prompts.size() == 2; }, 10000));
     bool stopped = false;
     QObject::connect(&runner, &ComfyRunner::finished, [&](int, int, bool s) { stopped = s; });
     runner.stop();
     EXPECT_TRUE(stopped);
     EXPECT_FALSE(runner.isRunning());
-    EXPECT_TRUE(QTest::qWaitFor([&]() { return fake.interrupts == 1; }, 3000));
-    // Stop hands the VRAM back: the models are unloaded like after a finished batch.
-    EXPECT_TRUE(QTest::qWaitFor([&]() { return fake.frees == 1; }, 3000));
-    EXPECT_TRUE(fake.freeRequest.value("unload_models").toBool());
+    ASSERT_TRUE(QTest::qWaitFor([&]() { return !fake.cancelled.isEmpty(); }, 3000));
+    EXPECT_EQ(fake.cancelled, QStringList{"p1"});
+    EXPECT_TRUE(other.isRunning());
+    other.stop();
+    ASSERT_TRUE(QTest::qWaitFor([&]() { return fake.cancelled.size() == 2; }, 3000));
+    EXPECT_EQ(fake.cancelled.last(), "p2");
+    EXPECT_EQ(fake.interrupts, 0);
+    EXPECT_EQ(fake.frees, 0);
+    EXPECT_TRUE(fake.sweeps.isEmpty());
+}
+
+TEST_F(ComfyRunnerTest, AttachedRetryDoesNotRunConfiguredLauncherAndStreamsLargeVideo)
+{
+    FakeComfy fake;
+    fake.failFirstN = 1;
+    fake.video = QByteArray(3 * 1024 * 1024 + 1, 'v');
+    auto cfg = config(fake);
+    cfg.launcher = dir.filePath("untouched.bat");
+    QFile launcher(cfg.launcher);
+    ASSERT_TRUE(launcher.open(QIODevice::WriteOnly));
+    launcher.write("@echo invoked>invoked.txt\r\n");
+    launcher.close();
+    ComfyRunner runner;
+    runner.start(cfg, {twoJobs().front()});
+    ASSERT_TRUE(waitFinished(runner));
+    ASSERT_FALSE(QFileInfo::exists(dir.filePath("invoked.txt")));
+    EXPECT_EQ(fake.prompts.size(), 2);
+    QFile file(runner.jobs().front().outputFile);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), fake.video);
+    EXPECT_EQ(fake.frees, 0);
 }
 
 // ─── ComfyUI event feed (WebSocket frames) ─────────────────────────────────

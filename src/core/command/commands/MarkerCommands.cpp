@@ -1,11 +1,9 @@
 /*
- * MarkerCommands — implementation of marker undo/redo commands.
+ * MarkerCommands — implementation of the marker undo/redo command.
  */
 
 #include "command/commands/MarkerCommands.h"
 #include "timeline/Timeline.h"
-
-#include <algorithm>
 
 namespace rt {
 
@@ -40,35 +38,6 @@ void AddMarkerCommand::undo()
 std::string AddMarkerCommand::description() const
 {
     return "Add Marker";
-}
-
-// ─── RemoveMarkerCommand ─────────────────────────────────────────────────────
-
-RemoveMarkerCommand::RemoveMarkerCommand(Timeline* timeline, size_t index)
-    : m_timeline(timeline)
-    , m_index(index)
-{
-}
-
-void RemoveMarkerCommand::execute()
-{
-    // Save marker data before removing
-    const auto& markers = m_timeline->markers();
-    if (m_index < markers.size()) {
-        m_marker = markers[m_index];
-    }
-    m_timeline->removeMarker(m_index);
-}
-
-void RemoveMarkerCommand::undo()
-{
-    // Re-add the saved marker
-    m_timeline->addMarker(m_marker.time, m_marker.label, m_marker.color);
-}
-
-std::string RemoveMarkerCommand::description() const
-{
-    return "Remove Marker";
 }
 
 } // namespace rt

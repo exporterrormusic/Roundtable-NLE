@@ -50,6 +50,10 @@
 #include <fstream>
 #include <filesystem>
 #include <cstdlib>
+#include <cstdio>
+#include <chrono>
+#include <iterator>
+#include <string>
 
 // ─── Vulkan context for GPU tests ───────────────────────────────────────────
 
@@ -218,6 +222,35 @@ protected:
 
     bool hasGPU() const { return g_vk != nullptr && g_vk->valid; }
 };
+
+TEST(CompositeEnginePolicyTest, ProducerWaitsKeepEveryTimelineAndHighestEndpoint)
+{
+    rt::GpuWorkSubmission::TimelineWaits waits;
+    const auto a = reinterpret_cast<VkSemaphore>(uintptr_t{1});
+    const auto b = reinterpret_cast<VkSemaphore>(uintptr_t{2});
+    waits.add(VK_NULL_HANDLE, 7);
+    waits.add(a, 0);
+    EXPECT_EQ(waits.size(), 0u);
+    waits.add(a, 4);
+    waits.add(b, 19);
+    waits.add(a, 21);
+    waits.add(b, 3);
+    ASSERT_EQ(waits.size(), 2u);
+    EXPECT_EQ(waits.value(0), 21u);
+    EXPECT_EQ(waits.value(1), 19u);
+}
+
+TEST(CompositeEnginePolicyTest, TemporalArenaAccountsForPaddingAndStorageLimits)
+{
+    using T = rt::TemporalInterpolator;
+    constexpr uint64_t bytes = (29ull * 1920 * 1088 + 64) * 4;
+    EXPECT_EQ(T::checkedArenaBytes(1920, 1080, bytes, bytes), bytes);
+    EXPECT_EQ(T::checkedArenaBytes(1920, 1080, 128ull << 20, bytes), 0u);
+    EXPECT_EQ(T::checkedArenaBytes(1920, 1080, bytes, bytes - 1), 0u);
+    EXPECT_EQ(T::checkedArenaBytes(1, 1, bytes, bytes), (29ull * 64 * 64 + 64) * 4);
+    EXPECT_EQ(T::checkedArenaBytes(0, 8, bytes, bytes), 0u);
+    EXPECT_EQ(T::checkedArenaBytes(UINT32_MAX, UINT32_MAX, UINT64_MAX, UINT64_MAX), 0u);
+}
 
 TEST_F(CompositorTest, GPU_SubmissionSlotRetainsLeaseThroughFenceBoundary)
 {
@@ -642,7 +675,9 @@ static bool renderTemporalPixels(rt::TemporalInterpolator& interpolator,
                                  uint32_t width, uint32_t height,
                                  float phase, int32_t mode,
                                  uint32_t layerIndex,
-                                 std::vector<uint8_t>& pixels)
+                                 std::vector<uint8_t>& pixels,
+                                 uint64_t maxNetworkPixels =
+                                     rt::TemporalInterpolator::kMaxNetworkPixels)
 {
     rt::Texture output;
     rt::TextureConfig outputCfg;
@@ -662,7 +697,7 @@ static bool renderTemporalPixels(rt::TemporalInterpolator& interpolator,
     const bool recorded = interpolator.render(
         cmd, output.imageView(), sourceA.descriptorInfo(),
         sourceB.descriptorInfo(), width, height, phase, mode,
-        false, false, 0, layerIndex);
+        false, false, 0, layerIndex, maxNetworkPixels);
     output.transitionLayout(cmd, VK_IMAGE_LAYOUT_GENERAL,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     g_vk->cmdPool.endSingleTime(cmd, g_vk->device.graphicsQueue());
@@ -782,7 +817,12 @@ TEST_F(CompositorTest, GPU_Compositor_RepeatedReadback)
     std::vector<uint8_t> firstReadback;
     std::vector<uint8_t> secondReadback;
     ASSERT_TRUE(compositor.readbackOutput(firstReadback));
+    const auto slot = compositor.outputSlot();
+    const auto previous = compositor.readbackGeneration(slot);
     ASSERT_TRUE(compositor.readbackOutput(secondReadback));
+    std::vector<uint8_t> stale;
+    EXPECT_FALSE(compositor.mapAndCopyReadbackSlot(slot, stale, previous));
+    EXPECT_TRUE(stale.empty());
 
     EXPECT_EQ(firstReadback.size(), 16u * 16u * 4u);
     EXPECT_EQ(secondReadback.size(), firstReadback.size());
@@ -1450,7 +1490,7 @@ TEST_F(CompositorTest, GPU_TemporalInterpolator_InitShutdown)
     if (!hasGPU()) GTEST_SKIP() << "No Vulkan GPU available";
 
     rt::TemporalInterpolator interpolator;
-    EXPECT_TRUE(interpolator.init(g_vk->device));
+    EXPECT_TRUE(interpolator.init(g_vk->device, g_vk->allocator.handle()));
     EXPECT_TRUE(interpolator.isInitialized());
     interpolator.shutdown();
     EXPECT_FALSE(interpolator.isInitialized());
@@ -1462,7 +1502,7 @@ TEST_F(CompositorTest, GPU_TemporalInterpolator_FrameBlendingIsDirectMix)
 
     constexpr uint32_t kSize = 8;
     rt::TemporalInterpolator interpolator;
-    ASSERT_TRUE(interpolator.init(g_vk->device));
+    ASSERT_TRUE(interpolator.init(g_vk->device, g_vk->allocator.handle()));
 
     auto blackTex = createSolidTexture(kSize, kSize, 0, 0, 0, 255);
     auto whiteTex = createSolidTexture(kSize, kSize, 255, 255, 255, 255);
@@ -1497,7 +1537,7 @@ TEST_F(CompositorTest, GPU_TemporalInterpolator_OpticalFlowRejectsSceneCut)
 
     constexpr uint32_t kSize = 8;
     rt::TemporalInterpolator interpolator;
-    ASSERT_TRUE(interpolator.init(g_vk->device));
+    ASSERT_TRUE(interpolator.init(g_vk->device, g_vk->allocator.handle()));
     auto blackTex = createSolidTexture(kSize, kSize, 0, 0, 0, 255);
     auto whiteTex = createSolidTexture(kSize, kSize, 255, 255, 255, 255);
 
@@ -1577,7 +1617,7 @@ TEST_F(CompositorTest, GPU_TemporalInterpolator_TracksTwelvePixelMotion)
     auto texB = createRgbaTexture(kWidth, kHeight, frameB);
 
     rt::TemporalInterpolator interpolator;
-    ASSERT_TRUE(interpolator.init(g_vk->device));
+    ASSERT_TRUE(interpolator.init(g_vk->device, g_vk->allocator.handle()));
     rt::Compositor compositor;
     rt::CompositorConfig cfg;
     cfg.outputWidth = kWidth;
@@ -1622,6 +1662,230 @@ TEST_F(CompositorTest, GPU_TemporalInterpolator_TracksTwelvePixelMotion)
         << ", nearest-B MAE=" << nearestBError;
 
     compositor.shutdown();
+    texB.destroy();
+    texA.destroy();
+    interpolator.shutdown();
+}
+
+// The Vulkan RIFE port against PyTorch: tests/data/rife/fixture_200x120.bin
+// holds two 200x120 frames and the reference model's output (Practical-RIFE
+// rife49.pth, fp32, CPU) at two phases.  200x120 pads to 256x128, so the
+// padding path is covered too.  Activations are stored as fp16 on the GPU,
+// so a few 8-bit levels of drift are expected; a layout or indexing bug
+// shows up as tens of levels.
+TEST_F(CompositorTest, GPU_TemporalInterpolator_RifeMatchesPyTorchReference)
+{
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan GPU available";
+
+    std::ifstream in(std::filesystem::path(ROUNDTABLE_TEST_DATA_DIR) /
+                         "rife" / "fixture_200x120.bin",
+                     std::ios::binary);
+    ASSERT_TRUE(in) << "fixture missing";
+    char magic[8]{};
+    uint32_t header[3]{};
+    in.read(magic, 8);
+    in.read(reinterpret_cast<char*>(header), sizeof(header));
+    ASSERT_EQ(std::string(magic, 8), "RIFEFIX1");
+    const uint32_t width = header[0];
+    const uint32_t height = header[1];
+    const uint32_t phaseCount = header[2];
+    const size_t rgbaBytes = static_cast<size_t>(width) * height * 4;
+    std::vector<uint8_t> frameA(rgbaBytes), frameB(rgbaBytes);
+    in.read(reinterpret_cast<char*>(frameA.data()), rgbaBytes);
+    in.read(reinterpret_cast<char*>(frameB.data()), rgbaBytes);
+
+    rt::TemporalInterpolator interpolator;
+    ASSERT_TRUE(interpolator.init(g_vk->device, g_vk->allocator.handle()));
+    ASSERT_TRUE(interpolator.hasNeuralFlow())
+        << "assets/models/rife/rife49.bin missing or invalid";
+    auto texA = createRgbaTexture(width, height, frameA);
+    auto texB = createRgbaTexture(width, height, frameB);
+    rt::Compositor compositor;
+    rt::CompositorConfig cfg;
+    cfg.outputWidth = width;
+    cfg.outputHeight = height;
+    ASSERT_TRUE(compositor.init(g_vk->device, g_vk->allocator, g_vk->cmdPool,
+                                g_vk->device.graphicsQueue(), cfg));
+    compositor.setOutputSwizzleRB(false);
+    compositor.setPreserveAlpha(true);
+
+    for (uint32_t pi = 0; pi < phaseCount; ++pi) {
+        float phase = 0.0f;
+        in.read(reinterpret_cast<char*>(&phase), sizeof(phase));
+        std::vector<uint8_t> reference(static_cast<size_t>(width) * height * 3);
+        in.read(reinterpret_cast<char*>(reference.data()), reference.size());
+        ASSERT_TRUE(in);
+
+        std::vector<uint8_t> pixels;
+        ASSERT_TRUE(renderTemporalPixels(interpolator, compositor, texA, texB,
+                                         width, height, phase, 2, pi, pixels));
+        ASSERT_EQ(pixels.size(), rgbaBytes);
+        uint64_t sum = 0, blendSum = 0;
+        int maxDiff = 0;
+        size_t over4 = 0;
+        for (size_t p = 0; p < static_cast<size_t>(width) * height; ++p) {
+            for (int c = 0; c < 3; ++c) {
+                const int ref = reference[p * 3 + c];
+                const int d = std::abs(static_cast<int>(pixels[p * 4 + c]) - ref);
+                sum += d;
+                maxDiff = std::max(maxDiff, d);
+                if (d > 4) ++over4;
+                const float blend = frameA[p * 4 + c] * (1.0f - phase) +
+                                    frameB[p * 4 + c] * phase;
+                blendSum += static_cast<uint64_t>(std::abs(blend - ref));
+            }
+            EXPECT_GE(pixels[p * 4 + 3], 254) << "alpha at pixel " << p;
+        }
+        const double samples = static_cast<double>(width) * height * 3;
+        const double mae = sum / samples;
+        const double over4Fraction = over4 / samples;
+        std::printf("RIFE phase %.2f: MAE %.3f, max %d, >4 levels %.3f%% "
+                    "(frame blend vs reference MAE %.2f)\n",
+                    phase, mae, maxDiff, over4Fraction * 100.0,
+                    blendSum / samples);
+        EXPECT_LT(mae, 0.6) << "phase " << phase;
+        EXPECT_LT(over4Fraction, 0.005) << "phase " << phase;
+    }
+
+    compositor.shutdown();
+    texB.destroy();
+    texA.destroy();
+    interpolator.shutdown();
+}
+
+// Above ~1080p the network analyses a reduced copy and the flow is scaled
+// back up for a full-resolution warp.  A textured block moving 36 px across a
+// 2560x1440 frame must land where it belongs at phase 0.5.
+TEST_F(CompositorTest, GPU_TemporalInterpolator_RifeLargeSourceTracksMotion)
+{
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan GPU available";
+    constexpr uint32_t kW = 2560;
+    constexpr uint32_t kH = 1440;
+    constexpr int kBlockW = 160, kBlockH = 120, kTop = 600;
+    constexpr int kStartA = 900, kStartB = 936, kMid = 918;
+    const auto makeFrame = [](int left) {
+        std::vector<uint8_t> px(static_cast<size_t>(kW) * kH * 4);
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+                uint8_t v = static_cast<uint8_t>(40 + (x / 8 + y / 8) % 2 * 20);
+                const int rx = static_cast<int>(x) - left;
+                const int ry = static_cast<int>(y) - kTop;
+                if (rx >= 0 && rx < kBlockW && ry >= 0 && ry < kBlockH) {
+                    const uint32_t h = static_cast<uint32_t>(
+                        (rx / 6) * 73 + (ry / 6) * 151 + (rx / 6) * (ry / 6) * 17);
+                    v = static_cast<uint8_t>(110 + h % 140);
+                }
+                px[i] = px[i + 1] = px[i + 2] = v;
+                px[i + 3] = 255;
+            }
+        }
+        return px;
+    };
+    const auto frameA = makeFrame(kStartA);
+    const auto frameB = makeFrame(kStartB);
+    const auto expected = makeFrame(kMid);
+    auto texA = createRgbaTexture(kW, kH, frameA);
+    auto texB = createRgbaTexture(kW, kH, frameB);
+    rt::TemporalInterpolator interpolator;
+    ASSERT_TRUE(interpolator.init(g_vk->device, g_vk->allocator.handle()));
+    ASSERT_TRUE(interpolator.hasNeuralFlow());
+    rt::Compositor compositor;
+    rt::CompositorConfig cfg;
+    cfg.outputWidth = kW;
+    cfg.outputHeight = kH;
+    ASSERT_TRUE(compositor.init(g_vk->device, g_vk->allocator, g_vk->cmdPool,
+                                g_vk->device.graphicsQueue(), cfg));
+    std::vector<uint8_t> blended, optical, draft;
+    ASSERT_TRUE(renderTemporalPixels(interpolator, compositor, texA, texB,
+                                     kW, kH, 0.5f, 1, 0, blended));
+    ASSERT_TRUE(renderTemporalPixels(interpolator, compositor, texA, texB,
+                                     kW, kH, 0.5f, 2, 1, optical));
+    // Playback and scrubbing analyse at the smaller draft size.
+    ASSERT_TRUE(renderTemporalPixels(
+        interpolator, compositor, texA, texB, kW, kH, 0.5f, 2, 2, draft,
+        rt::TemporalInterpolator::kDraftNetworkPixels));
+    const auto regionMae = [&expected](const std::vector<uint8_t>& actual) {
+        uint64_t error = 0, samples = 0;
+        for (int y = kTop - 8; y < kTop + kBlockH + 8; ++y) {
+            for (int x = kStartA - 8; x < kStartB + kBlockW + 8; ++x) {
+                const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+                error += static_cast<uint64_t>(std::abs(
+                    static_cast<int>(actual[i]) - static_cast<int>(expected[i])));
+                ++samples;
+            }
+        }
+        return static_cast<double>(error) / static_cast<double>(samples);
+    };
+    const double blendError = regionMae(blended);
+    const double opticalError = regionMae(optical);
+    const double draftError = regionMae(draft);
+    std::printf("RIFE 2560x1440 (reduced network): optical MAE %.2f, "
+                "draft MAE %.2f, blend MAE %.2f\n",
+                opticalError, draftError, blendError);
+    EXPECT_LT(opticalError, blendError * 0.5);
+    EXPECT_LT(draftError, blendError * 0.5);
+
+    compositor.shutdown();
+    texB.destroy();
+    texA.destroy();
+    interpolator.shutdown();
+}
+
+// Frame time and scratch size of the neural path at 1920x1080 (the largest
+// size the network runs at; bigger sources are analysed at this size).
+TEST_F(CompositorTest, GPU_TemporalInterpolator_RifeFullHdTiming)
+{
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan GPU available";
+    constexpr uint32_t kW = 1920;
+    constexpr uint32_t kH = 1080;
+    std::vector<uint8_t> a(static_cast<size_t>(kW) * kH * 4);
+    std::vector<uint8_t> b(a.size());
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+            for (int c = 0; c < 3; ++c) {
+                a[i + c] = static_cast<uint8_t>((x * 7 + y * 3 + c * 50) & 255);
+                b[i + c] = static_cast<uint8_t>(((x + 9) * 7 + y * 3 + c * 50) & 255);
+            }
+            a[i + 3] = b[i + 3] = 255;
+        }
+    }
+    auto texA = createRgbaTexture(kW, kH, a);
+    auto texB = createRgbaTexture(kW, kH, b);
+    rt::TemporalInterpolator interpolator;
+    ASSERT_TRUE(interpolator.init(g_vk->device, g_vk->allocator.handle()));
+    ASSERT_TRUE(interpolator.hasNeuralFlow());
+
+    rt::Texture output;
+    rt::TextureConfig outputCfg;
+    outputCfg.width = kW;
+    outputCfg.height = kH;
+    outputCfg.format = VK_FORMAT_R8G8B8A8_UNORM;
+    outputCfg.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ASSERT_TRUE(output.create(g_vk->allocator.handle(), g_vk->device.handle(),
+                              outputCfg));
+    auto runOnce = [&](bool transition) {
+        VkCommandBuffer cmd = g_vk->cmdPool.beginSingleTime();
+        if (transition)
+            output.transitionLayout(cmd, VK_IMAGE_LAYOUT_UNDEFINED,
+                                    VK_IMAGE_LAYOUT_GENERAL);
+        const bool ok = interpolator.render(
+            cmd, output.imageView(), texA.descriptorInfo(),
+            texB.descriptorInfo(), kW, kH, 0.5f, 2, false, false, 0, 0);
+        g_vk->cmdPool.endSingleTime(cmd, g_vk->device.graphicsQueue());
+        return ok;
+    };
+    ASSERT_TRUE(runOnce(true));   // weight upload + scratch allocation
+    constexpr int kRuns = 10;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < kRuns; ++i) ASSERT_TRUE(runOnce(false));
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count() / kRuns;
+    std::printf("RIFE 1920x1080: %.2f ms per frame (incl. submit + wait)\n", ms);
+    EXPECT_LT(ms, 250.0);
+
+    output.destroy();
     texB.destroy();
     texA.destroy();
     interpolator.shutdown();
@@ -2037,6 +2301,124 @@ TEST_F(CompositorTest, GPU_Transition_Dissolve_Mid)
     EXPECT_NEAR(pixels[ci + 2], 128u, 20u);  // B ≈ 50%
 
     redTex.destroy();
+    blueTex.destroy();
+    transition.shutdown();
+}
+
+// Every transition has to blend the clips as the compositor would draw them
+// outside it, so a clip's opacity mask must hold from the first frame to the
+// last. It used to be dropped, and the masked clip popped in at the end.
+TEST_F(CompositorTest, GPU_Transition_EveryTypeKeepsClipMasks)
+{
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan device";
+
+    rt::TransitionRenderer transition;
+    rt::TransitionConfig cfg;
+    cfg.outputWidth  = 16;
+    cfg.outputHeight = 16;
+    ASSERT_TRUE(transition.init(g_vk->device, g_vk->allocator, g_vk->cmdPool,
+                                g_vk->device.graphicsQueue(), cfg));
+
+    auto redTex   = createSolidTexture(16, 16, 255, 0, 0, 255);
+    auto blueTex  = createSolidTexture(16, 16, 0, 0, 255, 255);
+    auto halfMask = createSolidTexture(16, 16, 128, 128, 128, 255);
+    auto hideMask = createSolidTexture(16, 16, 0, 0, 0, 255);
+
+    rt::TransitionSourceInfo red{redTex.descriptorInfo()};
+    rt::TransitionSourceInfo blue{blueTex.descriptorInfo()};
+    auto masked = [](rt::TransitionSourceInfo src, const rt::Texture& mask) {
+        src.hasMask  = true;
+        src.maskInfo = mask.descriptorInfo();
+        return src;
+    };
+    const size_t ci = (8 * 16 + 8) * 4;
+    std::vector<uint8_t> px;
+
+    for (int type = 0;
+         type <= static_cast<int>(rt::GpuTransitionType::GradientWipe); ++type) {
+        SCOPED_TRACE("transition type " + std::to_string(type));
+        const auto gt = static_cast<rt::GpuTransitionType>(type);
+        // The last frame is clip B through its mask.
+        ASSERT_TRUE(transition.renderSync(red, masked(blue, halfMask), gt, 1.0f));
+        ASSERT_TRUE(transition.readbackOutput(px));
+        EXPECT_NEAR(px[ci + 3], 128, 2);
+        EXPECT_GE(px[ci + 2], 250u);
+        // The first frame is clip A through its mask.
+        ASSERT_TRUE(transition.renderSync(masked(red, halfMask), blue, gt, 0.0f));
+        ASSERT_TRUE(transition.readbackOutput(px));
+        EXPECT_NEAR(px[ci + 3], 128, 2);
+        EXPECT_GE(px[ci + 0], 250u);
+    }
+
+    // Where B is masked out, A fades away without picking up B's colour.
+    for (const auto gt : {rt::GpuTransitionType::Dissolve,
+                          rt::GpuTransitionType::FilmDissolve,
+                          rt::GpuTransitionType::AdditiveDissolve}) {
+        SCOPED_TRACE("dissolve type " + std::to_string(static_cast<int>(gt)));
+        ASSERT_TRUE(transition.renderSync(red, masked(blue, hideMask), gt, 0.5f));
+        ASSERT_TRUE(transition.readbackOutput(px));
+        EXPECT_NEAR(px[ci + 3], 128, 2);
+        EXPECT_GE(px[ci + 0], 250u);
+        EXPECT_LE(px[ci + 2], 2u);
+    }
+
+    redTex.destroy();
+    blueTex.destroy();
+    halfMask.destroy();
+    hideMask.destroy();
+    transition.shutdown();
+}
+
+// The other per-clip state a transition has to apply itself.
+TEST_F(CompositorTest, GPU_Transition_KeepsOpacityAlphaFormatAndChannelOrder)
+{
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan device";
+
+    rt::TransitionRenderer transition;
+    rt::TransitionConfig cfg;
+    cfg.outputWidth  = 16;
+    cfg.outputHeight = 16;
+    ASSERT_TRUE(transition.init(g_vk->device, g_vk->allocator, g_vk->cmdPool,
+                                g_vk->device.graphicsQueue(), cfg));
+    auto redTex  = createSolidTexture(16, 16, 255, 0, 0, 255);
+    // Half-transparent bright red with premultiplied alpha.
+    auto pmaTex  = createSolidTexture(16, 16, 128, 0, 0, 128);
+    auto blueTex = createSolidTexture(16, 16, 0, 0, 255, 255);
+
+    const size_t ci = (8 * 16 + 8) * 4;
+    std::vector<uint8_t> px;
+    auto renderA = [&](const rt::TransitionSourceInfo& a) {
+        return transition.renderSync(
+                   a, rt::TransitionSourceInfo{blueTex.descriptorInfo()},
+                   rt::GpuTransitionType::Dissolve, 0.0f) &&
+               transition.readbackOutput(px);
+    };
+
+    rt::TransitionSourceInfo a{redTex.descriptorInfo()};
+    a.opacity = 0.25f;
+    ASSERT_TRUE(renderA(a));
+    EXPECT_NEAR(px[ci + 3], 64, 2);
+    EXPECT_GE(px[ci + 0], 250u);
+
+    a = rt::TransitionSourceInfo{pmaTex.descriptorInfo()};
+    a.isPMA = true;
+    ASSERT_TRUE(renderA(a));
+    EXPECT_NEAR(px[ci + 3], 128, 2);
+    EXPECT_GE(px[ci + 0], 250u) << "premultiplied colour was darkened twice";
+
+    a = rt::TransitionSourceInfo{redTex.descriptorInfo()};
+    a.needsSwapRB = true;
+    ASSERT_TRUE(renderA(a));
+    EXPECT_LE(px[ci + 0], 2u);
+    EXPECT_GE(px[ci + 2], 250u);
+
+    a = rt::TransitionSourceInfo{redTex.descriptorInfo()};
+    a.content = glm::vec4(0.0f, 0.0f, 0.25f, 1.0f);
+    ASSERT_TRUE(renderA(a));
+    EXPECT_EQ(px[ci + 3], 0u) << "drawn outside the clip's content bounds";
+
+    redTex.destroy();
+    pmaTex.destroy();
     blueTex.destroy();
     transition.shutdown();
 }
@@ -2611,6 +2993,193 @@ TEST_F(CompositorTest, GPU_HologramTintsFadesAndOutlines)
 
     // Far from the square: still fully transparent.
     EXPECT_EQ(out[ParityRig::at(2, 2) + 3], 0);
+}
+
+// Ghost: the body turns pale and see-through, and a soft halo glows just
+// outside the silhouette but fades out further away.
+TEST_F(CompositorTest, GPU_GhostPalesFadesAndGlows)
+{
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan device";
+    ParityRig rig;
+    ASSERT_TRUE(rig.ok);
+    std::vector<uint8_t> out;
+
+    // Pulse off so the clock does not matter; everything else at defaults.
+    ASSERT_TRUE(rig.run(rt::EffectType::Ghost, {{9, 0.0f}}, out));
+
+    // Inside the square: mostly solid but still see-through, and brighter.
+    const size_t in = ParityRig::at(20, 32);       // source r=80 g=128 b=215
+    EXPECT_GT(out[in + 3], 170);
+    EXPECT_LT(out[in + 3], 240);
+    EXPECT_GT(out[in], rig.src[in] + 40);
+    EXPECT_GT(out[in + 2], 180);
+
+    // Halo: strong right outside the edge, weaker further out, none far away.
+    const int closeA = out[ParityRig::at(50, 32) + 3];
+    const int farA = out[ParityRig::at(60, 32) + 3];
+    EXPECT_GT(closeA, 60);
+    EXPECT_LT(farA, closeA);
+    EXPECT_EQ(out[ParityRig::at(1, 1) + 3], 0);
+    // The halo is light-coloured.
+    EXPECT_GT(out[ParityRig::at(50, 32) + 2], 200);
+
+    // Glow 0: nothing outside the silhouette.
+    ASSERT_TRUE(rig.run(rt::EffectType::Ghost, {{6, 0.0f}, {9, 0.0f}}, out));
+    EXPECT_EQ(out[ParityRig::at(50, 32) + 3], 0);
+}
+
+// Message Window: hidden on the clip's first frame, then a window at the
+// chosen position whose edge toward the middle of the frame recedes.
+TEST_F(CompositorTest, GPU_MessageWindowPlacesTiltsAndOpens)
+{
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan device";
+    ParityRig rig;
+    ASSERT_TRUE(rig.ok);
+    constexpr auto MW = rt::EffectType::MessageWindow;
+    std::vector<uint8_t> out;
+    auto opaqueInColumn = [&](uint32_t x) {
+        int n = 0;
+        for (uint32_t y = 0; y < ParityRig::H; ++y) n += out[ParityRig::at(x, y) + 3] > 8;
+        return n;
+    };
+    auto opaqueInRow = [&](uint32_t y) {
+        int n = 0;
+        for (uint32_t x = 0; x < ParityRig::W; ++x) n += out[ParityRig::at(x, y) + 3] > 8;
+        return n;
+    };
+    // 900 px wide at 1080p = 53 px of the 64 px test frame; no margins.
+    const int64_t opened = rt::secondsToTicks(1.0);
+
+    // First frame: the window has not opened yet.
+    ASSERT_TRUE(rig.run(MW, {{1, 900.0f}, {3, 0.0f}, {4, 0.0f}}, out, 0));
+    for (size_t i = 3; i < out.size(); i += 4) ASSERT_EQ(out[i], 0) << "pixel " << i / 4;
+
+    // Top Left: turned like the game's window, the right edge recedes.
+    ASSERT_TRUE(rig.run(MW, {{1, 900.0f}, {3, 0.0f}, {4, 0.0f}}, out, opened));
+    EXPECT_GT(out[ParityRig::at(20, 15) + 3], 8);
+    EXPECT_EQ(out[ParityRig::at(60, 60) + 3], 0);
+    EXPECT_GT(opaqueInColumn(2), opaqueInColumn(36) + 2);
+
+    // Top Right: the mirror image.
+    ASSERT_TRUE(rig.run(MW, {{0, 2.0f}, {1, 900.0f}, {3, 0.0f}, {4, 0.0f}}, out, opened));
+    EXPECT_EQ(out[ParityRig::at(3, 3) + 3], 0);
+    EXPECT_GT(out[ParityRig::at(44, 15) + 3], 8);
+    EXPECT_GT(opaqueInColumn(61), opaqueInColumn(27) + 2);
+
+    // Bottom Center: tipped, so its top edge is narrower than its bottom.
+    ASSERT_TRUE(rig.run(MW, {{0, 7.0f}, {1, 900.0f}, {3, 0.0f}, {4, 0.0f}}, out, opened));
+    EXPECT_EQ(out[ParityRig::at(32, 3) + 3], 0);
+    EXPECT_GT(opaqueInRow(62), opaqueInRow(34) + 2);
+
+    // Center: flat and symmetric.
+    ASSERT_TRUE(rig.run(MW, {{0, 4.0f}, {1, 900.0f}, {3, 0.0f}, {4, 0.0f}}, out, opened));
+    EXPECT_NEAR(opaqueInColumn(10), opaqueInColumn(53), 1);
+    EXPECT_GT(out[ParityRig::at(32, 32) + 3], 8);
+    EXPECT_GT(opaqueInRow(18), 0);
+
+    // Center + Margin Y: the margin moves it off the middle (+ = down).
+    // 900 x 629 game px = 53 x 37 px; +300 px = 18 px lower.
+    ASSERT_TRUE(rig.run(MW, {{0, 4.0f}, {1, 900.0f}, {3, 0.0f}, {4, 300.0f}}, out, opened));
+    EXPECT_EQ(opaqueInRow(18), 0);
+    EXPECT_GT(opaqueInRow(60), 0);
+
+    // Animate None / Only Off: already open on the first frame.
+    // Only On: still opens.
+    for (const float mode : {3.0f, 2.0f}) {
+        ASSERT_TRUE(rig.run(MW, {{1, 900.0f}, {3, 0.0f}, {4, 0.0f}, {21, mode}}, out, 0));
+        EXPECT_GT(out[ParityRig::at(20, 15) + 3], 8) << "Animate " << mode;
+    }
+    ASSERT_TRUE(rig.run(MW, {{1, 900.0f}, {3, 0.0f}, {4, 0.0f}, {21, 1.0f}}, out, 0));
+    for (size_t i = 3; i < out.size(); i += 4) ASSERT_EQ(out[i], 0) << "pixel " << i / 4;
+}
+
+// Look check, not a gate: renders a raw RGBA image through Message Window
+// at 1920x1080 for every position and a few open-animation times.
+//   ROUNDTABLE_MW_IN=portrait.rgba ROUNDTABLE_MW_SIZE=1254x1254
+//   ROUNDTABLE_MW_OUT=<dir>  → <dir>/mw_<name>.rgba (1920x1080 RGBA)
+//     --gtest_filter=CompositorTest.GPU_MessageWindowRenderFromEnvironment
+TEST_F(CompositorTest, GPU_MessageWindowRenderFromEnvironment)
+{
+    const char* inPath = std::getenv("ROUNDTABLE_MW_IN");
+    const char* size = std::getenv("ROUNDTABLE_MW_SIZE");
+    const char* outDir = std::getenv("ROUNDTABLE_MW_OUT");
+    if (!inPath || !size || !outDir)
+        GTEST_SKIP() << "set ROUNDTABLE_MW_IN / ROUNDTABLE_MW_SIZE / ROUNDTABLE_MW_OUT";
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan device";
+    uint32_t iw = 0, ih = 0;
+    ASSERT_EQ(std::sscanf(size, "%ux%u", &iw, &ih), 2);
+    std::ifstream in(inPath, std::ios::binary);
+    std::vector<uint8_t> src((std::istreambuf_iterator<char>(in)), {});
+    ASSERT_EQ(src.size(), static_cast<size_t>(iw) * ih * 4);
+    rt::Texture tex = createRgbaTexture(iw, ih, src);
+    rt::EffectProcessor processor;
+    rt::EffectProcessorConfig cfg;
+    cfg.width = 1920;
+    cfg.height = 1080;
+    ASSERT_TRUE(processor.init(g_vk->device, g_vk->allocator, g_vk->cmdPool,
+                               g_vk->device.graphicsQueue(), cfg));
+    auto render = [&](const std::string& name, float position, double seconds) {
+        rt::EffectStack stack;
+        auto fx = rt::createEffect(rt::EffectType::MessageWindow);
+        fx->param(0).track.setDefaultValue(position);
+        stack.addEffect(std::move(fx));
+        std::vector<uint8_t> out;
+        ASSERT_TRUE(processor.processSync(tex.descriptorInfo(),
+                        stack.evaluate(rt::secondsToTicks(seconds), rt::secondsToTicks(6.0))));
+        ASSERT_TRUE(processor.readbackOutput(out));
+        std::ofstream(std::filesystem::path(outDir) / ("mw_" + name + ".rgba"),
+                      std::ios::binary).write(reinterpret_cast<const char*>(out.data()),
+                                              static_cast<std::streamsize>(out.size()));
+    };
+    for (int pos = 0; pos < 9; ++pos) render("pos" + std::to_string(pos), float(pos), 3.0);
+    for (double s : {0.05, 0.13, 0.2, 0.3, 0.4, 5.85})
+        render("t" + std::to_string(int(s * 100)), 0.0f, s);
+    tex.destroy();
+    processor.shutdown();
+}
+
+// Look check, not a gate: renders a 1920x1080 raw RGBA image through Ghost
+// at defaults (two pulse phases) and with Fade Bottom.
+//   ROUNDTABLE_GHOST_IN=chime.rgba  ROUNDTABLE_GHOST_OUT=<dir>
+//     → <dir>/ghost_<name>.rgba (1920x1080 RGBA)
+//     --gtest_filter=CompositorTest.GPU_GhostRenderFromEnvironment
+TEST_F(CompositorTest, GPU_GhostRenderFromEnvironment)
+{
+    const char* inPath = std::getenv("ROUNDTABLE_GHOST_IN");
+    const char* outDir = std::getenv("ROUNDTABLE_GHOST_OUT");
+    if (!inPath || !outDir) GTEST_SKIP() << "set ROUNDTABLE_GHOST_IN / ROUNDTABLE_GHOST_OUT";
+    if (!hasGPU()) GTEST_SKIP() << "No Vulkan device";
+    constexpr uint32_t W = 1920, H = 1080;
+    std::ifstream in(inPath, std::ios::binary);
+    std::vector<uint8_t> src((std::istreambuf_iterator<char>(in)), {});
+    ASSERT_EQ(src.size(), static_cast<size_t>(W) * H * 4);
+    rt::Texture tex = createRgbaTexture(W, H, src);
+    rt::EffectProcessor processor;
+    rt::EffectProcessorConfig cfg;
+    cfg.width = W;
+    cfg.height = H;
+    ASSERT_TRUE(processor.init(g_vk->device, g_vk->allocator, g_vk->cmdPool,
+                               g_vk->device.graphicsQueue(), cfg));
+    auto render = [&](const std::string& name, double seconds,
+                      std::initializer_list<std::pair<size_t, float>> overrides) {
+        rt::EffectStack stack;
+        auto fx = rt::createEffect(rt::EffectType::Ghost);
+        for (const auto& [index, value] : overrides)
+            fx->param(index).track.setDefaultValue(value);
+        stack.addEffect(std::move(fx));
+        std::vector<uint8_t> out;
+        ASSERT_TRUE(processor.processSync(tex.descriptorInfo(),
+                                          stack.evaluate(rt::secondsToTicks(seconds))));
+        ASSERT_TRUE(processor.readbackOutput(out));
+        std::ofstream(std::filesystem::path(outDir) / ("ghost_" + name + ".rgba"),
+                      std::ios::binary).write(reinterpret_cast<const char*>(out.data()),
+                                              static_cast<std::streamsize>(out.size()));
+    };
+    render("default_peak", 0.5, {});      // sin peak at 0.5 Hz
+    render("default_low", 1.5, {});       // pulse trough
+    render("fade", 0.5, {{12, 70.0f}});
+    tex.destroy();
+    processor.shutdown();
 }
 
 TEST_F(CompositorTest, GPU_ParityDropShadowAndStrobe)

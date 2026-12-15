@@ -252,15 +252,6 @@ public:
     void removeAllForCharacterOutfit(const std::string& characterName,
                                      const std::string& outfit);
 
-    /// Check if cached videos are stale (skeleton modified after render)
-    /// and queue re-renders for any stale entries.
-    void recheckStaleness();
-
-    /// Migrate legacy HEVC packed-alpha .mp4 cache files to ProRes 4444 .mov.
-    /// Deletes old .mp4 files and queues background re-renders in ProRes format.
-    /// Safe to call multiple times (no-op if no .mp4 files exist).
-    void migrateToProRes();
-
     /// @return The root cache directory where animation video files are stored.
     [[nodiscard]] const std::filesystem::path& cacheDirectory() const noexcept
     {

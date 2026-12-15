@@ -134,12 +134,6 @@ public:
     /// released at the next safe slot-reuse boundary, after its fence signals.
     void retainForCurrentSlot(std::shared_ptr<void> resource);
 
-    /// Add a pipeline barrier to the current slot's command buffer.
-    void addBarrier(VkPipelineStageFlags srcStage,
-                    VkPipelineStageFlags dstStage,
-                    VkAccessFlags srcAccess,
-                    VkAccessFlags dstAccess);
-
     // ── Accessors ──────────────────────────────────────────────────
 
     /// Returns the current recording slot's command buffer.
@@ -154,15 +148,6 @@ public:
 
     [[nodiscard]] bool isValid() const noexcept { return m_device != VK_NULL_HANDLE; }
     [[nodiscard]] int currentSlot() const noexcept { return m_currentSlot; }
-    [[nodiscard]] uint64_t globalSubmissionIndex() const noexcept { return m_globalSubmissionIndex; }
-
-    /// Returns the semaphore for the MOST RECENTLY SUBMITTED slot
-    /// (the one we just advanced from).  Used by CompositeEngine to
-    /// hand off to the presenter for inter-queue synchronization.
-    [[nodiscard]] VkSemaphore submissionSemaphore() const noexcept {
-        int prevSlot = (m_currentSlot - 1 + kRingSize) % kRingSize;
-        return m_slots[prevSlot].signalSemaphore;
-    }
 
 private:
     VkDevice                m_device{VK_NULL_HANDLE};

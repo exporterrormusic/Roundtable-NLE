@@ -126,7 +126,6 @@ void MainWindow::buildFileMenu(QMenuBar* menuBar)
 void MainWindow::buildEditMenu(QMenuBar* menuBar)
 {
     auto* menu = menuBar->addMenu("&Edit");
-    m_editMenu = menu;
 
     auto* undoAct = menu->addAction("&Undo", this, &MainWindow::onUndo);
     undoAct->setShortcut(QKeySequence::Undo);

@@ -187,7 +187,7 @@ bool VideoDecoder::decodeForwardTo(double timeSeconds)
             // End of stream: drain what the decoder still holds.
             m_codecCtx->skip_frame = defaultSkip;
             avcodec_send_packet(m_codecCtx, nullptr);
-            found = takeFrames();
+            takeFrames();   // parks the last pictures
             m_draining = true;
             break;
         }
@@ -309,13 +309,6 @@ bool VideoDecoder::decodeNext(DecodedFrame& outFrame)
             return false;
         }
     }
-}
-
-bool VideoDecoder::decodeAt(double timeSeconds, DecodedFrame& outFrame)
-{
-    if (!seek(timeSeconds, SeekMode::Precise))
-        return false;
-    return decodeNext(outFrame);
 }
 
 void VideoDecoder::fillFrameInfo(DecodedFrame& outFrame, AVFrame* frame)

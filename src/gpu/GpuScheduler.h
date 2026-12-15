@@ -150,10 +150,6 @@ public:
     /// resize/recreate or live wait, route through here.
     void deviceWaitIdle();
 
-    [[nodiscard]] uint64_t totalSubmissions() const noexcept {
-        return m_totalSubmissions.load(std::memory_order_relaxed);
-    }
-
     [[nodiscard]] uint64_t submissionsOn(GpuQueueKind kind) const noexcept;
 
     /// Diagnostic count of scheduler-mediated device-wide waits. Session

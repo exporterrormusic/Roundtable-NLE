@@ -104,7 +104,6 @@ private:
     // Interaction state
     enum DragMode { None, DragPlayhead, Panning };
     DragMode m_dragMode{None};
-    double   m_dragStartTime{0.0};
     int      m_panStartX{0};
     double   m_panStartView{0.0};
 };

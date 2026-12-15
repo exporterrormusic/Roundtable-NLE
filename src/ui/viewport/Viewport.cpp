@@ -353,7 +353,6 @@ void Viewport::mousePressEvent(QMouseEvent* event)
         int handle = hitTestHandle(wPos);
         if (handle >= 0) {
             m_dragMode = DragMode::ScaleCorner;
-            m_dragHandle = handle;
             m_dragStartWidget = wPos;
             m_dragStartPosX = m_transformOverlay.posX;
             m_dragStartPosY = m_transformOverlay.posY;
@@ -368,7 +367,6 @@ void Viewport::mousePressEvent(QMouseEvent* event)
         int rotHandle = hitTestRotate(wPos);
         if (rotHandle >= 0) {
             m_dragMode = DragMode::RotateCorner;
-            m_dragHandle = rotHandle;
             m_dragStartWidget = wPos;
             m_dragStartPosX = m_transformOverlay.posX;
             m_dragStartPosY = m_transformOverlay.posY;
@@ -632,8 +630,6 @@ void Viewport::mouseDoubleClickEvent(QMouseEvent* event)
 // ═════════════════════════════════════════════════════════════════════════════
 //  Layout calculation
 // ═════════════════════════════════════════════════════════════════════════════
-
-void Viewport::invalidateCornerCache() { m_cornerCacheDirty = true; }
 
 const QPointF* Viewport::getCachedCorners() const
 {

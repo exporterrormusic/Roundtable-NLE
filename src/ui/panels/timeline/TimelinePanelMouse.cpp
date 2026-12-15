@@ -258,7 +258,6 @@ void TimelinePanel::pressWithRazorTool(QMouseEvent* event, QPointF pos)
         beginMarquee();
     }
     event->accept();
-    return;
 }
 
 void TimelinePanel::pressWithSelectionTool(QMouseEvent* event, QPointF pos)
@@ -556,7 +555,6 @@ void TimelinePanel::pressWithSelectionTool(QMouseEvent* event, QPointF pos)
                     // begins, including beginMacro + snap init.
                     m_dragClipRef          = trimRef;
                     m_dragOriginalIn       = trimClip->timelineIn();
-                    m_dragOriginalSourceIn = trimClip->sourceIn();
                     m_dragOriginalDuration = trimClip->duration();
                     m_dragMode             = DragMode::PendingClipClick;
                     m_lastClickedEdge      = { m_dragClipRef, trimEdge, true };
@@ -680,7 +678,6 @@ void TimelinePanel::pressWithSelectionTool(QMouseEvent* event, QPointF pos)
         }
     }
     event->accept();
-    return;
 }
 
 void TimelinePanel::pressWithSlipTool(QMouseEvent* event, QPointF pos)
@@ -906,7 +903,6 @@ void TimelinePanel::pressWithRollingTool(QMouseEvent* event, QPointF pos)
         beginMarquee();
     }
     event->accept();
-    return;
 }
 
 void TimelinePanel::pressWithRippleTool(QMouseEvent* event, QPointF pos)
@@ -942,7 +938,6 @@ void TimelinePanel::pressWithRippleTool(QMouseEvent* event, QPointF pos)
         beginMarquee();
     }
     event->accept();
-    return;
 }
 
 void TimelinePanel::pressWithZoomTool(QMouseEvent* event, QPointF pos)
@@ -958,7 +953,6 @@ void TimelinePanel::pressWithZoomTool(QMouseEvent* event, QPointF pos)
     m_layoutEngine.setScrollX(std::max(newScroll, 0.0));
     onScrollChanged();
     event->accept();
-    return;
 }
 
 void TimelinePanel::pressWithTextTool(QMouseEvent* event, QPointF pos)

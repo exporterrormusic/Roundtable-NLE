@@ -15,7 +15,7 @@
  *  11. Clipboard (copy, cut, paste, duplicate)
  *  12. In/Out points
  *  13. Edit point navigation (next/prev)
- *  14. Helper functions (clipAtTime, findEditPoint)
+ *  14. Helper functions (clipAtTime)
  */
 
 #include <gtest/gtest.h>
@@ -34,13 +34,64 @@
 #include "timeline/TierListClip.h"
 #include "command/CommandStack.h"
 
+#include <chrono>
+#include <cstdio>
 #include <memory>
+#include <random>
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Helpers
 // ═════════════════════════════════════════════════════════════════════════════
 
 static constexpr int64_t TPS = 48000; // ticks per second
+
+TEST(SnapEngine, IndexedSearchPreservesManualTargetsAndTieOrder)
+{
+    using Clock = std::chrono::steady_clock;
+    using Type = rt::SnapTarget::Type;
+    rt::SnapEngine snap;
+    snap.setPixelsPerSecond(TPS);
+    snap.setThresholdPixels(6.0);
+    std::vector<rt::SnapTarget> targets;
+    for (int64_t i = 0; i < 3000; ++i) {
+        targets.push_back({i * 12, Type::Marker});
+        if (!(i % 5)) targets.push_back({i * 12, Type::ClipEdge});
+    }
+    targets.push_back({103, Type::InPoint});
+    targets.push_back({101, Type::Playhead});
+    for (const auto& t : targets) snap.addTarget(t);
+
+    std::mt19937 rng(0x52a71u);
+    std::vector<int64_t> ticks{0, 6, 60, 61, 102, -20, 37000};
+    for (int i = 0; i < 4096; ++i) ticks.push_back(int64_t(rng() % 36200) - 100);
+    std::vector<rt::SnapResult> results;
+    results.reserve(ticks.size());
+    const auto start = Clock::now();
+    for (auto tick : ticks) {
+        snap.resetHysteresis();
+        results.push_back(snap.snap(tick));
+    }
+    const auto indexed = Clock::now();
+    for (size_t i = 0; i < ticks.size(); ++i) {
+        const auto tick = ticks[i];
+        int64_t distance = 7;
+        rt::SnapTarget nearest{tick, Type::GridLine};
+        for (const auto& t : targets) {
+            if (std::abs(t.tick - tick) < distance) {
+                distance = std::abs(t.tick - tick);
+                nearest = t;
+            }
+        }
+        ASSERT_EQ(results[i].didSnap, distance <= 6) << tick;
+        ASSERT_EQ(results[i].snappedTick, nearest.tick) << tick;
+        ASSERT_EQ(results[i].snapType, nearest.type) << tick;
+    }
+    const auto end = Clock::now();
+    std::printf("snap: %zu targets, %zu probes, %.3f ms indexed, %.3f ms linear + checks\n",
+                targets.size(), ticks.size(),
+                std::chrono::duration<double, std::milli>(indexed - start).count(),
+                std::chrono::duration<double, std::milli>(end - indexed).count());
+}
 
 /// Create a video clip at the given position with the given duration (in seconds).
 static std::unique_ptr<rt::VideoClip> makeClip(double startSec, double durSec)
@@ -380,7 +431,44 @@ TEST(EditOperations, SplitClipUndo)
     EXPECT_EQ(tt.vTrack->clipCount(), 3u);
 }
 
-TEST(EditOperations, SplitSpineKeepsKeyframesOnTheirOriginalSideOfTheCut)
+// Premiere: a razor cut leaves the motion on both sides exactly as it was.
+// The left half animating toward a key past the cut used to stall, and the
+// right half jumped to its first surviving key at the cut.
+TEST(EditOperations, SplitLeavesTheAnimationOnBothHalvesUnchanged)
+{
+    rt::Timeline timeline;
+    auto* track = timeline.addVideoTrack("V1");
+    auto clip = makeClip(10.0, 10.0);
+    clip->positionX().addKeyframe(0, 0.0f, rt::InterpMode::Linear);
+    clip->positionX().addKeyframe(4 * TPS, 400.0f, rt::InterpMode::AutoBezier);
+    clip->positionX().addKeyframe(6 * TPS, 100.0f, rt::InterpMode::AutoBezier);
+    clip->positionX().addKeyframe(9 * TPS, 900.0f, rt::InterpMode::Bezier);
+    clip->opacity().addKeyframe(TPS, 1.0f, rt::InterpMode::Linear);
+    clip->opacity().addKeyframe(8 * TPS, 0.0f, rt::InterpMode::Linear);
+    const rt::KeyframeTrack<float> posBefore = clip->positionX();
+    const rt::KeyframeTrack<float> opacityBefore = clip->opacity();
+    const uint64_t id = clip->id();
+    track->addClip(std::move(clip));
+    rt::CommandStack stack;
+
+    // Cut between keys: inside an Auto Bezier segment.
+    stack.execute(rt::EditOperations::splitClip(timeline, 0, id, 15 * TPS));
+    ASSERT_EQ(track->clipCount(), 2u);
+    for (size_t half = 0; half < 2; ++half) {
+        auto* part = track->clip(half);
+        const int64_t offset = part->timelineIn() - 10 * TPS;   // into the original
+        for (int64_t t = 0; t < part->duration(); t += TPS / 8) {
+            EXPECT_FLOAT_EQ(part->positionX().evaluate(t), posBefore.evaluate(offset + t))
+                << "half " << half << " t " << t;
+            EXPECT_FLOAT_EQ(part->opacity().evaluate(t), opacityBefore.evaluate(offset + t))
+                << "half " << half << " t " << t;
+        }
+    }
+    // The right half's first frame continues the left half's motion.
+    EXPECT_FLOAT_EQ(track->clip(1)->positionX().evaluate(0), posBefore.evaluate(5 * TPS));
+}
+
+TEST(EditOperations, SplitKeepsEveryKeyframeOnBothHalvesAtItsTimelineTick)
 {
     rt::Timeline timeline;
     auto* track = timeline.addVideoTrack("V1");
@@ -416,12 +504,13 @@ TEST(EditOperations, SplitSpineKeepsKeyframesOnTheirOriginalSideOfTheCut)
         EXPECT_EQ(left->timelineOut(), 25 * TPS);
         EXPECT_EQ(right->timelineIn(), 25 * TPS);
         EXPECT_EQ(right->sourceIn(), 17 * TPS);
-        ASSERT_EQ(left->positionX().keyframeCount(), 1u);
-        ASSERT_EQ(right->positionX().keyframeCount(), 2u);
-        EXPECT_EQ(left->timelineIn() + left->positionX().keyframe(0).time, 21 * TPS);
-        EXPECT_EQ(right->timelineIn() + right->positionX().keyframe(0).time, 25 * TPS);
-        EXPECT_EQ(right->timelineIn() + right->positionX().keyframe(1).time, 29 * TPS);
-        const auto& key = right->positionX().keyframe(0);
+        for (auto* part : {left, right}) {
+            ASSERT_EQ(part->positionX().keyframeCount(), 3u);
+            EXPECT_EQ(part->timelineIn() + part->positionX().keyframe(0).time, 21 * TPS);
+            EXPECT_EQ(part->timelineIn() + part->positionX().keyframe(1).time, 25 * TPS);
+            EXPECT_EQ(part->timelineIn() + part->positionX().keyframe(2).time, 29 * TPS);
+        }
+        const auto& key = right->positionX().keyframe(1);
         EXPECT_FLOAT_EQ(key.value, 50.0f);
         EXPECT_EQ(key.interp, rt::InterpMode::Bezier);
         EXPECT_FLOAT_EQ(key.bezierOutX, 0.2f);
@@ -460,14 +549,17 @@ TEST(EditOperations, SplitAfterSpineAnimationDoesNotReplayItOnTheRight)
     split->execute();
     ASSERT_EQ(track->clipCount(), 2u);
     EXPECT_EQ(track->clip(0)->scaleX().keyframeCount(), 2u);
+    // The keys stay, off the right half's head, so the motion is not replayed.
     const auto& rightScale = track->clip(1)->scaleX();
-    EXPECT_TRUE(rightScale.isStatic());
+    ASSERT_EQ(rightScale.keyframeCount(), 2u);
+    EXPECT_EQ(rightScale.keyframe(0).time, -4 * TPS);
+    EXPECT_EQ(rightScale.keyframe(1).time, -3 * TPS);
     EXPECT_FLOAT_EQ(rightScale.evaluate(0), 2.0f);
     EXPECT_FLOAT_EQ(rightScale.evaluate(TPS), 2.0f);
     EXPECT_FLOAT_EQ(rightScale.evaluate(4 * TPS), 2.0f);
 }
 
-TEST(EditOperations, SplitSlicesEffectParametersAndBothKindsOfMasks)
+TEST(EditOperations, SplitKeepsEffectParameterAndBothKindsOfMaskKeys)
 {
     rt::Timeline timeline;
     auto* track = timeline.addVideoTrack("V1");
@@ -495,28 +587,34 @@ TEST(EditOperations, SplitSlicesEffectParametersAndBothKindsOfMasks)
     stack.execute(rt::EditOperations::splitClip(timeline, 0, id, 15 * TPS));
     ASSERT_EQ(track->clipCount(), 2u);
     for (size_t half = 0; half < 2; ++half) {
-        const int64_t expectedTime = (half == 0 ? 11 : 17) * TPS;
         auto* part = track->clip(half);
         const auto& param = part->effects().effect(0).param(0).track;
-        ASSERT_EQ(param.keyframeCount(), 1u);
-        EXPECT_EQ(part->timelineIn() + param.keyframe(0).time, expectedTime);
-        for (const auto* sliced : {&part->masks()[0], &part->effects().effect(0).masks()[0]}) {
-            ASSERT_EQ(sliced->pathKeys.size(), 1u);
-            ASSERT_EQ(sliced->feather.keyframeCount(), 1u);
-            EXPECT_EQ(part->timelineIn() + sliced->pathKeys[0].time, expectedTime);
-            EXPECT_EQ(part->timelineIn() + sliced->feather.keyframe(0).time, expectedTime);
+        ASSERT_EQ(param.keyframeCount(), 2u);
+        EXPECT_EQ(part->timelineIn() + param.keyframe(0).time, 11 * TPS);
+        EXPECT_EQ(part->timelineIn() + param.keyframe(1).time, 17 * TPS);
+        for (const auto* kept : {&part->masks()[0], &part->effects().effect(0).masks()[0]}) {
+            ASSERT_EQ(kept->pathKeys.size(), 2u);
+            ASSERT_EQ(kept->feather.keyframeCount(), 2u);
+            EXPECT_EQ(part->timelineIn() + kept->pathKeys[0].time, 11 * TPS);
+            EXPECT_EQ(part->timelineIn() + kept->pathKeys[1].time, 17 * TPS);
+            EXPECT_EQ(part->timelineIn() + kept->feather.keyframe(0).time, 11 * TPS);
+            EXPECT_EQ(part->timelineIn() + kept->feather.keyframe(1).time, 17 * TPS);
         }
     }
+    // Right half at the cut: the mask path is mid-animation, as before the cut.
+    const auto& rightMask = track->clip(1)->masks()[0];
+    EXPECT_FLOAT_EQ(rightMask.geometryAt(0).centerX, mask.geometryAt(5 * TPS).centerX);
     ASSERT_TRUE(stack.undo());
     ASSERT_EQ(track->clipCount(), 1u);
     EXPECT_EQ(track->clip(0)->effects().effect(0).id(), effectId);
     EXPECT_EQ(track->clip(0)->effects().effect(0).param(0).track.keyframeCount(), 2u);
     EXPECT_EQ(track->clip(0)->masks()[0].pathKeys.size(), 2u);
     ASSERT_TRUE(stack.redo());
-    EXPECT_EQ(track->clip(1)->effects().effect(0).param(0).track.keyframe(0).time, 2 * TPS);
+    EXPECT_EQ(track->clip(1)->effects().effect(0).param(0).track.keyframe(0).time, -4 * TPS);
+    EXPECT_EQ(track->clip(1)->effects().effect(0).param(0).track.keyframe(1).time, 2 * TPS);
 }
 
-TEST(EditOperations, SplitAllSlicesAudioAndGraphicLayerKeyframes)
+TEST(EditOperations, SplitAllKeepsAudioAndGraphicLayerKeyframes)
 {
     rt::Timeline timeline;
     auto* video = timeline.addVideoTrack("V1");
@@ -549,9 +647,9 @@ TEST(EditOperations, SplitAllSlicesAudioAndGraphicLayerKeyframes)
         ASSERT_NE(textPart, nullptr);
         for (const auto* keys : {&textPart->tracking(), &textPart->transform().opacity,
                                  &audioPart->volume(), &audioPart->pan()}) {
-            ASSERT_EQ(keys->keyframeCount(), 1u);
-            EXPECT_EQ(graphicPart->timelineIn() + keys->keyframe(0).time,
-                      (half == 0 ? 1 : 7) * TPS);
+            ASSERT_EQ(keys->keyframeCount(), 2u);
+            EXPECT_EQ(graphicPart->timelineIn() + keys->keyframe(0).time, 1 * TPS);
+            EXPECT_EQ(graphicPart->timelineIn() + keys->keyframe(1).time, 7 * TPS);
         }
     }
     EXPECT_EQ(stack.undoCount(), 1u);
@@ -1934,27 +2032,6 @@ TEST(EditOperations, ClipAtTime)
     EXPECT_EQ(found, nullptr);
 }
 
-TEST(EditOperations, FindEditPoint)
-{
-    TestTimeline tt;
-
-    // Near 2s → should find edit between clipA and clipB
-    auto ep = rt::EditOperations::findEditPoint(*tt.vTrack, 2 * TPS);
-    EXPECT_NE(ep.leftClip, nullptr);
-    EXPECT_NE(ep.rightClip, nullptr);
-    EXPECT_EQ(ep.editTime, 2 * TPS);
-}
-
-TEST(EditOperations, FindEditPointEmpty)
-{
-    rt::Timeline timeline;
-    rt::Track* track = timeline.addVideoTrack("V1");
-
-    auto ep = rt::EditOperations::findEditPoint(*track, TPS);
-    EXPECT_EQ(ep.leftClip, nullptr);
-    EXPECT_EQ(ep.rightClip, nullptr);
-}
-
 // ═════════════════════════════════════════════════════════════════════════════
 //  EditTool enum
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2053,11 +2130,14 @@ TEST(EditOperations, OverwriteMiddleKeepsKeyframesAtOriginalTimelinePositions)
     ASSERT_NE(left, nullptr);
     EXPECT_EQ(left->timelineIn(), 0);
     EXPECT_EQ(left->timelineOut(), 4 * TPS);
-    ASSERT_EQ(left->opacity().keyframeCount(), 1u);
+    // Both remnants keep every key (Premiere), each on its timeline tick.
+    ASSERT_EQ(left->opacity().keyframeCount(), 5u);
     EXPECT_EQ(left->timelineIn() + left->opacity().keyframe(0).time, 1 * TPS);
-    ASSERT_EQ(left->positionX().keyframeCount(), 1u);
+    EXPECT_EQ(left->timelineIn() + left->opacity().keyframe(4).time, 9 * TPS);
+    ASSERT_EQ(left->positionX().keyframeCount(), 2u);
     EXPECT_EQ(left->timelineIn() + left->positionX().keyframe(0).time, 1 * TPS);
-    ASSERT_EQ(left->shutterAngle().keyframeCount(), 1u);
+    EXPECT_EQ(left->timelineIn() + left->positionX().keyframe(1).time, 8 * TPS);
+    ASSERT_EQ(left->shutterAngle().keyframeCount(), 2u);
     EXPECT_FLOAT_EQ(left->shutterAngle().keyframe(0).value, 90.0f);
 
     rt::Clip* right = nullptr;
@@ -2069,13 +2149,17 @@ TEST(EditOperations, OverwriteMiddleKeepsKeyframesAtOriginalTimelinePositions)
     ASSERT_NE(right, nullptr);
     EXPECT_EQ(right->timelineIn(), 6 * TPS);
     EXPECT_EQ(right->timelineOut(), 10 * TPS);
-    ASSERT_EQ(right->opacity().keyframeCount(), 2u);
-    EXPECT_EQ(right->timelineIn() + right->opacity().keyframe(0).time, 6 * TPS);
-    EXPECT_EQ(right->timelineIn() + right->opacity().keyframe(1).time, 9 * TPS);
-    ASSERT_EQ(right->positionX().keyframeCount(), 1u);
-    EXPECT_EQ(right->timelineIn() + right->positionX().keyframe(0).time, 8 * TPS);
-    ASSERT_EQ(right->shutterAngle().keyframeCount(), 1u);
-    EXPECT_FLOAT_EQ(right->shutterAngle().keyframe(0).value, 270.0f);
+    ASSERT_EQ(right->opacity().keyframeCount(), 5u);
+    EXPECT_EQ(right->timelineIn() + right->opacity().keyframe(0).time, 1 * TPS);
+    EXPECT_EQ(right->timelineIn() + right->opacity().keyframe(3).time, 6 * TPS);
+    EXPECT_EQ(right->timelineIn() + right->opacity().keyframe(4).time, 9 * TPS);
+    ASSERT_EQ(right->positionX().keyframeCount(), 2u);
+    EXPECT_EQ(right->timelineIn() + right->positionX().keyframe(1).time, 8 * TPS);
+    ASSERT_EQ(right->shutterAngle().keyframeCount(), 2u);
+    EXPECT_FLOAT_EQ(right->shutterAngle().keyframe(1).value, 270.0f);
+    // Mid-segment values are unchanged: positionX was gliding 10 -> 80.
+    EXPECT_FLOAT_EQ(left->positionX().evaluate(3 * TPS), 30.0f);
+    EXPECT_FLOAT_EQ(right->positionX().evaluate(TPS), 70.0f);
 
     stack.undo();
     ASSERT_EQ(track->clipCount(), 2u);
@@ -2090,7 +2174,38 @@ TEST(EditOperations, OverwriteMiddleKeepsKeyframesAtOriginalTimelinePositions)
     ASSERT_EQ(track->clipCount(), 3u);
     auto* redoneLeft = track->clip(track->findClipIndexById(originalId));
     ASSERT_NE(redoneLeft, nullptr);
-    EXPECT_EQ(redoneLeft->opacity().keyframeCount(), 1u);
+    EXPECT_EQ(redoneLeft->opacity().keyframeCount(), 5u);
+}
+
+TEST(EditOperations, OverwriteHeadKeepsKeyframesAtOriginalTimelinePositions)
+{
+    rt::Timeline timeline;
+    rt::Track* track = timeline.addVideoTrack("V1");
+    rt::CommandStack stack;
+
+    auto original = makeClip(4.0, 10.0);
+    original->positionX().addKeyframe(1 * TPS, 10.0f);   // timeline 5 s
+    original->positionX().addKeyframe(8 * TPS, 80.0f);   // timeline 12 s
+    const uint64_t originalId = original->id();
+    ASSERT_NE(track->addClip(std::move(original)), nullptr);
+    auto incoming = makeClip(0.0, 6.0);                  // covers 4..6 s
+    const uint64_t incomingId = incoming->id();
+    ASSERT_NE(track->addClip(std::move(incoming)), nullptr);
+
+    stack.execute(rt::EditOperations::resolveOverlaps(timeline, 0, incomingId));
+    auto* trimmed = track->clip(track->findClipIndexById(originalId));
+    ASSERT_NE(trimmed, nullptr);
+    EXPECT_EQ(trimmed->timelineIn(), 6 * TPS);
+    ASSERT_EQ(trimmed->positionX().keyframeCount(), 2u);
+    EXPECT_EQ(trimmed->timelineIn() + trimmed->positionX().keyframe(0).time, 5 * TPS);
+    EXPECT_EQ(trimmed->timelineIn() + trimmed->positionX().keyframe(1).time, 12 * TPS);
+    EXPECT_FLOAT_EQ(trimmed->positionX().evaluate(0), 20.0f);   // timeline 6 s
+
+    stack.undo();
+    auto* restored = track->clip(track->findClipIndexById(originalId));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->timelineIn(), 4 * TPS);
+    EXPECT_EQ(restored->positionX().keyframe(0).time, 1 * TPS);
 }
 
 static rt::Transition dissolveBetween(uint64_t left, uint64_t right, double atSec)

@@ -392,13 +392,6 @@ int64_t AudioEngine::currentFrame() const noexcept
     return m_playPosition.load();
 }
 
-double AudioEngine::currentTimeSeconds() const noexcept
-{
-    return (m_config.sampleRate > 0)
-        ? static_cast<double>(m_playPosition.load()) / m_config.sampleRate
-        : 0.0;
-}
-
 // ─── Mixer sources ──────────────────────────────────────────────────────────
 
 void AudioEngine::setTrackSources(std::vector<AudioTrackSource> sources)

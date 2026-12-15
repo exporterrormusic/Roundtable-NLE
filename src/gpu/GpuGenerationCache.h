@@ -25,23 +25,6 @@ struct GpuGenerationWorkingSetStats
     GpuGenerationCacheStats transitionRenderers;
     GpuGenerationCacheStats nv12Converters;
 
-    [[nodiscard]] size_t totalResidentEntries() const noexcept
-    {
-        return compositors.residentEntries
-             + effectProcessors.residentEntries
-             + spineRenderers.residentEntries
-             + transitionRenderers.residentEntries
-             + nv12Converters.residentEntries;
-    }
-
-    [[nodiscard]] size_t totalEstimatedBytes() const noexcept
-    {
-        return compositors.estimatedBytes
-             + effectProcessors.estimatedBytes
-             + spineRenderers.estimatedBytes
-             + transitionRenderers.estimatedBytes
-             + nv12Converters.estimatedBytes;
-    }
 };
 
 /// Resolution-keyed LRU for mutable GPU helper generations.

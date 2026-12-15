@@ -12,15 +12,17 @@
 #include "TransitionRenderer.h"
 #include "cuda/CudaVulkanInterop.h"
 #include "cuda/CudaContext.h"
+#include "EnvVar.h"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #endif
 
 #include <vk_mem_alloc.h>
 #include <volk.h>
-#include <cstdlib>     // std::getenv (validation opt-in env vars)
 #include <thread>
 #include <chrono>
 #include <spdlog/spdlog.h>
@@ -95,8 +97,8 @@ bool GpuContext::init(VkSurfaceKHR surface)
     // shader-side bugs; set ROUNDTABLE_VALIDATION_FATAL=0 to disable the
     // debug-break on validation errors during unattended stress runs.
     auto envFlag = [](const char* name, bool dflt) -> bool {
-        if (const char* v = std::getenv(name)) {
-            return !(v[0] == '\0' || v[0] == '0' || v[0] == 'f' || v[0] == 'F');
+        if (const auto v = envVar(name)) {
+            return !(v->empty() || (*v)[0] == '0' || (*v)[0] == 'f' || (*v)[0] == 'F');
         }
         return dflt;
     };
@@ -187,12 +189,9 @@ bool GpuContext::init(VkSurfaceKHR surface)
     m_gpuState.store(GpuState::Healthy, std::memory_order_release);
     spdlog::info("GpuContext: Vulkan initialization complete");
 
-    // Initialize shared staging ring (128 MB — absorbs CompositeService's
-    // ring).  64 MB overflowed ("ring full") on the first composite of a
-    // project: several full-res stills + a 1824x3072 puppet in one frame.
-    // Keep in sync with GpuUploadManager::kStagingRingCapacity.
+    // Initialize the shared staging ring (absorbs CompositeService's ring).
     m_resourceManager = std::make_unique<GpuResourceManager>();
-    m_resourceManager->initStagingRing(m_allocator.handle(), 128u * 1024u * 1024u);
+    m_resourceManager->initStagingRing(m_allocator.handle(), StagingRing::kUploadCapacity);
 
     // Eager-init the default transition generation so the first shader
     // compilation happens during startup. Other resolutions get independent

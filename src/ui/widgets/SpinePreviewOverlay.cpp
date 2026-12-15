@@ -227,8 +227,7 @@ void SpinePreviewWidget::drawTransformOverlay(QPainter& painter)
 
         if (isSelected || isMultiSelected) {
             // Selected: bright accent border + corner handles (primary gets handles)
-            QColor selColor = isSelected ? Theme::colors().accent
-                                         : Theme::colors().accent;
+            QColor selColor = Theme::colors().accent;
             selColor.setAlpha(isSelected ? 255 : 180);
             QPen pen(selColor, 2);
             pen.setStyle(Qt::SolidLine);
@@ -415,7 +414,6 @@ void SpinePreviewWidget::mousePressEvent(QMouseEvent* event)
         for (size_t i = 0; i < m_layers.size(); ++i) {
             if (m_layers[i].layerIndex == m_selectedLayerIdx) {
                 m_scaling = true;
-                m_scaleHandle = handle;
                 m_dragLayerIdx = static_cast<int>(i);
                 m_dragStartPos = pos;
                 m_dragInitScale = m_layers[i].scale;

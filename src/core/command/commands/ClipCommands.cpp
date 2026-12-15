@@ -58,13 +58,11 @@ void RemoveClipCommand::execute()
     // Capture transitions that reference this clip BEFORE removeClipById drops
     // them, so undo can restore the dissolve/fade. (Re-captured on every redo,
     // keyed by clip id, so this stays correct across undo/redo cycles.)
-    if (!m_authorized) return;
+    if (!m_authorized || !m_track) return;
     m_savedTransitions.clear();
-    if (m_track) {
-        for (const auto& t : m_track->transitions()) {
-            if (t.leftClipId == m_clipId || t.rightClipId == m_clipId)
-                m_savedTransitions.push_back(t);
-        }
+    for (const auto& t : m_track->transitions()) {
+        if (t.leftClipId == m_clipId || t.rightClipId == m_clipId)
+            m_savedTransitions.push_back(t);
     }
     m_clip = m_track->removeClipById(
         m_clipId, TrackMutationPolicy::BypassLock);

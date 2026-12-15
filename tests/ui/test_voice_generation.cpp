@@ -163,7 +163,7 @@ TEST_F(VoiceGenerationTest, ManualMatchDialogStaysAboveOnlyItsApplication)
 {
     QWidget parent;
     rt::ManualMatchDialog dialog(
-        "Alice", "Test dialogue", 1, {}, {}, {}, {}, {}, nullptr, &parent);
+        "Alice", "Test dialogue", 1, {}, {}, {}, nullptr, &parent);
 
     EXPECT_EQ(dialog.parentWidget(), &parent);
     EXPECT_EQ(dialog.windowModality(), Qt::ApplicationModal);

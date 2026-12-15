@@ -114,7 +114,8 @@ void AudioSync::populateCards()
     // newly-focused widget visible, slamming the view to the bottom right
     // after a manual match.
     if (auto* fw = QApplication::focusWidget()) {
-        if (m_rightScrollContent && m_rightScrollContent->isAncestorOf(fw))
+        if (m_rightScrollArea && m_rightScrollContent
+            && m_rightScrollContent->isAncestorOf(fw))
             m_rightScrollArea->setFocus(Qt::OtherFocusReason);
     }
     // Suppress scroll-bar value-change side effects (syncLeftListFromScroll)

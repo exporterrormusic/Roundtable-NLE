@@ -341,21 +341,6 @@ void PropertiesPanel::duplicateGfxTextObject()
     emit propertyChanged();
 }
 
-void PropertiesPanel::focusGraphicTextField()
-{
-    if (!m_gfxTextEdit) return;
-    if (!m_clip || m_clip->clipType() != ClipType::Graphic) return;
-    // Defer to the next event-loop tick: the caller typically just made
-    // the Properties dock visible, and setFocus() is ignored on a widget
-    // that is not yet shown. By then the dock is realized.
-    QPointer<QLineEdit> edit(m_gfxTextEdit);
-    QTimer::singleShot(0, edit, [edit]() {
-        if (!edit) return;
-        edit->setFocus(Qt::OtherFocusReason);
-        edit->selectAll();
-    });
-}
-
 void PropertiesPanel::applyGfxText()
 {
     if (m_updating || !canMutateBoundClip() || m_clip->clipType() != ClipType::Graphic) return;

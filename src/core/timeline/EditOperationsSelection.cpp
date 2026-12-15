@@ -168,12 +168,6 @@ void SnapEngine::buildTargets(const Timeline& timeline,
     m_sortedTargetCount = m_targets.size();
 }
 
-void SnapEngine::clearTargets()
-{
-    m_targets.clear();
-    m_sortedTargetCount = 0;
-}
-
 void SnapEngine::addTarget(const SnapTarget& target)
 {
     if (m_sortedTargetCount == m_targets.size() &&

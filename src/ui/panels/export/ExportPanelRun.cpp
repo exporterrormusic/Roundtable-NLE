@@ -50,7 +50,6 @@
 
 #include <spdlog/spdlog.h>
 
-#include <QApplication>
 #include <QMetaObject>
 #include <cmath>
 
@@ -706,7 +705,7 @@ void ExportPanel::armQueueAndRun(uint32_t onlyJobId)
     // Production jobs are self-contained. Do not retain/pass the live timeline
     // as a fallback: it may be destroyed by a project switch while this queue
     // runs, and a missing snapshot must fail rather than read current state.
-    m_renderQueue->start(nullptr, m_compositor, onlyJobId);
+    m_renderQueue->start(nullptr, onlyJobId);
 
     setRunningUiState(true);
     m_jobList->setVisible(true);

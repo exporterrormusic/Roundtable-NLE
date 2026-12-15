@@ -114,11 +114,6 @@ public:
     /// Get the currently bound clip.
     [[nodiscard]] Clip* clip() const noexcept { return m_clip; }
 
-    /// Focus and select the graphic "Text:" field so the user can
-    /// immediately type to change a text layer's content (used by the
-    /// double-click-to-edit-text flow). No-op if the field is hidden.
-    void focusGraphicTextField();
-
     /// Select which TextLayer inside the bound GraphicClip is edited by the
     /// Properties controls.  A graphic clip can contain multiple independent
     /// text objects, matching Premiere's single-graphic/multi-object model.
@@ -219,7 +214,6 @@ public:
     [[nodiscard]] ScrubbySpinBox* rotationSpin() const noexcept { return m_rotationSpin; }
     [[nodiscard]] ScrubbySpinBox* opacitySpin() const noexcept { return m_opacitySpin; }
     [[nodiscard]] QCheckBox*      flipHCheck()  const noexcept { return m_flipHCheck; }
-    [[nodiscard]] QCheckBox*      flipVCheck()  const noexcept { return m_flipVCheck; }
 
     // Spine-specific
     [[nodiscard]] QComboBox*  characterCombo()    const noexcept { return m_characterCombo; }
@@ -229,7 +223,6 @@ public:
     [[nodiscard]] QCheckBox*  loopingCheck()      const noexcept { return m_loopingCheck; }
     [[nodiscard]] QCheckBox*  talkingCheck()      const noexcept { return m_talkingCheck; }
     [[nodiscard]] ScrubbySpinBox* animSpeedSpin() const noexcept { return m_animSpeedSpin; }
-    [[nodiscard]] QCheckBox*  continuityCheck()   const noexcept { return m_continuityCheck; }
 
     // Video-specific
     [[nodiscard]] QLabel*         mediaPathLabel() const noexcept { return m_mediaPathLabel; }
@@ -240,7 +233,6 @@ public:
     [[nodiscard]] ScrubbySpinBox* panSpin()          const noexcept { return m_panSpin; }
     [[nodiscard]] ScrubbySpinBox* fadeInSpin()       const noexcept { return m_fadeInSpin; }
     [[nodiscard]] ScrubbySpinBox* fadeOutSpin()      const noexcept { return m_fadeOutSpin; }
-    [[nodiscard]] QComboBox*      audioStreamCombo() const noexcept { return m_audioStreamCombo; }
 
     // Title-specific
     [[nodiscard]] QLineEdit*      textEdit()         const noexcept { return m_textEdit; }
@@ -249,10 +241,6 @@ public:
     [[nodiscard]] QCheckBox*      boldCheck()        const noexcept { return m_boldCheck; }
     [[nodiscard]] QCheckBox*      italicCheck()      const noexcept { return m_italicCheck; }
     [[nodiscard]] QComboBox*      alignCombo()       const noexcept { return m_alignCombo; }
-
-    // Section widgets (for reparenting into separate tabs)
-    [[nodiscard]] QWidget* transformSection() const noexcept { return m_transformSection; }
-    [[nodiscard]] QWidget* shotSection()      const noexcept { return m_shotSection; }
 
     QSize sizeHint() const override;
 
@@ -748,7 +736,6 @@ private:
     QWidget*        m_effectsSection{nullptr};
     QVBoxLayout*    m_fxParamsLayout{nullptr};   ///< Dynamic layout for per-effect groups
     QListWidget*    m_fxList{nullptr};            // kept for programmatic access
-    QPushButton*    m_fxRemoveBtn{nullptr};
 
     std::atomic<bool> m_destroying{false};
 };

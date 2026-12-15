@@ -280,6 +280,7 @@ PlanResult planRender(const VideoClip& clip, const VideoStreamInfo& info,
     plan.sourceHeight = static_cast<int>(info.height);
     plan.matrix = color.matrix;
     plan.fullRange = color.fullRange;
+    plan.originFrames = info.originFrames;
 
     // Every source frame the clip shows, transitions across its cuts
     // included, sampled once per sequence frame.
@@ -314,6 +315,9 @@ std::string renderKey(const RenderPlan& plan, uintmax_t sourceBytes, int64_t sou
          << '|' << plan.keyRect.x << ',' << plan.keyRect.y << ',' << plan.keyRect.w << ','
          << plan.keyRect.h << '|' << static_cast<int>(plan.matrix) << plan.fullRange << '|'
          << static_cast<int>(plan.steadiness) << '|' << kSetupVersion << '|' << kRenderFormat;
+    // Only files whose first picture starts late get a new key: their
+    // earlier renders were shifted by that many frames.
+    if (plan.originFrames != 0) text << "|origin" << plan.originFrames;
     char hex[17];
     std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(fnv1a(text.str())));
     return std::string(hex, 8);
@@ -331,18 +335,21 @@ std::string renderFileName(const RenderPlan& plan, std::string_view key)
 std::vector<std::string> extractArgs(const RenderPlan& plan, const fs::path& framesDir)
 {
     // The app shows source frame f as the first picture at or after
-    // (f - 1/2)/fps in the stream's own timestamps (VideoDecoder::
-    // decodeForwardTo) — not counted from the file's first picture, which
-    // often sits a frame in. The fps filter on those same timestamps
-    // (-copyts) puts each picture in slot round(pts * fps), which is that
-    // rule, and trim keeps slots first..last: render frame k is exactly what
-    // the app shows as source frame first + k.
+    // (f - 1/2)/fps (VideoDecoder::decodeForwardTo), counted from stream
+    // time zero, or from the first picture when an MP4 starts a few whole
+    // frames late (plan.originFrames). The fps filter on the stream's own
+    // timestamps (-copyts) puts each picture in slot round(pts * fps), so
+    // source frame f is slot f + originFrames, and trim keeps the slots of
+    // first..last: render frame k is exactly what the app shows as source
+    // frame first + k.
+    const int64_t firstSlot = plan.firstFrame + plan.originFrames;
+    const int64_t endSlot = plan.lastFrame + 1 + plan.originFrames;
     const std::string rate = std::to_string(plan.fps.num) + "/" + std::to_string(plan.fps.den);
     std::vector<std::string> args{"-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-copyts"};
     std::string fps = "fps=" + rate + ":round=near";
-    if (plan.firstFrame > 3) {
+    if (firstSlot > 3) {
         // A few frames early, in stream time, so the grid has room to settle.
-        const double seconds = double(plan.firstFrame - 3) * double(plan.fps.den) / double(plan.fps.num);
+        const double seconds = double(firstSlot - 3) * double(plan.fps.den) / double(plan.fps.num);
         args.insert(args.end(), {"-seek_timestamp", "1", "-ss", number(seconds, 6)});
     } else {
         fps += ":start_time=0";   // slots before the first picture repeat it, as the app does
@@ -350,8 +357,8 @@ std::vector<std::string> extractArgs(const RenderPlan& plan, const fs::path& fra
     const char* matrix = plan.matrix == ColorMatrix::BT601    ? "bt601"
                        : plan.matrix == ColorMatrix::BT2020 ? "bt2020"
                                                             : "bt709";
-    std::string filters = fps + ",trim=start_pts=" + std::to_string(plan.firstFrame)
-                          + ":end_pts=" + std::to_string(plan.lastFrame + 1) + ",";
+    std::string filters = fps + ",trim=start_pts=" + std::to_string(firstSlot)
+                          + ":end_pts=" + std::to_string(endSlot) + ",";
     const Rect& r = plan.keyRect;
     if (r.x != 0 || r.y != 0 || r.w != plan.sourceWidth || r.h != plan.sourceHeight)
         filters += "crop=" + std::to_string(r.w) + ":" + std::to_string(r.h) + ":"

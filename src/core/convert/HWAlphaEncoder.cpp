@@ -31,11 +31,6 @@ HWAlphaEncoder::~HWAlphaEncoder()
 
 #ifdef ROUNDTABLE_HAS_FFMPEG
 
-bool HWAlphaEncoder::isNvencAvailable()
-{
-    return probeNvencH264("HWAlphaEncoder");
-}
-
 bool HWAlphaEncoder::open(const std::filesystem::path& path,
                           uint32_t width, uint32_t height,
                           int fps, int crf)
@@ -158,7 +153,7 @@ bool HWAlphaEncoder::writeFrame(const uint8_t* rgbaPixels)
     // forced-idr=1, this makes every output frame an IDR so seeking
     // is O(1) regardless of gop_size.
     m_frame->pict_type = AV_PICTURE_TYPE_I;
-    m_frame->key_frame = 1;
+    m_frame->flags |= AV_FRAME_FLAG_KEY;
 
     const bool ok = m_usingNvenc ? sendFrameWithCudaUpload()
                                  : sendFrameToEncoder(m_frame);
@@ -180,8 +175,6 @@ bool HWAlphaEncoder::finalize()
 }
 
 #else // !ROUNDTABLE_HAS_FFMPEG
-
-bool HWAlphaEncoder::isNvencAvailable() { return false; }
 
 bool HWAlphaEncoder::open(const std::filesystem::path&,
                           uint32_t, uint32_t, int, int)

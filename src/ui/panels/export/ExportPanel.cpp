@@ -49,7 +49,6 @@
 
 #include <spdlog/spdlog.h>
 
-#include <QApplication>
 #include <QMetaObject>
 
 namespace rt {
@@ -181,11 +180,6 @@ void ExportPanel::setPlaybackController(PlaybackController* controller)
 void ExportPanel::setAudioEngine(AudioEngine* engine)
 {
     m_audioEngine = engine;
-}
-
-void ExportPanel::setCompositor(Compositor* compositor)
-{
-    m_compositor = compositor;
 }
 
 void ExportPanel::setProject(Project* project)

@@ -107,8 +107,6 @@ void Texture::recordUpload(VkCommandBuffer cmd, VkBuffer stagingBuffer,
     // Transition prevLayout → TRANSFER_DST_OPTIMAL
     transitionLayout(cmd, prevLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
-    const bool is3D = (m_depth > 1);
-
     VkBufferImageCopy region{};
     region.bufferOffset      = stagingOffset;
     region.bufferRowLength   = rowLengthTexels;
@@ -313,31 +311,6 @@ bool Texture::createFromData(VmaAllocator allocator, VkDevice device,
     cmdPool.endSingleTime(cmd, transferQueue);
 
     vmaDestroyBuffer(allocator, stagingBuffer, stagingAllocation);
-    return true;
-}
-
-// ── updateData (re-upload to existing texture) ──────────────────────────────
-
-bool Texture::updateData(const void* pixelData, VkDeviceSize dataSize,
-                          CommandPool& cmdPool, VkQueue transferQueue)
-{
-    if (m_image == VK_NULL_HANDLE || m_allocator == nullptr) {
-        spdlog::error("Texture::updateData: texture not created yet");
-        return false;
-    }
-
-    VkBuffer      stagingBuffer = VK_NULL_HANDLE;
-    VmaAllocation stagingAllocation = nullptr;
-    if (!createStagingBuffer(m_allocator, pixelData, dataSize, stagingBuffer, stagingAllocation)) {
-        spdlog::error("Texture::updateData: failed to create staging buffer");
-        return false;
-    }
-
-    VkCommandBuffer cmd = cmdPool.beginSingleTime();
-    recordUpload(cmd, stagingBuffer, 0, m_currentLayout);
-    cmdPool.endSingleTime(cmd, transferQueue);
-
-    vmaDestroyBuffer(m_allocator, stagingBuffer, stagingAllocation);
     return true;
 }
 

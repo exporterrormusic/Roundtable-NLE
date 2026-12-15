@@ -167,9 +167,6 @@ public:
         return m_show.empty() ? std::vector<std::string>{}
                               : std::vector<std::string>{m_show};
     }
-    void setShows(const std::vector<std::string>& v) {
-        m_show = v.empty() ? std::string{} : v.front();
-    }
 
     /// Case-insensitive equality to this shot's show.
     [[nodiscard]] bool hasShow(const std::string& show) const;

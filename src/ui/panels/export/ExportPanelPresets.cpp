@@ -48,7 +48,6 @@
 
 #include <spdlog/spdlog.h>
 
-#include <QApplication>
 #include <QMetaObject>
 #include <cmath>
 
@@ -192,8 +191,8 @@ void ExportPanel::onDeletePreset()
 {
     int idx = m_presetCombo->currentIndex();
     if (idx < 0) return;
-    int data = m_presetCombo->currentData().toInt();
-    if (data != -1) return; // can only delete user presets
+    int presetData = m_presetCombo->currentData().toInt();
+    if (presetData != -1) return; // can only delete user presets
 
     QString name = m_presetCombo->currentText();
     auto answer = QMessageBox::question(this, tr("Delete Preset"),
@@ -353,8 +352,8 @@ void ExportPanel::populateAccel()
 
 void ExportPanel::onPresetChanged(int index)
 {
-    int data = m_presetCombo->itemData(index).toInt();
-    bool isUserPreset = (data == -1);
+    int presetData = m_presetCombo->itemData(index).toInt();
+    bool isUserPreset = (presetData == -1);
     if (m_deletePresetAction) m_deletePresetAction->setEnabled(isUserPreset);
 
     if (isUserPreset) {
@@ -407,7 +406,7 @@ void ExportPanel::onPresetChanged(int index)
             }
         }
     } else {
-        auto preset = static_cast<ExportPreset>(data);
+        auto preset = static_cast<ExportPreset>(presetData);
         if (preset != ExportPreset::Custom)
             updateUIFromPreset(preset);
     }
@@ -481,13 +480,13 @@ bool ExportPanel::exportAlphaRequested() const
 
 void ExportPanel::onCodecChanged(int /*index*/)
 {
-    const int data = m_codecCombo->currentData().toInt();
+    const int formatData = m_codecCombo->currentData().toInt();
 
     // ── Audio-only format chosen in the Format dropdown (MP3/AAC/WAV/FLAC) ──
     // Premiere-style: hide the VIDEO section, force the export to audio-only,
     // and point the AUDIO section's format at the chosen codec.
-    if (isAudioFormatData(data)) {
-        const auto ac = static_cast<AudioCodec>(data - kAudioFormatBase);
+    if (isAudioFormatData(formatData)) {
+        const auto ac = static_cast<AudioCodec>(formatData - kAudioFormatBase);
         if (m_audioFormatCombo) {
             for (int i = 0; i < m_audioFormatCombo->count(); ++i) {
                 if (m_audioFormatCombo->itemData(i).toInt() == static_cast<int>(ac)) {
@@ -512,7 +511,7 @@ void ExportPanel::onCodecChanged(int /*index*/)
     if (m_videoSection && m_videoSection->toggle() && !m_videoSection->toggle()->isChecked())
         m_videoSection->toggle()->setChecked(true);
 
-    auto codec = static_cast<EncoderCodec>(data);
+    auto codec = static_cast<EncoderCodec>(formatData);
 
     // Codec profile combo: populate per-codec and show only for ProRes / DNxHR.
     if (m_profileCombo && m_profileLabel) {

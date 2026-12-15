@@ -156,13 +156,6 @@ bool ShortcutManager::triggerAction(const QString& actionId)
     return true;
 }
 
-void ShortcutManager::setActionEnabled(const QString& id, bool enabled)
-{
-    auto it = m_actions.find(id);
-    if (it != m_actions.end())
-        it->second.enabled = enabled;
-}
-
 void ShortcutManager::setActionCallback(const QString& id, std::function<void()> callback)
 {
     auto it = m_actions.find(id);

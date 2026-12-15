@@ -5,9 +5,6 @@ cmake_minimum_required(VERSION 3.28)
 
 include(GoogleTest)
 
-# Qt6::Test for signal spy support in UI tests
-find_package(Qt6 QUIET COMPONENTS Test)
-
 # Test exes and their Qt/FFmpeg DLLs are colocated in
 # ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG> (windeployqt + copy_ffmpeg_dlls
 # below), so tests need no PATH setup.  PRE_TEST discovery defers running the
@@ -44,6 +41,11 @@ function(configure_roundtable_test target)
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${_QT_BIN_DIR}/Qt6Test.dll"
                     "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/"
+                # windeployqt only deploys the windows plugin; tests that set
+                # QT_QPA_PLATFORM=offscreen abort behind a hidden error box without it.
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_QT_BIN_DIR}/../plugins/platforms/qoffscreen.dll"
+                    "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/platforms/"
             )
 
             if (TARGET copy_ffmpeg_dlls)
@@ -129,7 +131,7 @@ foreach(_legacy_writer_test test_project test_project_format)
 endforeach()
 add_roundtable_test(test_performance_profile LIBS roundtable_gpu roundtable_core)
 add_roundtable_test(test_audio         LIBS roundtable_core)
-add_roundtable_test(test_spine         LIBS roundtable_core)
+add_roundtable_test(test_spine         LIBS roundtable_gpu roundtable_core)
 add_roundtable_test(test_timeline_ui   LIBS roundtable_core)
 add_roundtable_test(test_timeline_edit LIBS roundtable_core)
 add_roundtable_test(test_transport     LIBS roundtable_core)
@@ -163,8 +165,8 @@ add_roundtable_test(test_frame_request LIBS roundtable_gpu roundtable_core GROUP
 add_roundtable_test(test_rgb_to_nv12 LIBS roundtable_gpu roundtable_core GROUP gpu)
 add_roundtable_test(test_gpu_spine     LIBS roundtable_gpu roundtable_core GROUP gpu)
 add_roundtable_test(test_compositor    LIBS roundtable_gpu roundtable_core GROUP gpu)
-add_roundtable_test(test_viewport      LIBS roundtable_gpu roundtable_core GROUP gpu)
-add_roundtable_test(test_text          LIBS roundtable_gpu roundtable_core GROUP gpu)
+target_compile_definitions(test_compositor PRIVATE
+    ROUNDTABLE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 add_roundtable_test(test_gpu_resource_manager LIBS roundtable_gpu roundtable_core GROUP gpu)
 add_roundtable_test(test_render_soak   LIBS roundtable_gpu roundtable_core GROUP gpu)
 
@@ -189,6 +191,9 @@ add_roundtable_test(test_monitor_overlay_drags LIBS roundtable_ui roundtable_cor
 add_roundtable_test(test_shot_composer   LIBS roundtable_ui roundtable_core USES_QT GROUP ui)
 add_roundtable_test(test_waveform        LIBS roundtable_ui roundtable_gpu roundtable_core USES_QT GROUP ui)
 add_roundtable_test(test_keyframe_editor LIBS roundtable_ui roundtable_core USES_QT GROUP ui)
+add_roundtable_test(test_project_panel   LIBS roundtable_ui roundtable_core USES_QT GROUP ui)
+add_roundtable_test(test_library_files   LIBS roundtable_ui roundtable_core USES_QT GROUP ui)
+add_roundtable_test(test_library_import  LIBS roundtable_ui roundtable_export roundtable_core USES_QT GROUP ui)
 add_roundtable_test(test_main_window     LIBS roundtable_ui roundtable_core USES_QT GROUP ui)
 add_roundtable_test(test_render_policy   LIBS roundtable_ui roundtable_gpu roundtable_core USES_QT GROUP ui)
 add_roundtable_test(test_history_panel   LIBS roundtable_ui roundtable_core USES_QT GROUP ui)
@@ -209,6 +214,7 @@ add_roundtable_test(test_transcription_runner LIBS roundtable_ui roundtable_expo
 add_roundtable_test(test_audio_sample_loader LIBS roundtable_ui roundtable_export roundtable_core USES_QT GROUP core)
 # AudioSync's use of the shared AudioEngine (an engine with no device).
 add_roundtable_test(test_audio_sync_player LIBS roundtable_ui roundtable_export roundtable_core USES_QT GROUP core)
+add_roundtable_test(test_update_checker LIBS roundtable_ui roundtable_export roundtable_core USES_QT GROUP ui)
 add_roundtable_test(test_comfy_panel LIBS roundtable_ui roundtable_export roundtable_core USES_QT GROUP ui)
 add_roundtable_test(test_video_frame_grabber LIBS roundtable_ui roundtable_core USES_QT GROUP ui)
 add_roundtable_test(test_manual_match_dialog LIBS roundtable_ui roundtable_core USES_QT GROUP ui)

@@ -750,7 +750,6 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
     // where this preview shows them (instead of re-deriving routing from
     // coarse above/below flags, which diverged from the ghost).
     m_ghostDropAudioAnchor  = (isAudio || mediaHasAudio) ? audioTrackIdx : SIZE_MAX;
-    m_ghostDropAudioStreams = mediaAudioStreams;
     // Find target video track index for companion preview whenever
     // the cursor isn't over a real video track (over audio, below
     // the audio area, or anywhere else). Premiere routes the video
@@ -838,7 +837,7 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
 
     // ── Ghost track overlay for bin/external drags ──
     if (!m_trackWidgets.empty()) {
-        // Find first/last track indices of each type. Skip dividers —
+        // Find the first real video and last real audio track. Skip dividers —
         // they're TrackType::Video but not real tracks, and treating
         // them as bottom-of-video / top-of-audio would put the ghost
         // zones in the wrong place.
@@ -846,16 +845,13 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
         // the top and can't host media; anchoring the "above top video"
         // ghost to it would put the zone above the captions (unreachable),
         // which is why dropping above the top real video stopped working.
-        size_t firstVideoIdx = SIZE_MAX, lastVideoIdx = SIZE_MAX;
-        size_t firstAudioIdx = SIZE_MAX, lastAudioIdx = SIZE_MAX;
+        size_t firstVideoIdx = SIZE_MAX, lastAudioIdx = SIZE_MAX;
         for (size_t i = 0; i < m_timeline->trackCount(); ++i) {
             Track* t = m_timeline->track(i);
             if (!t || t->isDivider() || t->isCaptionTrack()) continue;
             if (t->type() == TrackType::Video) {
                 if (firstVideoIdx == SIZE_MAX) firstVideoIdx = i;
-                lastVideoIdx = i;
             } else {
-                if (firstAudioIdx == SIZE_MAX) firstAudioIdx = i;
                 lastAudioIdx = i;
             }
         }
@@ -980,8 +976,8 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
                         gp.width = static_cast<int>(clipPw);
                         gp.color = ghostShowsAudio ? 0x3CA05AFF : 0x4A90D9FF;
                         // Label from corresponding URL or placeholder
-                        if (ci < urls.size())
-                            gp.label = QFileInfo(urls[ci].toLocalFile()).fileName();
+                        if (static_cast<qsizetype>(ci) < urls.size())
+                            gp.label = QFileInfo(urls[static_cast<qsizetype>(ci)].toLocalFile()).fileName();
                         else if (!urls.isEmpty())
                             gp.label = QFileInfo(urls.first().toLocalFile()).fileName();
                         else if (event->mimeData()->hasFormat("application/x-roundtable-media"))
@@ -1083,8 +1079,8 @@ void TimelinePanel::mediaDragMove(QDragMoveEvent* event)
                             gp.x = static_cast<int>(cpx);
                             gp.width = static_cast<int>(cpw);
                             gp.color = secondaryColor;
-                            if (ci < urls.size())
-                                gp.label = QFileInfo(urls[ci].toLocalFile()).fileName();
+                            if (static_cast<qsizetype>(ci) < urls.size())
+                                gp.label = QFileInfo(urls[static_cast<qsizetype>(ci)].toLocalFile()).fileName();
                             else if (!urls.isEmpty())
                                 gp.label = QFileInfo(urls.first().toLocalFile()).fileName();
                             else
@@ -1122,7 +1118,6 @@ void TimelinePanel::dragLeaveEvent(QDragLeaveEvent* event)
     m_ghostTrackVisible = false;
     m_ghostTrackOnExisting = false;
     m_ghostDropAudioAnchor = SIZE_MAX;
-    m_ghostDropAudioStreams = 1;
     m_ghostDropTick = -1;
     if (m_ghostOverlayAudio) {
         m_ghostOverlayAudio->setClipPreviews({});

@@ -272,7 +272,6 @@ void CachePolicy::onFrameCompleted()
 
 void CachePolicy::onGpuAvailable(size_t deviceVramBytes)
 {
-    m_totalVram = deviceVramBytes;
     m_vramBudget = recommendedGpuTexCacheBudget(deviceVramBytes);
 
     spdlog::info("CachePolicy: GPU VRAM = {:.1f} GB, tex cache budget = {:.1f} GB",
@@ -291,12 +290,6 @@ void CachePolicy::onGpuAvailable(size_t deviceVramBytes)
                      "(bounds GPU-co-owned VRAM exposure)",
                      maxEntries);
     }
-}
-
-void CachePolicy::onGpuLost()
-{
-    m_totalVram = 0;
-    m_vramBudget = 0;
 }
 
 void CachePolicy::logBudgets() const
@@ -443,12 +436,6 @@ void CachePolicy::markAccess(const Key& key) noexcept
     m_lastAccess[key] = m_generation;
 }
 
-uint64_t CachePolicy::lastAccess(const Key& key) const noexcept
-{
-    auto it = m_lastAccess.find(key);
-    return it == m_lastAccess.end() ? 0ull : it->second;
-}
-
 // ─── Playhead window ───────────────────────────────────────────────────────
 
 void CachePolicy::setPlayheadWindow(uint64_t mediaId,
@@ -474,19 +461,6 @@ void CachePolicy::setPlayheadWindow(uint64_t mediaId,
         m_frameCache->setPlayheadWindow(mediaId, playheadFrame,
                                         aheadCount, behindCount);
     }
-}
-
-bool CachePolicy::isInWindow(const Key& key) const noexcept
-{
-    auto it = m_windows.find(key.mediaId);
-    if (it == m_windows.end()) return false;
-    const Window& w = it->second;
-    // Tier is informational only — a Half-tier frame within the window is
-    // still pinned even if the window declared Full (lower-tier frames are
-    // cheaper to re-decode if needed, but we still prefer to keep them).
-    const int64_t lo = w.playheadFrame - w.behindCount;
-    const int64_t hi = w.playheadFrame + w.aheadCount;
-    return key.frameNumber >= lo && key.frameNumber <= hi;
 }
 
 // ─── Eviction coordination ─────────────────────────────────────────────────

@@ -4,9 +4,8 @@
  *
  * Contains: panel accessors (timelinePanel, sourceMonitor, etc.),
  * applyDefaultLayout(), saveWorkspace(), restoreWorkspace(),
- * saveWorkspaceToFile(), restoreWorkspaceFromFile(),
- * restoreWorkspacePreset(), setupStatusBar(), showBusyIndicator(),
- * hideBusyIndicator().
+ * saveWorkspaceToFile(), restoreWorkspacePreset(), setupStatusBar(),
+ * showBusyIndicator(), hideBusyIndicator().
  */
 
 #include "MainWindow.h"
@@ -17,6 +16,7 @@
 
 #include "panels/characters/CharacterShotPanel.h"
 #include "panels/timeline/TimelineWorkspace.h"
+#include "widgets/NavRail.h"
 #include "Settings.h"
 
 #include <QDataStream>
@@ -74,7 +74,7 @@ constexpr auto kDualMonitorSettings = "WorkspaceLayouts/DualMonitors";
 void MainWindow::saveDualMonitorLayout()
 {
     // Saving an invisible dock host loses the user's closed-panel list.
-    // onPageTabChanged snapshots the still-visible host before switching.
+    // setCurrentPage snapshots the still-visible host before switching.
     if (!dualMonitorWorkspaceActive() || !m_timelineWorkspace ||
         !m_timelineWorkspace->isVisible()) return;
     auto settings = rt::appSettings();
@@ -117,7 +117,6 @@ void MainWindow::setDualMonitorWorkspace(bool enabled)
         saveDualMonitorLayout();
     }
 
-    showCompactRail(enabled);
     WorkspaceTheme::toggleRules(menuBar(), enabled, QStringLiteral(
         "QMenuBar { background: #1e1e1e; color: #c9c9c9; border-bottom: 1px solid #0e0e0f; }"
         "QMenuBar::item { padding: 7px 11px; font-size: 13px; color: #c9c9c9; }"
@@ -125,7 +124,7 @@ void MainWindow::setDualMonitorWorkspace(bool enabled)
     WorkspaceTheme::toggleRules(statusBar(), enabled, QStringLiteral(
         "QStatusBar { background: #1e1e1e; color: #b4b4b4; border-top: 1px solid #0e0e0f; }"));
     m_timelineWorkspace->setDualMonitorAppearance(enabled);
-    // Size the workspace at its new rail width before allocating dock sizes.
+    // Settle the menu and status bar heights before allocating dock sizes.
     QApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
     if (enabled) {
         auto settings = rt::appSettings();
@@ -156,10 +155,10 @@ void MainWindow::applyDefaultLayout()
     settings.beginGroup("workspace/last_session");
 
     QByteArray geo = settings.value("geometry").toByteArray();
-    bool savedCollapsed = settings.value("navCollapsed", false).toBool();
     if (!geo.isEmpty()) {
         restoreGeometry(geo);
     }
+    m_navRail->setCollapsed(settings.value("navCollapsed", false).toBool());
 
     settings.endGroup();
 
@@ -175,13 +174,6 @@ void MainWindow::applyDefaultLayout()
 
     // Always start on the PROJECTS page
     setCurrentPage(Page::Projects);
-
-    // Defer sidebar collapse until after the window is shown and laid out.
-    if (savedCollapsed != m_navCollapsed) {
-        QTimer::singleShot(0, this, [this]() {
-            toggleNavRail();
-        });
-    }
 }
 
 void MainWindow::saveWorkspace(const QString& name)
@@ -191,7 +183,9 @@ void MainWindow::saveWorkspace(const QString& name)
     settings.setValue("version", 1);
     settings.setValue("geometry", saveGeometry());
     settings.setValue("activePage", static_cast<int>(currentPage()));
-    settings.setValue("navCollapsed", m_navCollapsed);
+    // The sidebar belongs to the app, so only the session remembers it.
+    if (name == QLatin1String("last_session"))
+        settings.setValue("navCollapsed", m_navRail->isCollapsed());
 
     // Session and project saves must not promote an opt-in arrangement.
     if (dualMonitorWorkspaceActive())
@@ -229,12 +223,9 @@ bool MainWindow::restoreWorkspace(const QString& name)
         savedPage = static_cast<int>(Page::Projects);
     setCurrentPage(static_cast<Page>(savedPage));
 
-    // Restore sidebar collapsed/expanded state
-    bool savedCollapsed = settings.value("navCollapsed", false).toBool();
-    if (savedCollapsed != m_navCollapsed)
-        toggleNavRail();
-
-    // NOTE: The Timeline dock layout is intentionally NOT restored here.
+    // NOTE: The sidebar is left as it is. Older versions saved it with every
+    // project, so opening one would collapse or expand it unasked.
+    // The Timeline dock layout is intentionally NOT restored here either.
     // The canonical default layout (USE_AS_DEFAULT preset) is always
     // applied via resetToDefaultDockLayout() / applyDefaultLayout().
     // Restoring a saved workspace's dock layout would override the
@@ -265,9 +256,6 @@ void MainWindow::saveWorkspaceToFile(const QString& filePath)
         QString iniPath = tmpDir.filePath("workspace.ini");
         QSettings tmpSettings(iniPath, QSettings::IniFormat);
         tmpSettings.beginGroup("workspace/last_session");
-        tmpSettings.setValue("geometry", saveGeometry());
-        tmpSettings.setValue("activePage", static_cast<qint32>(currentPage()));
-        tmpSettings.setValue("navCollapsed", m_navCollapsed);
         if (m_timelineWorkspace)
             m_timelineWorkspace->saveDockLayout(tmpSettings);
         tmpSettings.endGroup();
@@ -286,63 +274,6 @@ void MainWindow::saveWorkspaceToFile(const QString& filePath)
         return;
     }
     spdlog::info("Workspace layout saved to {}", filePath.toStdString());
-}
-
-bool MainWindow::restoreWorkspaceFromFile(const QString& filePath)
-{
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly))
-        return false;
-
-    QDataStream stream(&file);
-    stream.setVersion(QDataStream::Qt_6_5);
-
-    QByteArray iniData;
-    stream >> iniData;
-    if (iniData.isEmpty()) {
-        file.close();
-        return false;
-    }
-    file.close();
-
-    // Write the ini data to a temp file and load via QSettings(IniFormat)
-    QTemporaryDir tmpDir;
-    QString iniPath = tmpDir.filePath("workspace.ini");
-    {
-        QFile iniFile(iniPath);
-        if (!iniFile.open(QIODevice::WriteOnly)) return false;
-        iniFile.write(iniData);
-        iniFile.close();
-    }
-
-    QSettings fileSettings(iniPath, QSettings::IniFormat);
-    fileSettings.beginGroup("workspace/last_session");
-
-    QByteArray geo = fileSettings.value("geometry").toByteArray();
-    if (geo.isEmpty()) {
-        fileSettings.endGroup();
-        return false;
-    }
-
-    setDualMonitorWorkspace(false);
-    restoreGeometry(geo);
-
-    // Read the saved active page (default to Projects for backward compat)
-    int savedPage = fileSettings.value("activePage",
-                                        static_cast<int>(Page::Projects)).toInt();
-    setCurrentPage(static_cast<Page>(savedPage));
-
-    bool savedCollapsed = fileSettings.value("navCollapsed", false).toBool();
-    if (savedCollapsed != m_navCollapsed)
-        toggleNavRail();
-
-    // Restore dock layout (deferred if widget not yet visible)
-    if (m_timelineWorkspace)
-        m_timelineWorkspace->restoreDockLayout(fileSettings);
-
-    fileSettings.endGroup();
-    spdlog::info("Workspace layout restored from {}", filePath.toStdString());
-    return true;
 }
 
 bool MainWindow::restoreWorkspacePreset(const QString& presetName)

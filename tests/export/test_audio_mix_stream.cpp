@@ -13,9 +13,12 @@
 
 #include "AudioMixdown.h"
 #include "Encoder.h"
+#include "ExportIntegrity.h"
 #include "Muxer.h"
 
+#include "audio/AudioEngine.h"
 #include "audio/AudioFile.h"
+#include "audio/AudioPlaybackService.h"
 #include "audio/AudioRegionReader.h"
 #include "audiofx/Delay.h"
 #include "audiofx/Dynamics.h"
@@ -23,7 +26,11 @@
 #include "audiofx/ParametricEQ.h"
 #include "effects/Effect.h"
 #include "effects/EffectStack.h"
+#include "playback/EngineContracts.h"
+#include "playback/PlaybackController.h"
+#include "project/Project.h"
 #include "timeline/AudioClip.h"
+#include "timeline/SequenceClip.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Transition.h"
@@ -47,6 +54,17 @@ extern "C" {
 #include <libavutil/frame.h>
 }
 #endif
+
+namespace rt {
+// Exercise the real device callback without opening a sound device.
+struct AudioEngineTestAccess {
+    static void render(AudioEngine& engine, float* output, unsigned long frames)
+    {
+        engine.m_state.store(TransportState::Playing);
+        engine.onAudioCallback(output, frames, 0);
+    }
+};
+} // namespace rt
 
 using namespace rt;
 
@@ -407,6 +425,48 @@ TEST(AudioFileStreaming, CompressedReadAllStreamingMatchesReadAll)
 
 // ── AudioMixStream ──────────────────────────────────────────────────────────
 
+TEST(AudioMixStream, SparseSourcesEnterAndLeaveInOriginalSumOrder)
+{
+    TempDir dir;
+    Timeline timeline;
+    for (int i = 0; i < 4; ++i) {
+        auto* track = timeline.addAudioTrack("A" + std::to_string(i + 1));
+        const auto wav = writeTestWav(dir.path() / (std::to_string(i) + ".wav"),
+                                      48000, 2, 0.5, 1234 + i);
+        ASSERT_FALSE(wav.empty());
+        for (int j = 0; j < 12; ++j)
+            addAudioClip(track, wav, 48000, 2, j + (3 - i) * 0.03125, 0.25, 0.0, 0.5);
+    }
+    AudioMixdownConfig cfg;
+    cfg.endTime = 12.0;
+    AudioMixStream whole(timeline, cfg);
+    const auto samples = streamAll(whole, whole.totalFrames());
+    ASSERT_GT(rms(samples), 0.01f);
+    AudioMixStream blocks(timeline, cfg);
+    EXPECT_EQ(streamAll(blocks, 431), samples);
+}
+
+TEST(AudioMixStream, NewlyMissingSourceFailsInsteadOfContributingSilence)
+{
+    TempDir dir;
+    const auto wav = writeTestWav(dir.path() / "lost.wav", 48000, 2, 0.5, 42);
+    ASSERT_FALSE(wav.empty());
+    Timeline timeline;
+    addAudioClip(timeline.addAudioTrack("A1"), wav, 48000, 2, 0.25, 0.25, 0.0, 0.5);
+    AudioMixdownConfig cfg;
+    AudioMixStream stream(timeline, cfg);
+    ASSERT_TRUE(fs::remove(wav));
+    std::vector<float> buf(12000 * stream.channels());
+    EXPECT_EQ(stream.read(buf.data(), 12000), 12000);
+    EXPECT_TRUE(stream.lastError().empty());
+    EXPECT_EQ(stream.read(buf.data(), 12000), 0);
+    EXPECT_NE(stream.lastError().find("lost.wav"), std::string::npos);
+    EXPECT_EQ(stream.position(), 12000);
+    AudioMixdown mix;
+    EXPECT_FALSE(mix.mix(timeline, cfg).isValid());
+    EXPECT_FALSE(mix.lastError().empty());
+}
+
 TEST(AudioMixStream, BlockSizeDoesNotChangeTheMix)
 {
     TempDir dir;
@@ -657,6 +717,377 @@ TEST(AudioMixStream, SpedUpClipMixIsTheSameForAnyBlockSize)
     }
 }
 
+namespace {
+std::vector<float> previewBlock(Timeline& timeline, int64_t start, float master)
+{
+    AudioEngine engine;
+    PlaybackController playback;
+    playback.setTimeline(&timeline);
+    AudioPlaybackService service;
+    service.setProject(timeline.owningProject());
+    service.setTimeline(&timeline);
+    service.setAudioEngine(&engine);
+    service.setPlaybackController(&playback);
+    service.loadSources(true);
+    EXPECT_TRUE(engine.hasTrackSources());
+    engine.seekToFrame(start);
+    engine.setMasterVolume(master);
+    std::vector<float> samples(128);
+    AudioEngineTestAccess::render(engine, samples.data(), 64);
+    return samples;
+}
+} // namespace
+
+TEST(AudioMixStream, DisabledClipsSoloPanAndGainMatchDeviceFreePlayback)
+{
+    TempDir dir;
+    for (uint16_t channels : {1, 2}) {
+        SCOPED_TRACE(channels);
+        const auto wav = writeTestWav(dir.path() / "preview.wav", 48000, channels, 1.0, 13);
+        ASSERT_FALSE(wav.empty());
+        Timeline timeline;
+        auto* track = timeline.addAudioTrack("Audible");
+        track->setSoloed(true);
+        track->setVolume(0.6f);
+        track->setPan(0.25f);
+        auto* clip = addAudioClip(track, wav, 48000, channels, 0.25, 0.5, 0.125, 1.0);
+        clip->volume().addKeyframe(0, 0.3f);
+        clip->volume().addKeyframe(24000, 0.8f);
+        // Playback samples static pan at clip-local zero, even on a later cut.
+        clip->pan().addKeyframe(0, -0.5f);
+        clip->pan().addKeyframe(4800, 1.0f);
+        auto* disabled = timeline.addAudioTrack("Disabled clip");
+        disabled->setSoloed(true);
+        addAudioClip(disabled, dir.path() / "absent.wav", 48000, 2, 0, 1, 0, 1)->setEnabled(false);
+        auto* muted = timeline.addAudioTrack("Muted solo");
+        muted->setMuted(true);
+        muted->setSoloed(true);
+        addAudioClip(muted, wav, 48000, channels, 0, 1, 0, 1);
+        addAudioClip(timeline.addAudioTrack("Other"), wav, 48000, channels, 0, 1, 0, 1);
+
+        constexpr int64_t tick = 16016;
+        AudioMixdownConfig cfg;
+        cfg.startTime = ticksToSeconds(tick);
+        cfg.endTime = ticksToSeconds(tick + 64);
+        cfg.masterVolume = 0.75f;
+        const auto preview = previewBlock(timeline, tick, cfg.masterVolume);
+        ASSERT_GT(rms(preview), 0.01f);
+        AudioMixStream stream(timeline, cfg);
+        ASSERT_EQ(stream.totalFrames(), 64);
+        EXPECT_LT(maxAbsDiff(streamAll(stream, 11), preview), 1e-5f);
+    }
+}
+
+TEST(AudioMixStream, MonoImpulseAt44100MatchesBothHardPansIn48000Playback)
+{
+    TempDir dir;
+    const auto wav = dir.path() / "pulse.wav";
+    AudioFileWriter writer;
+    ASSERT_TRUE(writer.open(wav, AudioCodec::PCM_F32LE, 44100, 1));
+    std::vector<float> pulse(4410, 0.0f);
+    pulse[441] = 0.8f; // 10 ms, or sample 480 at the output rate.
+    ASSERT_TRUE(writer.write(pulse.data(), 4410));
+    ASSERT_TRUE(writer.finish());
+
+    Timeline timeline;
+    auto* clip = addAudioClip(timeline.addAudioTrack("Pulse"), wav, 44100, 1, 0, 0.1, 0, 0.1);
+    AudioMixdownConfig cfg;
+    cfg.startTime = ticksToSeconds(448);
+    cfg.endTime = ticksToSeconds(512);
+    for (int side : {0, 1}) {
+        SCOPED_TRACE(side);
+        clip->pan().setDefaultValue(side == 0 ? -1.0f : 1.0f);
+        const auto preview = previewBlock(timeline, 448, 1.0f);
+        AudioMixStream stream(timeline, cfg);
+        const auto samples = streamAll(stream, 7);
+        ASSERT_EQ(samples.size(), 128u);
+        EXPECT_GT(samples[64 + side], 0.5f);
+        EXPECT_NEAR(samples[64 + 1 - side], 0.0f, 1e-6f);
+        EXPECT_LT(maxAbsDiff(samples, preview), 1e-5f);
+    }
+}
+
+TEST(AudioMixStream, RangeStartingAtCutKeepsOutgoingHandleAndAlignsShortIncomingSource)
+{
+    TempDir dir;
+    const auto wav = writeSecondsRampWav(dir.path() / "cut.wav", 2.0);
+    ASSERT_FALSE(wav.empty());
+    Timeline timeline;
+    auto* track = timeline.addAudioTrack("A1");
+    auto* left = addAudioClip(track, wav, 48000, 2, 0, 1, 0, 2);
+    auto* right = addAudioClip(track, wav, 48000, 2, 1, 1, 0, 2);
+    Transition dissolve;
+    dissolve.type = TransitionType::CrossDissolve;
+    dissolve.duration = 9600;
+    dissolve.editPointTick = 48000;
+    dissolve.leftClipId = left->id();
+    dissolve.rightClipId = right->id();
+    track->addTransition(dissolve);
+    AudioMixdownConfig cfg;
+    AudioMixStream whole(timeline, cfg);
+    const auto all = streamAll(whole, 1024);
+    ASSERT_EQ(all.size(), 2u * 96000);
+    cfg.startTime = 1.0;
+    cfg.endTime = ticksToSeconds(48000 + 3203);
+    AudioMixStream range(timeline, cfg);
+    const auto slice = streamAll(range, 103);
+    ASSERT_EQ(slice.size(), 2u * 3203);
+    EXPECT_NEAR(slice[0], 0.5f, 1e-5f);
+    EXPECT_NEAR(slice[2400 * 2], 0.3f, 1e-5f);
+    EXPECT_TRUE(std::equal(slice.begin(), slice.end(), all.begin() + 96000));
+    const auto preview = previewBlock(timeline, 48000, 1.0f);
+    EXPECT_LT(maxAbsDiff({slice.begin(), slice.begin() + 128}, preview), 1e-5f);
+}
+
+TEST(AudioMixStream, RetimedCrossfadeAndClipFadesStayAtTheirTimelineTicks)
+{
+    TempDir dir;
+    const auto wav = dir.path() / "flat.wav";
+    AudioFileWriter writer;
+    ASSERT_TRUE(writer.open(wav, AudioCodec::PCM_F32LE, 48000, 1));
+    std::vector<float> tone(480000, 0.8f);
+    ASSERT_TRUE(writer.write(tone.data(), 480000));
+    ASSERT_TRUE(writer.finish());
+
+    Timeline timeline;
+    auto* track = timeline.addAudioTrack("A1");
+    auto* left = addAudioClip(track, wav, 48000, 1, 0, 4, 0, 10);
+    auto* right = addAudioClip(track, wav, 48000, 1, 4, 2, 1, 10);
+    left->setSpeed(2.0);
+    right->setSpeed(0.5);
+    left->setMaintainPitch(false);
+    right->setMaintainPitch(false);
+    left->pan().setDefaultValue(-1.0f);
+    right->pan().setDefaultValue(1.0f);
+    left->setFadeInDuration(48000);
+    right->setFadeOutDuration(24000);
+    Transition fade;
+    fade.type = TransitionType::CrossDissolve;
+    fade.duration = 48000;
+    fade.editPointTick = 4 * 48000;
+    fade.leftClipId = left->id();
+    fade.rightClipId = right->id();
+    track->addTransition(fade);
+
+    AudioMixdownConfig cfg;
+    AudioMixStream full(timeline, cfg);
+    const auto mix = streamAll(full, 997);
+    ASSERT_EQ(mix.size(), 6u * 48000 * 2);
+    const auto check = [&](double time, float l, float r) {
+        SCOPED_TRACE(time);
+        const auto tick = secondsToTicks(time);
+        EXPECT_NEAR(mix[2 * tick], l, 1e-5f);
+        EXPECT_NEAR(mix[2 * tick + 1], r, 1e-5f);
+        const auto preview = previewBlock(timeline, tick, 1.0f);
+        EXPECT_NEAR(preview[0], l, 1e-5f);
+        EXPECT_NEAR(preview[1], r, 1e-5f);
+    };
+    check(0.25, 0.2f, 0.0f);
+    check(2.00, 0.8f, 0.0f);
+    check(3.75, 0.6f, 0.2f);
+    check(4.00, 0.4f, 0.4f);
+    check(4.25, 0.2f, 0.6f);
+    check(4.50, 0.0f, 0.8f);
+    check(5.75, 0.0f, 0.4f);
+    cfg.startTime = 3.75;
+    cfg.endTime = 4.25;
+    AudioMixStream range(timeline, cfg);
+    const auto samples = streamAll(range, 113);
+    ASSERT_EQ(samples.size(), 48000u);
+    EXPECT_TRUE(std::equal(samples.begin(), samples.end(), mix.begin() + 360000));
+
+    // An explicit fade-in must not play the otherwise audible pre-roll
+    // and then jump down to zero at the beginning of the clip.
+    right->setFadeInDuration(24000);
+    cfg.endTime = 4.5;
+    AudioMixStream manual(timeline, cfg);
+    const auto faded = streamAll(manual, 127);
+    ASSERT_EQ(faded.size(), 72000u);
+    EXPECT_NEAR(faded[1], 0.0f, 1e-5f);
+    EXPECT_NEAR(faded[24001], 0.0f, 1e-5f);
+    EXPECT_NEAR(faded[48001], 0.3f, 1e-5f);
+    const auto preRoll = previewBlock(timeline, secondsToTicks(3.75), 1.0f);
+    EXPECT_NEAR(preRoll[1], 0.0f, 1e-5f);
+}
+
+TEST(AudioMixStream, ClipEffectsRunBeforeSpeedConversionAndMasterFollowsTrackBus)
+{
+    TempDir dir;
+    const auto wav = writeTestWav(dir.path() / "fx.wav", 48000, 2, 1.0, 37);
+    ASSERT_FALSE(wav.empty());
+    Timeline timeline;
+    auto* track = timeline.addAudioTrack("A1");
+    auto* clip = addAudioClip(track, wav, 48000, 2, 0, 0.5, 0, 1);
+    clip->setSpeed(2.0);
+    clip->setMaintainPitch(false);
+    clip->effects().addEffect(createEffect(EffectType::FillLeftWithRight));
+    static_cast<audiofx::ParametricEQ*>(clip->audioFx().add(
+        audiofx::ProcessorKind::ParametricEQ))->loadVoicePreset();
+    clip->audioFx().add(audiofx::ProcessorKind::DeHum);
+    clip->audioFx().add(audiofx::ProcessorKind::HologramVoice);
+    audiofx::FxChain bus;
+    static_cast<audiofx::Dynamics*>(bus.add(
+        audiofx::ProcessorKind::Dynamics))->loadVoicePreset();
+    track->setAudioFx(std::move(bus));
+
+    AudioMixdownConfig cfg;
+    cfg.masterVolume = 0.35f;
+    const auto preview = previewBlock(timeline, 0, cfg.masterVolume);
+    ASSERT_GT(rms(preview), 1e-4f);
+    AudioMixStream a(timeline, cfg), b(timeline, cfg);
+    const auto samples = streamAll(a, 37);
+    ASSERT_EQ(samples.size(), 48000u);
+    EXPECT_LT(maxAbsDiff({samples.begin(), samples.begin() + 128}, preview), 1e-5f);
+    EXPECT_LT(maxAbsDiff(samples, streamAll(b, 4096)), 1e-5f);
+    cfg.masterVolume = 1.0f;
+    AudioMixStream unity(timeline, cfg);
+    auto expected = streamAll(unity, 37);
+    for (auto& sample : expected) sample *= 0.35f;
+    EXPECT_EQ(samples, expected);
+}
+
+TEST(AudioMixStream, QueuedSnapshotKeepsNestedAudioTrimAndRepeatedInstances)
+{
+    TempDir dir;
+    const auto wav = writeSecondsRampWav(dir.path() / "child.wav", 2.0);
+    ASSERT_FALSE(wav.empty());
+    auto project = Project::createNew("Root");
+    auto* parent = project->timeline();
+    auto* child = project->addSequence("Child");
+    addAudioClip(child->track(1), wav, 48000, 2, 0.1, 1.5, 0.2, 2);
+    auto* muted = child->addAudioTrack("Muted child");
+    muted->setMuted(true);
+    addAudioClip(muted, dir.path() / "missing.wav", 48000, 2, 0, 1, 0, 1);
+    auto* host = parent->track(1);
+    host->setVolume(0.5f);
+    for (int64_t start : {0, 24000}) {
+        auto nested = std::make_unique<SequenceClip>();
+        nested->setSequenceIndex(1);
+        nested->setTimelineIn(start);
+        nested->setDuration(12000);
+        nested->setSourceIn(14400);
+        host->addClip(std::move(nested));
+    }
+    ASSERT_TRUE(project->refreshSequenceReferences());
+    const auto preview = previewBlock(*parent, 0, 1.0f);
+    AudioMixdownConfig cfg;
+    AudioMixStream direct(*parent, cfg);
+    const auto original = streamAll(direct, 256);
+    ASSERT_EQ(original.size(), 2u * 36000);
+    EXPECT_NEAR(original[0], 0.2f, 1e-5f);
+    EXPECT_EQ(original[12000 * 2], 0.0f);
+    EXPECT_NEAR(original[24000 * 2], 0.2f, 1e-5f);
+    EXPECT_LT(maxAbsDiff({original.begin(), original.begin() + 128}, preview), 1e-5f);
+
+    RenderSnapshot snapshot;
+    snapshot.timeline = parent->cloneForSnapshot();
+    snapshot.sequences.push_back(snapshot.timeline);
+    snapshot.sequences.emplace_back(child->cloneForSnapshot());
+    project.reset();
+    AudioMixStream queued(*snapshot.timeline, cfg, &snapshot);
+    snapshot = {};
+    EXPECT_EQ(streamAll(queued, 997), original);
+}
+
+TEST(AudioMixStream, NestedTrimSkipsRetimedSourceAndRespectsChildSoloAndZeroGain)
+{
+    TempDir dir;
+    const auto wav = writeSecondsRampWav(dir.path() / "trim.wav", 5.0);
+    ASSERT_FALSE(wav.empty());
+    auto project = Project::createNew("Root");
+    auto* parent = project->timeline();
+    auto* child = project->addSequence("Child");
+    auto* chosen = child->track(1);
+    chosen->setSoloed(true);
+    auto* clip = addAudioClip(chosen, wav, 48000, 2, 0, 2, 0.25, 5);
+    clip->setSpeed(2.0);
+    clip->setMaintainPitch(false);
+    auto* zero = child->addAudioTrack("Soloed at zero gain");
+    zero->setSoloed(true);
+    zero->setVolume(0.0f);
+    addAudioClip(zero, wav, 48000, 2, 0, 2, 0, 5);
+    addAudioClip(child->addAudioTrack("Not soloed"), wav, 48000, 2, 0, 2, 0, 5);
+    auto nest = std::make_unique<SequenceClip>();
+    nest->setSequenceIndex(1);
+    nest->setSourceIn(48000);
+    nest->setDuration(24000);
+    parent->track(1)->addClip(std::move(nest));
+    ASSERT_TRUE(project->refreshSequenceReferences());
+    const auto preview = previewBlock(*parent, 0, 1.0f);
+    AudioMixStream stream(*parent, {});
+    const auto samples = streamAll(stream, 257);
+    ASSERT_EQ(samples.size(), 48000u);
+    EXPECT_NEAR(samples[0], 2.25f, 1e-5f);
+    EXPECT_NEAR(samples[24000], 2.75f, 1e-5f);
+    EXPECT_LT(maxAbsDiff({samples.begin(), samples.begin() + 128}, preview), 1e-5f);
+}
+
+TEST(AudioMixStream, UnresolvedOrCyclicNestedAudioFailsOnlyInTheAudibleRange)
+{
+    auto parent = std::make_shared<Timeline>();
+    auto child = std::make_shared<Timeline>();
+    auto outer = std::make_unique<SequenceClip>();
+    outer->setSequenceIndex(1);
+    outer->setDuration(48000);
+    parent->addAudioTrack("Nested")->addClip(std::move(outer));
+    auto inner = std::make_unique<SequenceClip>();
+    inner->setSequenceIndex(2);
+    inner->setTimelineIn(24000);
+    inner->setDuration(24000);
+    auto* childTrack = child->addAudioTrack("Incomplete");
+    childTrack->addClip(std::move(inner));
+    RenderSnapshot snapshot;
+    snapshot.timeline = parent;
+    snapshot.sequences = {parent, child};
+    AudioMixdownConfig cfg;
+    cfg.endTime = 0.25;
+    AudioMixStream before(*parent, cfg, &snapshot);
+    ASSERT_TRUE(before.isValid());
+    EXPECT_EQ(rms(streamAll(before, 64)), 0.0f);
+    EXPECT_TRUE(before.lastError().empty());
+    cfg.startTime = 0.5;
+    cfg.endTime = 1.0;
+    AudioMixStream unresolved(*parent, cfg, &snapshot);
+    EXPECT_FALSE(unresolved.isValid());
+    EXPECT_NE(unresolved.lastError().find("nested audio"), std::string::npos);
+    EXPECT_NE(unresolved.lastError().find("24000"), std::string::npos);
+    snapshot.sequences.push_back(parent);
+    AudioMixStream cycle(*parent, cfg, &snapshot);
+    EXPECT_FALSE(cycle.isValid());
+    EXPECT_FALSE(cycle.lastError().empty());
+    childTrack->setMuted(true);
+    AudioMixStream muted(*parent, cfg, &snapshot);
+    EXPECT_TRUE(muted.isValid());
+    EXPECT_TRUE(muted.lastError().empty());
+}
+
+TEST(AudioMixStream, EmptySourceFailsButKnownOfflineAndPastAudioEndStaySilent)
+{
+    TempDir dir;
+    const auto empty = writeTestWav(dir.path() / "empty.wav", 48000, 2, 0, 1);
+    const auto shortWav = writeTestWav(dir.path() / "short.wav", 48000, 2, 0.1, 2);
+    ASSERT_FALSE(empty.empty());
+    ASSERT_FALSE(shortWav.empty());
+    Timeline timeline;
+    auto* broken = addAudioClip(timeline.addAudioTrack("Empty"), empty, 48000, 2,
+                                0.5, 0.25, 0, 1);
+    AudioMixdownConfig cfg;
+    cfg.startTime = 0.5;
+    cfg.endTime = 0.75;
+    AudioMixStream stream(timeline, cfg);
+    EXPECT_TRUE(streamAll(stream, 256).empty());
+    EXPECT_NE(stream.lastError().find("empty.wav"), std::string::npos);
+    EXPECT_NE(stream.lastError().find("tick 24000"), std::string::npos);
+    broken->setOffline(true);
+    addAudioClip(timeline.addAudioTrack("Past source end"), shortWav, 48000, 2,
+                 0, 1, 0, 1);
+    AudioMixStream silent(timeline, cfg);
+    const auto samples = streamAll(silent, 115);
+    ASSERT_EQ(samples.size(), 24000u);
+    EXPECT_EQ(rms(samples), 0.0f);
+    EXPECT_TRUE(silent.lastError().empty());
+}
+
 TEST(AudioMixStream, MutedTrackAndChannelCountsHonored)
 {
     TempDir dir;
@@ -749,6 +1180,13 @@ TEST(AudioFileWriter, BlockSizesWriteIdenticalFiles)
             ADD_FAILURE() << "codec " << static_cast<int>(codec) << " unavailable";
             continue;
         }
+        const auto validation = validateExportFile(
+            whole, 0, 0, 0, 0, 0, {}, {mix.totalFrames, 48000, 2});
+        EXPECT_TRUE(validation.ok) << ext << ": " << validation.error;
+        EXPECT_FALSE(validateExportFile(
+            whole, 0, 0, 0, 0, 0, {}, {mix.totalFrames, 48000, 1}).ok);
+        EXPECT_FALSE(validateExportFile(
+            whole, 0, 0, 0, 0, 0, {}, {mix.totalFrames * 2, 48000, 2}).ok);
         for (int64_t block : {1, 997, 4096}) {
             const auto streamed = dir.path() / ("streamed" + std::to_string(block) + ext);
             AudioFileWriter writer;
@@ -943,6 +1381,47 @@ TEST(MuxerAudioPull, PulledAudioMatchesDirectEncodeAndInterleaves)
                                          [](const Placed& p) { return p.audio; });
     ASSERT_NE(firstAudio, order.end());
     EXPECT_LT(std::distance(order.begin(), firstAudio), 30);
+}
+
+TEST(MuxerAudioPull, FailedOrOversizedReadCannotFinish)
+{
+    TempDir dir;
+    TinyVideo video(3);
+    if (!video.ctx || video.packets.empty()) GTEST_SKIP() << "MPEG-4 encoder unavailable";
+    MuxerConfig cfg;
+    cfg.videoCodecContext = video.ctx;
+    cfg.videoCodecId = AV_CODEC_ID_MPEG4;
+    cfg.outputPath = dir.path() / "bad_audio.mp4";
+    MuxAudioSource source;
+    source.sampleRate = 48000;
+    source.channels = 2;
+    Muxer muxer;
+    for (bool oversize : {false, true}) {
+        source.pull = [oversize](float*, int64_t n) { return oversize ? n + 1 : int64_t(-1); };
+        ASSERT_TRUE(muxer.beginStream(cfg, &source)) << muxer.lastError();
+        EXPECT_FALSE(muxer.finishStream());
+        EXPECT_FALSE(muxer.isOpen());
+        EXPECT_FALSE(muxer.lastError().empty());
+    }
+}
+
+TEST(MuxerAudioPull, InvalidSourceAndIncompatibleContainerFailBeforeOpening)
+{
+    TempDir dir;
+    MuxerConfig cfg;
+    cfg.outputPath = dir.path() / "rejected.webm";
+    Muxer muxer;
+    MuxAudioSource source;
+    EXPECT_FALSE(muxer.beginStream(cfg, &source));
+    EXPECT_FALSE(std::filesystem::exists(cfg.outputPath));
+    cfg.format = ContainerFormat::WebM;
+    source.sampleRate = 48000;
+    source.channels = 2;
+    source.pull = [](float*, int64_t) { return 0; };
+    EXPECT_FALSE(muxer.beginStream(cfg, &source));
+    EXPECT_FALSE(muxer.isOpen());
+    EXPECT_FALSE(std::filesystem::exists(cfg.outputPath));
+    EXPECT_NE(muxer.lastError().find("AAC"), std::string::npos);
 }
 
 TEST(MuxerAudioPull, NoAudioSourceWritesVideoOnly)

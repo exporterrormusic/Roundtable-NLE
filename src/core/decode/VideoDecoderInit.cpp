@@ -301,8 +301,6 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
         close();
         return false;
     }
-    m_avioBuf = buf;
-
     m_avioCtx = avio_alloc_context(buf, kSharedAvioBufSize,
                                    /*write_flag=*/0,
                                    /*opaque=*/ioOpaque,
@@ -311,7 +309,6 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
                                    ioSeek);
     if (!m_avioCtx) {
         av_free(buf);
-        m_avioBuf = nullptr;
         m_lastError = "avio_alloc_context failed";
         spdlog::error("VideoDecoder: {}", m_lastError);
         close();
@@ -322,7 +319,6 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
     if (!m_fmtCtx) {
         av_freep(&m_avioCtx->buffer);
         avio_context_free(&m_avioCtx);
-        m_avioBuf = nullptr;
         m_lastError = "avformat_alloc_context failed";
         spdlog::error("VideoDecoder: {}", m_lastError);
         close();
@@ -439,6 +435,8 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
     m_info.containerFormat = m_fmtCtx->iformat->name;
 
     studio2::restoreIndexedRate(vs,m_info);
+    if (const int64_t origin = studio2::pictureOrigin(m_fmtCtx, m_info); origin > 0)
+        m_info.originFrames = std::llround(static_cast<double>(origin) * av_q2d(vs->time_base) * m_info.fps);
     // Keyframe positions from the container index (MP4 stss, MKV cues),
     // already in memory after open.  MP4 index timestamps are decode times;
     // in a B-frame stream a keyframe is shown later than that, by
@@ -692,7 +690,6 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
             av_buffer_unref(&m_hwDeviceCtx);
             m_hwDeviceCtx = nullptr;
             m_hwAccel = false;
-            m_hwPixFmt = -1;
             if (!initSoftwareDecoder()) {
                 close();
                 return false;
@@ -766,7 +763,6 @@ void VideoDecoder::close()
     m_isOpen = false;
     m_hwAccel = false;
     m_currentFrame = 0;
-    m_hwPixFmt = -1;
     // Before the codec goes: a parked hardware picture references its pool.
     if (m_pendingFrame) av_frame_unref(m_pendingFrame);
     m_hasPendingFrame = false;
@@ -796,7 +792,6 @@ void VideoDecoder::close()
         avio_context_free(&tmp);
         m_avioCtx = nullptr;
     }
-    m_avioBuf = nullptr;
     if (m_avioFile)
     {
         closeSharedHandle(static_cast<SharedFileHandle>(m_avioFile));
@@ -901,7 +896,6 @@ bool VideoDecoder::initHardwareDecoder(int deviceTypeInt)
     }
 
     m_hwAccel = true;
-    m_hwPixFmt = hwPixFmt;
 
     spdlog::info("VideoDecoder: hardware decoder initialized ({})",
                  av_hwdevice_get_type_name(deviceType));

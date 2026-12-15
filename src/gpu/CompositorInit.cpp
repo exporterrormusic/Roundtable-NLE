@@ -105,7 +105,6 @@ bool Compositor::init(Device& device,
     }
 
     // Initialize descriptor set with placeholder textures
-    m_layersDirty = true;
     clearLayers();
     updateSSBO();
     updateDescriptorSet();

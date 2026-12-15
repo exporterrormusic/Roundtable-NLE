@@ -7,11 +7,14 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <random>
 #include <set>
+#include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -22,7 +25,9 @@
 #include "project/Settings.h"
 #include "project/AssetDatabase.h"
 #include "project/ProjectSerializer.h"
+#include "project/ProjectSaveState.h"
 #include "project/BinaryIO.h"
+#include "project/schema/RecordIO.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
@@ -46,6 +51,9 @@
 #include "timeline/Transition.h"
 #include "timeline/KeyframeTrack.h"
 #include "command/CommandStack.h"
+#include "command/CompoundCommand.h"
+#include "command/LambdaCommand.h"
+#include "edit/EditSession.h"
 #include "audiofx/Distortion.h"
 #include "audiofx/Delay.h"
 #include "audiofx/Reverb.h"
@@ -224,6 +232,146 @@ TEST(ProjectTest, ModifiedFlag)
     EXPECT_TRUE(p.isModified());
     p.setModified(false);
     EXPECT_FALSE(p.isModified());
+}
+
+TEST(ProjectTest, MovesKeepAudioStoreBlobAndDirtyObserverBoundToNewOwner)
+{
+    Project original;
+    auto* stack = original.commandStack();
+    EXPECT_EQ(original.audioSessions(), nullptr);
+    // Use an aliasing control block so core tests can check ownership
+    // without defining or constructing the UI's AudioSessionStore.
+    auto lifetime = std::make_shared<int>(1);
+    original.setAudioSessions(std::shared_ptr<AudioSessionStore>(lifetime, nullptr));
+    const std::vector<uint8_t> bytes{8, 0, 0, 0, 42};
+    original.setAudioSyncBlob(bytes);
+    int refreshes = 0;
+    stack->setChangeCallback([&] { ++refreshes; });
+    stack->execute(std::make_unique<LambdaCommand>("Project edit", [] {}, [] {}));
+    EXPECT_TRUE(original.isModified());
+    original.setModified(false);
+
+    Project moved(std::move(original));
+    EXPECT_EQ(moved.commandStack(), stack);
+    EXPECT_EQ(original.audioSessions().use_count(), 0);
+    EXPECT_FALSE(moved.audioSessions().owner_before(lifetime));
+    EXPECT_FALSE(lifetime.owner_before(moved.audioSessions()));
+    EXPECT_EQ(moved.audioSyncBlob(), bytes);
+    ASSERT_TRUE(stack->undo());
+    EXPECT_TRUE(moved.isModified());
+    EXPECT_FALSE(original.isModified());
+    moved.setModified(false);
+
+    Project assigned;
+    assigned.setAudioSyncBlob({99});
+    assigned = std::move(moved);
+    EXPECT_EQ(assigned.commandStack(), stack);
+    EXPECT_EQ(moved.audioSessions().use_count(), 0);
+    EXPECT_FALSE(assigned.audioSessions().owner_before(lifetime));
+    EXPECT_FALSE(lifetime.owner_before(assigned.audioSessions()));
+    EXPECT_EQ(assigned.audioSyncBlob(), bytes);
+    ASSERT_TRUE(stack->redo());
+    EXPECT_TRUE(assigned.isModified());
+    EXPECT_FALSE(moved.isModified());
+    EXPECT_FALSE(original.isModified());
+    EXPECT_EQ(refreshes, 3);
+    assigned.setAudioSessions(nullptr);
+    EXPECT_EQ(lifetime.use_count(), 1);
+}
+
+TEST(ProjectTest, AudioSessionHistoryDoesNotMarkProjectEdits)
+{
+    Project project;
+    auto* stack = project.commandStack();
+    std::vector<bool> refreshes;
+    std::vector<bool> events;
+    stack->setChangeCallback([&] { refreshes.push_back(stack->audioSessionChange()); });
+    stack->addHistoryListener([&](CommandStack::HistoryEvent) {
+        events.push_back(stack->audioSessionChange());
+    });
+
+    // A bin-only edit skips timeline refresh but belongs to the project.
+    stack->execute(std::make_unique<LambdaCommand>("Bin", [] {}, [] {}, false));
+    EXPECT_TRUE(project.isModified());
+    project.setModified(false);
+    int edits = 0;
+    auto audioEdit = [&] {
+        return std::make_unique<AudioSessionCommand>("Audio", [&] { ++edits; }, [&] { --edits; });
+    };
+    stack->execute(audioEdit());
+    EXPECT_EQ(edits, 1);
+    EXPECT_FALSE(stack->undoAffectsTimeline());
+    ++edits; // live edit already applied
+    stack->pushWithoutExecute(audioEdit());
+    EXPECT_EQ(edits, 2);
+    ASSERT_TRUE(stack->jumpToIndex(1)); // undo both, exposing a bin edit
+    EXPECT_EQ(edits, 0);
+    EXPECT_FALSE(stack->redoAffectsTimeline());
+    ASSERT_TRUE(stack->jumpToIndex(3));
+    EXPECT_EQ(edits, 2);
+    EXPECT_FALSE(project.isModified());
+    EXPECT_FALSE(stack->audioSessionChange());
+    stack->clear();
+    EXPECT_FALSE(project.isModified());
+    EXPECT_EQ(events, (std::vector<bool>{false, true, true, true, true, true, true, false}));
+    EXPECT_EQ(refreshes, events);
+}
+
+TEST(ProjectTest, AudioOnlyGroupsAndMixedGroupsHaveDifferentDirtyScopes)
+{
+    Project project;
+    auto* stack = project.commandStack();
+    auto audio = [] { return std::make_unique<AudioSessionCommand>("Audio", [] {}, [] {}); };
+    stack->beginMacro("Audio macro");
+    stack->execute(audio());
+    stack->pushWithoutExecute(audio());
+    stack->endMacro();
+    EXPECT_FALSE(stack->undoAffectsTimeline());
+    ASSERT_TRUE(stack->undo());
+    ASSERT_TRUE(stack->redo());
+    auto compound = std::make_unique<CompoundCommand>("Audio compound");
+    compound->addCommand(audio());
+    compound->addExecuted(audio());
+    stack->execute(std::move(compound));
+    EXPECT_FALSE(project.isModified());
+    stack->beginMacro("Mixed");
+    stack->execute(audio());
+    stack->execute(std::make_unique<LambdaCommand>("Timeline", [] {}, [] {}));
+    stack->endMacro();
+    EXPECT_TRUE(stack->undoAffectsTimeline());
+    EXPECT_TRUE(project.isModified());
+    project.setModified(false);
+    ASSERT_TRUE(stack->undo());
+    EXPECT_TRUE(project.isModified());
+    project.setModified(false);
+    ASSERT_TRUE(stack->redo());
+    EXPECT_TRUE(project.isModified());
+}
+
+TEST(ProjectTest, AudioNotificationSurvivesNestedChangeAndOpenTimelineGesture)
+{
+    Project project;
+    auto* stack = project.commandStack();
+    EditSession edits(*stack);
+    ASSERT_TRUE(edits.beginGesture("Drag", *project.timeline()));
+    stack->execute(std::make_unique<AudioSessionCommand>("Audio", [] {}, [] {}));
+    EXPECT_FALSE(edits.commit());
+    EXPECT_EQ(stack->undoCount(), 1u);
+    EXPECT_FALSE(project.isModified());
+    ASSERT_TRUE(stack->undo());
+
+    std::vector<bool> events;
+    stack->setChangeCallback([&] {
+        if (stack->audioSessionChange())
+            stack->execute(std::make_unique<LambdaCommand>("Nested", [] {}, [] {}));
+    });
+    stack->addHistoryListener([&](CommandStack::HistoryEvent) {
+        events.push_back(stack->audioSessionChange());
+    });
+    ASSERT_TRUE(stack->redo());
+    EXPECT_EQ(events, (std::vector<bool>{false, true}));
+    EXPECT_TRUE(project.isModified());
+    EXPECT_FALSE(stack->audioSessionChange());
 }
 
 TEST(ProjectTest, NameAndPath)
@@ -1342,6 +1490,214 @@ TEST_F(SerializerTest, FileRoundTrip)
     std::filesystem::remove(temporaryPath, cleanupError);
 }
 
+TEST_F(SerializerTest, SaveWithStateWritesProposedValuesWithoutMutatingSession)
+{
+    const auto path = std::filesystem::temp_directory_path() /
+                      u8"roundtable_\u7de8\u96c6_save_as.rtp";
+    std::filesystem::remove(path);
+    auto original = makeTestProject();
+    original->setFilePath("source.rtp");
+    original->setShow("Original show");
+    original->addSequence("Second");
+    original->setActiveSequence(1);
+    original->setOpenSequenceIndices({0, 1});
+    original->setBinItems({{1, "old.mp4", "Old clip", 0xFFFFFFFFu}});
+    original->setAudioSyncBlob({42});
+    original->setSourceMarkersFor("video.mp4", {{123, "Cut here"}});
+    original->setModified(true);
+
+    ProjectSaveState state;
+    state.name = "New name";
+    state.binItems = {{22, "video.mp4", "Duplicate 1", 0xFF112233u},
+                      {23, "video.mp4", "Duplicate 2", 0xFF445566u}};
+    state.binFolders = {{"Footage", false, {"video.mp4"}}};
+    state.audioSyncBlob = {3, 4, 5};
+    state.openSequenceIndices = {1};
+    const auto before = serializer.serialize(*original);
+    std::string error = "previous error";
+    ASSERT_TRUE(serializer.saveWithState(*original, path, state, false, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(serializer.serialize(*original), before);
+    EXPECT_EQ(original->filePath(), "source.rtp");
+    EXPECT_TRUE(original->isModified());
+
+    auto saved = serializer.load(path);
+    ASSERT_NE(saved, nullptr);
+    EXPECT_EQ(saved->name(), state.name);
+    EXPECT_EQ(saved->show(), original->show());
+    EXPECT_EQ(saved->activeSequenceIndex(), 1u);
+    EXPECT_EQ(saved->openSequenceIndices(), state.openSequenceIndices);
+    ASSERT_EQ(saved->sequenceCount(), 2u);
+    EXPECT_EQ(saved->sequence(0)->name(), "Main Sequence");
+    EXPECT_EQ(saved->sequence(0)->trackCount(), 3u);
+    EXPECT_EQ(saved->sequence(0)->markers().size(), 3u);
+    EXPECT_EQ(saved->assets()->findByType(AssetType::Audio).size(), 1u);
+    ASSERT_EQ(saved->binItems().size(), 2u);
+    EXPECT_EQ(saved->binItems()[0].id, 22u);
+    EXPECT_EQ(saved->binItems()[1].id, 23u);
+    EXPECT_EQ(saved->binItems()[1].displayName, "Duplicate 2");
+    ASSERT_EQ(saved->binFolders().size(), 1u);
+    EXPECT_FALSE(saved->binFolders()[0].expanded);
+    const auto markers = saved->sourceMarkersFor("video.mp4");
+    ASSERT_EQ(markers.size(), 1u);
+    EXPECT_EQ(markers[0].label, "Cut here");
+    EXPECT_EQ(saved->audioSyncBlob(), state.audioSyncBlob);
+    std::filesystem::remove(path);
+}
+
+TEST_F(SerializerTest, SaveWithStateRequiresOverwriteAndPreservesBackup)
+{
+    const auto folder = std::filesystem::temp_directory_path() /
+                        ("roundtable-save-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directory(folder));
+    const auto path = folder / "existing.rtp";
+    auto backup = path;
+    backup += ".bak";
+    auto project = Project::createNew("Existing destination");
+    project->setAudioSyncBlob({9});
+    ASSERT_TRUE(serializer.save(*project, path));
+
+    ProjectSaveState state;
+    state.name = "Proposed destination";
+    state.binFiles = {"file.mov"};
+    state.openSequenceIndices = {0};
+    std::string error;
+
+    // An existing regular file cannot host a staging file. This exercises an
+    // actual open failure even if the test account can bypass ACL checks.
+    project->setFilePath(path);
+    project->setModified(true);
+    const auto before = serializer.serialize(*project);
+    EXPECT_FALSE(serializer.saveWithState(*project, path / "blocked.rtp", state, false, error));
+    EXPECT_FALSE(error.empty());
+    error.clear();
+    EXPECT_FALSE(serializer.saveWithState(*project, path, state, false, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(serializer.serialize(*project), before);
+    EXPECT_EQ(project->filePath(), path);
+    EXPECT_TRUE(project->isModified());
+    EXPECT_FALSE(std::filesystem::exists(backup));
+    auto unchanged = serializer.load(path);
+    ASSERT_NE(unchanged, nullptr);
+    EXPECT_EQ(unchanged->name(), project->name());
+
+    ASSERT_TRUE(serializer.saveWithState(*project, path, state, true, error)) << error;
+    EXPECT_TRUE(error.empty());
+    auto saved = serializer.load(path);
+    ASSERT_NE(saved, nullptr);
+    EXPECT_EQ(saved->name(), state.name);
+    EXPECT_EQ(saved->binFiles(), state.binFiles);
+    EXPECT_TRUE(saved->audioSyncBlob().empty());
+    auto previous = serializer.load(backup);
+    ASSERT_NE(previous, nullptr);
+    EXPECT_EQ(previous->name(), project->name());
+    EXPECT_EQ(previous->audioSyncBlob(), project->audioSyncBlob());
+    std::filesystem::remove(path);
+    std::filesystem::remove(backup);
+    EXPECT_TRUE(std::filesystem::is_empty(folder)) << "A staging file was left behind";
+    std::filesystem::remove(folder);
+}
+
+TEST_F(SerializerTest, RecoverySnapshotKeepsCapturedEditsAndNeverReplacesAnotherCopy)
+{
+    const auto folder = std::filesystem::temp_directory_path() /
+                        ("roundtable-snapshot-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directory(folder));
+    const auto path = folder / u8"\u6771\u4eac.rtp";
+    auto live = Project::createNew("Original");
+    live->setFilePath(folder / "manual.rtp");
+    live->timeline()->setName("First cut");
+    live->setSourceMarkersFor("video.mp4", {{123, "Cue"}});
+    live->setAudioSyncBlob({5});
+    live->setModified(true);
+    ProjectSaveState state;
+    state.name = live->name();
+    state.openSequenceIndices = {0};
+    state.binItems = {{2, "video.mp4", "Take 1", 0xff112233u},
+                      {3, "video.mp4", "Take 2", 0xff445566u}};
+    state.binFolders = {{"Rushes", false, {"video.mp4"}}};
+    state.audioSyncBlob = {1, 2, 3};
+
+    const auto bytes = serializer.serializeWithState(*live, state);
+    ASSERT_FALSE(bytes.empty());
+    EXPECT_TRUE(live->isModified());
+    EXPECT_TRUE(live->binItems().empty());
+    EXPECT_EQ(live->audioSyncBlob(), std::vector<uint8_t>{5});
+
+    // A queued writer can start after another edit. It owns no project or UI
+    // references and must publish precisely the revision that was queued.
+    live->timeline()->setName("Second cut");
+    live->setSourceMarkersFor("video.mp4", {{456, "Later cue"}});
+    state.audioSyncBlob.clear();
+    state.binItems.clear();
+    std::string error = "previous failure";
+    ASSERT_TRUE(ProjectSerializer::saveSnapshot(bytes, path, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_TRUE(live->isModified());
+    EXPECT_EQ(live->timeline()->name(), "Second cut");
+    EXPECT_EQ(live->filePath(), folder / "manual.rtp");
+    EXPECT_FALSE(std::filesystem::exists(live->filePath()));
+
+    const auto next = serializer.serializeWithState(*live, state);
+    EXPECT_FALSE(ProjectSerializer::saveSnapshot(next, path, error));
+    EXPECT_FALSE(error.empty());
+    auto recovered = serializer.load(path);
+    ASSERT_NE(recovered, nullptr);
+    EXPECT_EQ(recovered->timeline()->name(), "First cut");
+    EXPECT_EQ(recovered->openSequenceIndices(), state.openSequenceIndices);
+    const auto markers = recovered->sourceMarkersFor("video.mp4");
+    ASSERT_EQ(markers.size(), 1u);
+    EXPECT_EQ(markers.front().label, "Cue");
+    ASSERT_EQ(recovered->binItems().size(), 2u);
+    EXPECT_EQ(recovered->binItems()[1].id, 3u);
+    EXPECT_EQ(recovered->binItems()[1].displayName, "Take 2");
+    ASSERT_EQ(recovered->binFolders().size(), 1u);
+    EXPECT_FALSE(recovered->binFolders()[0].expanded);
+    EXPECT_EQ(recovered->audioSyncBlob(), (std::vector<uint8_t>{1, 2, 3}));
+    std::filesystem::remove(path);
+    EXPECT_TRUE(std::filesystem::is_empty(folder)) << "Unexpected backup or staging file";
+    std::filesystem::remove(folder);
+}
+
+TEST_F(SerializerTest, RecoverySkipsInvalidFilesAndLoadsAnOlderSnapshot)
+{
+    const auto folder = std::filesystem::temp_directory_path() /
+                        ("roundtable-recovery-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directory(folder));
+    const auto older = folder / "older.rtp";
+    const auto newest = folder / "newest.rtp";
+    auto project = Project::createNew("Still recoverable");
+    auto bytes = serializer.serialize(*project);
+    std::string error;
+    ASSERT_TRUE(ProjectSerializer::saveSnapshot(bytes, older, error)) << error;
+    EXPECT_FALSE(ProjectSerializer::saveSnapshot(bytes, older / "blocked.rtp", error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(ProjectSerializer::saveSnapshot({}, newest, error));
+    ASSERT_GT(bytes.size(), 32u);
+    bytes.pop_back();
+    EXPECT_FALSE(ProjectSerializer::saveSnapshot(bytes, newest, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(std::filesystem::exists(newest));
+
+    EXPECT_EQ(serializer.load(folder), nullptr);
+    EXPECT_EQ(serializer.load(newest), nullptr);
+    {
+        std::ofstream truncated(newest, std::ios::binary);
+        ASSERT_TRUE(truncated.write(reinterpret_cast<const char*>(bytes.data()),
+                                    static_cast<std::streamsize>(bytes.size())));
+    }
+    EXPECT_EQ(serializer.load(newest), nullptr);
+    std::filesystem::resize_file(newest, 0);
+    EXPECT_EQ(serializer.load(newest), nullptr);
+    auto fallback = serializer.load(older);
+    ASSERT_NE(fallback, nullptr);
+    EXPECT_EQ(fallback->name(), project->name());
+    std::filesystem::remove(older);
+    std::filesystem::remove(newest);
+    EXPECT_TRUE(std::filesystem::is_empty(folder));
+    std::filesystem::remove(folder);
+}
+
 TEST_F(SerializerTest, ReplacingExistingFilePreservesPreviousProjectAsBackup)
 {
     const auto path = std::filesystem::temp_directory_path() /
@@ -1518,9 +1874,208 @@ TEST_F(SerializerTest, ImageClipRoundTrip)
     EXPECT_EQ(ic->label(), "Background");
 }
 
+namespace {
+SequenceClip* addSequenceLink(Project& project, size_t parent, size_t child)
+{
+    auto clip = std::make_unique<SequenceClip>();
+    clip->setSequenceIndex(child);
+    clip->setDuration(48000);
+    auto* link = clip.get();
+    project.sequence(parent)->track(0)->addClip(std::move(clip));
+    return link;
+}
+} // namespace
+
+TEST_F(SerializerTest, NestedSiblingExtractionPreservesTargetTabsAndReopen)
+{
+    auto p = Project::createNew();
+    p->timeline()->setName("A");
+    auto* b = p->addSequence("B");
+    auto* c = p->addSequence("C");
+    p->addSequence("D");
+    auto* link = addSequenceLink(*p, 0, 2);
+    p->setActiveSequence(2);
+    p->setOpenSequenceIndices({0, 2, 3});
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        auto extracted = p->extractSequence(1);
+        ASSERT_EQ(extracted.get(), b);
+        EXPECT_EQ(p->sequence(link->sequenceIndex()), c);
+        EXPECT_EQ(p->timeline(), c);
+        EXPECT_EQ(p->openSequenceIndices(), (std::vector<size_t>{0, 1, 2}));
+        auto reopened = serializer.deserialize(serializer.serialize(*p));
+        ASSERT_TRUE(reopened);
+        const auto* restored = static_cast<const SequenceClip*>(reopened->sequence(0)->track(0)->clip(0));
+        ASSERT_TRUE(restored);
+        ASSERT_LT(restored->sequenceIndex(), reopened->sequenceCount());
+        EXPECT_EQ(reopened->sequence(restored->sequenceIndex())->name(), "C");
+        EXPECT_EQ(reopened->timeline()->name(), "C");
+        EXPECT_EQ(reopened->openSequenceIndices(), p->openSequenceIndices());
+        p->insertSequence(1, std::move(extracted));
+        EXPECT_EQ(p->sequence(1), b);
+        EXPECT_EQ(p->sequence(link->sequenceIndex()), c);
+        EXPECT_EQ(p->timeline(), c);
+        EXPECT_EQ(p->openSequenceIndices(), (std::vector<size_t>{0, 2, 3}));
+    }
+    ASSERT_TRUE(p->removeSequence(1));
+    EXPECT_EQ(p->sequence(link->sequenceIndex()), c);
+}
+
+TEST_F(SerializerTest, NestedReferencedChildCannotBeExtractedOrRemoved)
+{
+    auto p = Project::createNew();
+    auto* child = p->addSequence("Child");
+    p->addSequence("Unrelated");
+    addSequenceLink(*p, 0, 1);
+    p->setActiveSequence(1);
+    p->setOpenSequenceIndices({0, 1});
+    p->setModified(false);
+    EXPECT_FALSE(p->extractSequence(1));
+    EXPECT_FALSE(p->removeSequence(1));
+    EXPECT_EQ(p->sequenceCount(), 3u);
+    EXPECT_EQ(p->timeline(), child);
+    EXPECT_EQ(p->openSequenceIndices(), (std::vector<size_t>{0, 1}));
+    EXPECT_FALSE(p->isModified());
+}
+
+TEST_F(SerializerTest, NestedInvalidGraphsRefusedOnSaveAndLegacyRead)
+{
+    auto p = Project::createNew();
+    p->addSequence("B");
+    p->addSequence("C");
+    addSequenceLink(*p, 0, 1);
+    addSequenceLink(*p, 1, 2);
+    ASSERT_TRUE(serializer.deserialize(legacy_v47::serialize(*p)));
+    auto* back = addSequenceLink(*p, 2, 0);
+    for (size_t target : {0u, 2u, 99u}) {
+        SCOPED_TRACE(target);
+        back->setSequenceIndex(target);
+        EXPECT_THROW((void)serializer.serialize(*p), std::invalid_argument);
+        EXPECT_FALSE(serializer.deserialize(legacy_v47::serialize(*p)));
+    }
+}
+
+TEST_F(SerializerTest, NestedCyclesAndMissingTargetsRejectedInV48)
+{
+    auto p = Project::createNew();
+    p->addSequence("B");
+    p->addSequence("C");
+    addSequenceLink(*p, 0, 1);
+    auto* link = addSequenceLink(*p, 1, 2);
+    link->setSequenceName("Unique nested test link");
+    ASSERT_TRUE(p->refreshSequenceReferences());
+    EXPECT_TRUE(p->canNestSequence(0, 1)); // simultaneous video and audio
+    EXPECT_TRUE(p->canNestSequence(0, 2));
+    EXPECT_FALSE(p->canNestSequence(2, 0));
+    EXPECT_FALSE(p->canNestSequence(1, 0));
+    EXPECT_FALSE(p->canNestSequence(2, 2));
+    EXPECT_FALSE(p->canNestSequence(0, 3));
+
+    auto bytes = serializer.serialize(*p);
+    ASSERT_EQ(readLe32(bytes, 8), 48u);
+    record::RecordWriter subrecord;
+    subrecord.writeVarint(1, 2);
+    subrecord.writeString(2, link->sequenceName());
+    const auto& fields = subrecord.data();
+    auto it = std::search(bytes.begin(), bytes.end(), fields.begin(), fields.end());
+    ASSERT_NE(it, bytes.end());
+    ASSERT_EQ(it[1], 2u);
+    for (auto index : {0, 1, 99}) {
+        it[1] = static_cast<uint8_t>(index);
+        EXPECT_FALSE(serializer.deserialize(bytes));
+    }
+}
+
+TEST_F(SerializerTest, NestedSnapshotAndDuplicateKeepChildIdentity)
+{
+    auto p = Project::createNew();
+    p->addSequence("B");
+    auto* child = p->addSequence("C");
+    p->addSequence("D");
+    auto* original = addSequenceLink(*p, 0, 2);
+    auto* duplicate = p->duplicateSequence(0);
+    ASSERT_TRUE(duplicate);
+    EXPECT_NE(duplicate->id(), p->sequence(0)->id());
+    EXPECT_EQ(original->sequenceId(), child->id());
+    auto* copied = static_cast<SequenceClip*>(duplicate->track(0)->clip(0));
+    ASSERT_TRUE(copied);
+    EXPECT_EQ(copied->sequenceId(), child->id());
+    EXPECT_NE(original->id(), copied->id());
+    auto snapshot = p->sequence(0)->cloneForSnapshot();
+    ASSERT_TRUE(p->removeSequence(1));
+    EXPECT_EQ(copied->sequenceIndex(), 1u);
+    p->sequence(0)->restoreFrom(*snapshot);
+    auto* restored = static_cast<SequenceClip*>(p->sequence(0)->track(0)->clip(0));
+    ASSERT_EQ(restored->sequenceId(), child->id());
+    // Simulate materializing an older snapshot outside the timeline's
+    // ordinary rebind path. Save must resolve the ID without mutating it.
+    restored->setSequenceReference(2, child->id());
+    ASSERT_EQ(p->resolveSequenceIndex(*restored), 1u);
+    const auto before = restored->sequenceIndex();
+    auto reopened = serializer.deserialize(serializer.serialize(*p));
+    ASSERT_TRUE(reopened);
+    const auto* link = static_cast<const SequenceClip*>(reopened->sequence(0)->track(0)->clip(0));
+    EXPECT_EQ(link->sequenceIndex(), 1u);
+    EXPECT_EQ(link->sequenceId(), reopened->sequence(1)->id());
+    EXPECT_EQ(reopened->sequence(1)->name(), "C");
+    EXPECT_EQ(restored->sequenceIndex(), before);
+    ASSERT_TRUE(p->refreshSequenceReferences());
+    EXPECT_EQ(restored->sequenceIndex(), 1u);
+}
+
+TEST_F(SerializerTest, NestedDetachedParentCannotSilentlyRelinkToAnotherChild)
+{
+    auto p = Project::createNew();
+    p->addSequence("Child");
+    p->addSequence("Spare");
+    auto* link = addSequenceLink(*p, 0, 1);
+    ASSERT_FALSE(p->canRemoveSequence(1));
+    auto parent = p->extractSequence(0);
+    ASSERT_TRUE(parent);
+    EXPECT_EQ(parent->owningProject(), nullptr);
+    ASSERT_EQ(link->sequenceId(), p->sequence(0)->id());
+    auto child = p->extractSequence(0);
+    ASSERT_TRUE(child);
+    EXPECT_EQ(p->resolveSequenceIndex(*link), p->sequenceCount());
+    p->setModified(false);
+    const auto revision = p->sequenceRevision();
+    EXPECT_FALSE(p->insertSequence(0, std::move(parent)));
+    ASSERT_TRUE(parent);
+    EXPECT_EQ(p->sequenceRevision(), revision);
+    EXPECT_FALSE(p->isModified());
+    ASSERT_TRUE(p->insertSequence(1, std::move(child)));
+    ASSERT_TRUE(p->insertSequence(0, std::move(parent)));
+    EXPECT_EQ(p->sequenceRevision(), revision + 2);
+    EXPECT_EQ(link->sequenceIndex(), 2u);
+    EXPECT_EQ(p->sequence(2)->name(), "Child");
+    Project moved(std::move(*p));
+    Project assigned;
+    const auto prior = assigned.sequenceRevision();
+    assigned = std::move(moved);
+    EXPECT_NE(assigned.sequenceRevision(), prior);
+    for (size_t i = 0; i < assigned.sequenceCount(); ++i)
+        EXPECT_EQ(assigned.sequence(i)->owningProject(), &assigned);
+}
+
+TEST_F(SerializerTest, NestedLastSequenceReplacementKeepsOneOpenTab)
+{
+    auto p = Project::createNew();
+    const auto original = p->timeline()->id();
+    EXPECT_FALSE(p->extractSequence(0));
+    EXPECT_EQ(p->timeline()->id(), original);
+    ASSERT_TRUE(p->removeSequence(0));
+    ASSERT_EQ(p->sequenceCount(), 1u);
+    EXPECT_NE(p->timeline()->id(), original);
+    EXPECT_EQ(p->activeSequenceIndex(), 0u);
+    EXPECT_EQ(p->openSequenceIndices(), (std::vector<size_t>{0}));
+    EXPECT_TRUE(p->isModified());
+}
+
 TEST_F(SerializerTest, SequenceClipRoundTrip)
 {
     auto p = Project::createNew("Nest Test");
+    p->addSequence("Other");
+    p->addSequence("Episode Intro");
 
     auto seq = std::make_unique<SequenceClip>();
     seq->setSequenceIndex(2);

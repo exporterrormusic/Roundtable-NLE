@@ -50,14 +50,14 @@ public:
         uint32_t sampleRate{44100};
     };
 
+    /// Confirmed / tentative regions are set per file afterwards through
+    /// m_confirmedByFile / m_tentativeByFile, before loadInitialFile().
     explicit ManualMatchDialog(
         const std::string& character,
         const std::string& dialogue,
         int lineNumber,
         const std::vector<std::string>& audioFiles,
         const std::unordered_map<std::string, AudioData>& audioSamples,
-        const std::vector<std::pair<double,double>>& confirmedRegions,
-        const std::vector<std::pair<double,double>>& tentativeRegions,
         const std::string& preselectedFile = {},
         AudioEngine* engine = nullptr,
         QWidget* parent = nullptr);
@@ -110,13 +110,8 @@ private:
     // Input data
     std::string m_character;
     std::string m_dialogue;
-    int         m_lineNumber;
     std::vector<std::string> m_audioFiles;
     std::unordered_map<std::string, AudioData> m_audioSamples;
-
-    // All confirmed/tentative for current file
-    std::vector<std::pair<double,double>> m_currentConfirmed;
-    std::vector<std::pair<double,double>> m_currentTentative;
 
     // Result
     Result m_result;

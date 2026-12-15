@@ -9,7 +9,7 @@
  *   ProjectPanelHelpers.cpp     — formatFileSize, formatDate, createProjectThumb,
  *                                 addRecentSaveLocation, rebuildRecentPathButtons
  *   ProjectPanelTable.cpp       — rebuildTable, selectedProjectName,
- *                                 updateActionButtons, applyResponsiveLayout
+ *                                 updateActionButtons, applyProjectColumnWidths
  *   ProjectPanelNewPanel.cpp    — rebuildResGrid, updateSummaryLabels,
  *                                 applyNewPanelResponsiveLayout
  *   ProjectPanelSidePanel.cpp   — toggleSidePanel, showSidePanel, hideSidePanel,
@@ -65,6 +65,7 @@ ProjectPanel::~ProjectPanel()
 
     auto settings = rt::appSettings();
     if (m_projectTable) {
+        settings.setValue("ProjectPanel/ColumnWidths", m_projectColumnWidths);
         settings.setValue("ProjectPanel/HeaderState",
                           m_projectTable->horizontalHeader()->saveState());
     }

@@ -21,6 +21,8 @@
 #include "cache/FrameCache.h"
 #include "cache/SegmentRenderCache.h"
 #include "playback/MediaPool.h"
+#include "decode/ThumbnailGenerator.h"
+#include <future>
 
 #include <filesystem>
 #include <fstream>
@@ -113,4 +115,55 @@ TEST(WorkerShutdown, MediaPoolWorkersStopRightAfterStart)
         { rt::MediaPool pool; }
         guard.tick();
     }
+}
+
+TEST(WorkerShutdown, ThumbnailCancellationDropsPendingAndAllowsRebinding)
+{
+    using namespace std::chrono_literals;
+    rt::test::StallGuard guard("thumbnail rebind");
+    rt::MediaPool pool;
+    for (int i = 0; i < 100; ++i) {
+        std::promise<void> began, release, done;
+        auto blocked = release.get_future();
+        std::atomic<int> stale{0};
+        rt::ThumbnailGenerator generator(1);
+        generator.setMediaPool(&pool);
+        generator.requestThumbnail("idle.unknown", [&](const auto&, auto) {
+            began.set_value();
+            blocked.wait();
+        });
+        const auto ready = began.get_future().wait_for(3s);
+        if (ready != std::future_status::ready) release.set_value();
+        ASSERT_EQ(ready, std::future_status::ready);
+        generator.requestThumbnail("old.unknown", [&](const auto&, auto) { ++stale; });
+        generator.setMediaPool(nullptr);
+        EXPECT_EQ(generator.pendingCount(), 0u);
+        generator.setMediaPool(&pool);
+        generator.requestThumbnail("new.unknown", [&](const auto&, auto) { done.set_value(); });
+        release.set_value();
+        EXPECT_EQ(done.get_future().wait_for(3s), std::future_status::ready);
+        EXPECT_EQ(stale, 0);
+        guard.tick();
+    }
+}
+
+TEST(WorkerShutdown, RetiringSourceBlocksLateFramePublication)
+{
+    rt::MediaRevision old;
+    std::promise<void> started, release;
+    auto ready = started.get_future();
+    auto go = release.get_future();
+    int stored = 0;
+    auto delayed = std::async(std::launch::async, [&] {
+        started.set_value();
+        go.wait();
+        return old.publish([&] { stored = 1; });
+    });
+    ready.wait();
+    EXPECT_TRUE(old.retire());
+    rt::MediaRevision fresh;
+    EXPECT_TRUE(fresh.publish([&] { stored = 2; }));
+    release.set_value();
+    EXPECT_FALSE(delayed.get());
+    EXPECT_EQ(stored, 2);
 }

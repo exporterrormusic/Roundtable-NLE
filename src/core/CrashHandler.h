@@ -112,13 +112,6 @@ public:
     /// Get the path to the crash log file.
     [[nodiscard]] static std::filesystem::path crashLogPath();
 
-    /// Get information about the last crash (if any).
-    /// Returns empty CrashInfo if no crash has occurred.
-    [[nodiscard]] static CrashInfo lastCrash();
-
-    /// Check if a crash log exists from a previous session.
-    [[nodiscard]] static bool hasPreviousCrashLog();
-
     // ── Crash marker (Phase 7.A) ────────────────────────────────────────
     /// Write a crash marker file so the next launch can detect the crash.
     /// Written before generating the minidump in the crash handler.

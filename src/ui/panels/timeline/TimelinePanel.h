@@ -13,7 +13,6 @@
 #include <QScrollArea>
 #include <QSplitter>
 #include <QVBoxLayout>
-#include <QSplitter>
 #include <QRubberBand>
 #include <QPointer>
 #include <QPushButton>
@@ -184,19 +183,6 @@ public:
     /// timeline's track count changed and a full rebuild is required).
     [[nodiscard]] size_t laidOutTrackCount() const { return m_trackWidgets.size(); }
 
-    /// Audio anchor the last media dragMove resolved — the drop handler reads
-    /// this so its placement matches the ghost preview exactly (first audio
-    /// track index the streams occupy; past the last existing audio track means
-    /// the user dragged into new-track space).  SIZE_MAX when no audio.
-    [[nodiscard]] size_t ghostDropAudioAnchor() const { return m_ghostDropAudioAnchor; }
-    /// Number of discrete audio streams in the source of the last media drag.
-    [[nodiscard]] int ghostDropAudioStreams() const { return m_ghostDropAudioStreams; }
-
-    /// Incremental track insertion — creates a header + widget for one new
-    /// track without destroying existing widgets.  Avoids the blank flash
-    /// that full rebuildTracks() causes.
-    void insertTrackWidgetIncremental(size_t trackIndex);
-
     /// Lightweight refresh — updates waveform/thumbnail caches and repaints
     /// track widgets WITHOUT destroying and recreating them.  Use this for
     /// edits that don't change the number or order of tracks (splits,
@@ -327,7 +313,6 @@ public:
 
     /// Toggle linked selection (move A/V clips together).
     void setLinkedSelectionEnabled(bool enabled) { m_linkedSelectionEnabled = enabled; }
-    [[nodiscard]] bool linkedSelectionEnabled() const noexcept { return m_linkedSelectionEnabled; }
 
     /// Toggle nest-sequences mode (insert sequences as nested vs individual clips).
     void setNestSequencesEnabled(bool enabled) { m_nestSequencesEnabled = enabled; }
@@ -704,7 +689,6 @@ private:
     QPointF   m_dragStart;
     ClipRef   m_dragClipRef;
     int64_t   m_dragOriginalIn{0};
-    int64_t   m_dragOriginalSourceIn{0};
     int64_t   m_dragOriginalDuration{0};
 
 
@@ -726,7 +710,6 @@ private:
     // occupy; if it points PAST the last existing audio track the user dragged
     // into new-track space (so every stream is brand-new).  SIZE_MAX = no audio.
     size_t m_ghostDropAudioAnchor{SIZE_MAX};
-    int    m_ghostDropAudioStreams{1}; // discrete audio streams in the dragged source
     // Head tick the media ghost was drawn at, and the cursor position it was
     // computed for (-1 = no ghost this drag). The drop reuses it: re-deriving
     // the tick on release (different duration, head-only snap) moved clips a
@@ -740,7 +723,6 @@ private:
     GhostTrackOverlay* m_ghostOverlayAudio{nullptr};
 
     // Drag-to-reorder state
-    size_t m_reorderSrcIndex{SIZE_MAX};
     void   updateReorderOverlay(const QPoint& globalMousePos);
     size_t computeReorderInsertionIndex(const QPoint& globalMousePos) const;
 
@@ -781,7 +763,6 @@ private:
     std::optional<TransitionDropTarget> m_transitionDropTarget;
 
     void setupLayout();
-    void updateTrackGeometries();
     void paintPlayhead(class QPainter& painter);
     void updatePlayheadOverlay();
 

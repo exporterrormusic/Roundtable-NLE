@@ -524,12 +524,6 @@ public:
     /// Check if a handle is valid.
     [[nodiscard]] bool isValid(MediaHandle handle) const;
 
-    /// Mark a media handle as containing packed-alpha data (top half = RGB,
-    /// bottom half = alpha).  When set, decode functions will automatically
-    /// unpack the frame to half-height BGRA before caching, eliminating
-    /// per-frame unpacking work on the compositor thread.
-    void setPackedAlpha(MediaHandle handle, bool packed);
-
     /// Number of currently open media files.
     [[nodiscard]] size_t openCount() const;
 
@@ -757,8 +751,8 @@ private:
     // access playback is 100% cache hits.
     // (Public startLoopPreDecode declared above.)
     void loopPreDecodeWorker(MediaHandle handle, std::filesystem::path path,
-                             VideoStreamInfo info, bool packedAlpha,
-                             ResolutionTier tier, int64_t startFrameHint,
+                             VideoStreamInfo info, ResolutionTier tier,
+                             int64_t startFrameHint,
                              std::shared_ptr<MediaRevision> revision);
 
     mutable std::mutex                             m_mutex;
@@ -885,7 +879,6 @@ private:
         MediaHandle             handle;
         std::filesystem::path   path;
         VideoStreamInfo         info;
-        bool                    packedAlpha;
         ResolutionTier          tier;
         int64_t                 startFrameHint{0};
         // Greater = lower scheduling priority.  std::priority_queue is a

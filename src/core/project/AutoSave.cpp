@@ -191,11 +191,6 @@ void AutoSave::setProject(Project* project) noexcept
     m_lastSave = Clock::now(); // Reset timer when project changes
 }
 
-void AutoSave::setSerializer(ProjectSerializer* serializer) noexcept
-{
-    m_serializer = serializer;
-}
-
 void AutoSave::setStatusCallback(StatusCallback cb)
 {
     m_statusCb = std::move(cb);

@@ -6,6 +6,7 @@
 #include "audiofx/FxChain.h"
 #include "audio/TimelineAudioMix.h"
 #include "audio/AudioPlaybackService.h"
+#include "audio/AudioPlaybackServicePages.h"
 
 #include "audio/AudioEngine.h"
 #include "audio/AudioFile.h"
@@ -16,7 +17,6 @@
 
 #include "timeline/AudioClip.h"
 #include "timeline/SequenceClip.h"
-#include <array>
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Transition.h"
@@ -24,6 +24,7 @@
 #include "project/Project.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -34,14 +35,13 @@
 
 namespace rt {
 
-// ─── Anonymous helpers (moved verbatim from AudioPlaybackService.cpp) ────────
+// ─── Anonymous helpers ──────────────────────────────────────────────────────
 
 namespace {
 
-constexpr int64_t kTimelineAudioWindowBehindFrames       = 4 * 48000;
-constexpr int64_t kTimelineAudioWindowAheadFrames        = 16 * 48000;
-constexpr int64_t kAudioDecodePageFrames                 = 4 * 48000;
-
+using audio_pages::CachedAudioPageRequest;
+using audio_pages::makeAudioPageRequests;
+using audio_pages::timelineAudioWindowForTick;
 using timeline_audio::TimelineAudioWindow;
 using timeline_audio::computeClipTransitionExtension;
 using timeline_audio::computeTimelineAudioRegion;
@@ -52,14 +52,6 @@ struct TimelineAudioProviderState {
     int64_t startFrame{0};
     uint32_t channels{0};
     uint32_t sampleRate{48000};
-};
-
-struct CachedAudioPageRequest {
-    std::string path;
-    std::string cacheKey;
-    int64_t startFrame{0};
-    int64_t frameCount{0};
-    int      audioStreamOrdinal{-1};
 };
 
 struct CachedAudioRegionView {
@@ -109,40 +101,6 @@ public:
 private:
     std::atomic<std::shared_ptr<const TimelineAudioProviderState>> m_state;
 };
-
-// Decode-page cache key. MUST stay byte-identical to the copy in
-// AudioPlaybackServiceCache.cpp — the prefetch thread populates m_decodeCache
-// and loadSources reads it, keyed by this string. The audio-stream ordinal is
-// part of the key so two clips on different streams of one file never alias.
-std::string makeAudioPageCacheKey(const std::string& path, int audioStreamOrdinal,
-                                  int64_t startFrame)
-{
-    return path + "|" + std::to_string(audioStreamOrdinal) + "|" + std::to_string(startFrame);
-}
-
-std::vector<CachedAudioPageRequest> makeAudioPageRequests(const std::string& path,
-                                                          int audioStreamOrdinal,
-                                                          int64_t startFrame,
-                                                          int64_t frameCount)
-{
-    std::vector<CachedAudioPageRequest> requests;
-    if (path.empty() || frameCount <= 0) return requests;
-
-    const int64_t regionStartFrame = std::max<int64_t>(0, startFrame);
-    const int64_t regionEndFrame   = regionStartFrame + frameCount;
-    const int64_t firstPageStart   = (regionStartFrame / kAudioDecodePageFrames) * kAudioDecodePageFrames;
-
-    for (int64_t pageStart = firstPageStart; pageStart < regionEndFrame; pageStart += kAudioDecodePageFrames) {
-        requests.push_back(CachedAudioPageRequest{
-            path,
-            makeAudioPageCacheKey(path, audioStreamOrdinal, pageStart),
-            pageStart,
-            kAudioDecodePageFrames,
-            audioStreamOrdinal
-        });
-    }
-    return requests;
-}
 
 bool tryAssembleCachedAudioRegionLocked(auto& cache, uint64_t& useSerial,
                                         const std::vector<CachedAudioPageRequest>& requests,
@@ -213,14 +171,6 @@ bool tryAssembleCachedAudioRegionLocked(auto& cache, uint64_t& useSerial,
     out.channels   = channels;
     out.totalFrames = static_cast<int64_t>(copiedFrames);
     return true;
-}
-
-TimelineAudioWindow timelineAudioWindowForTick(int64_t tick)
-{
-    TimelineAudioWindow window;
-    window.startFrame = std::max<int64_t>(0, tick - kTimelineAudioWindowBehindFrames);
-    window.endFrame   = std::max(window.startFrame + 1, tick + kTimelineAudioWindowAheadFrames);
-    return window;
 }
 
 TimelineAudioWindow currentTimelineAudioWindow(const PlaybackController* controller)

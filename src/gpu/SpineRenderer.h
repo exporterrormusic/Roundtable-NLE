@@ -33,7 +33,6 @@
 #include "vulkan/Buffer.h"
 #include "vulkan/CommandPool.h"
 
-#include <mutex>
 #include "vulkan/Device.h"
 #include "vulkan/Framebuffer.h"
 #include "vulkan/Pipeline.h"

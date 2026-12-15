@@ -37,7 +37,6 @@ protected:
         m_dlg = std::make_unique<ManualMatchDialog>(
             "Announcer", "Line", 1, std::vector<std::string>{"take.wav"},
             std::unordered_map<std::string, ManualMatchDialog::AudioData>{{"take.wav", data}},
-            std::vector<std::pair<double, double>>{}, std::vector<std::pair<double, double>>{},
             "take.wav", /*engine=*/nullptr, nullptr);
         m_dlg->loadInitialFile();
         // Playhead at 2.0 s via the edit-range API.

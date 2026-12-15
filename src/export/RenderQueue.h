@@ -30,7 +30,6 @@ namespace rt {
 // Forward declarations
 class Timeline;
 class Project;
-class Compositor;
 struct CachedFrame;
 
 /// Immutable project graph captured when an export job is enqueued.
@@ -244,7 +243,7 @@ public:
     /// Start processing the queue (launches background threads).
     /// With a nonzero ID, run only this job. Otherwise capture the current
     /// queued rows in order. Jobs added later wait for the next run.
-    void start(Timeline* timeline, Compositor* compositor = nullptr, uint32_t onlyJobId = 0);
+    void start(Timeline* timeline, uint32_t onlyJobId = 0);
 
     /// Cancel a specific job.
     void cancelJob(uint32_t jobId);
@@ -304,21 +303,6 @@ public:
                 return result;
             };
     }
-    void setSnapshotFrameRenderCallback(SnapshotFrameRenderFn fn) {
-        m_frameRenderCb = [fn = std::move(fn)](
-            const std::shared_ptr<const ExportRenderSnapshot>& snapshot,
-            int64_t tick, int64_t nextTick, uint32_t width, uint32_t height,
-            bool scrubMode, bool preserveAlpha) -> RenderResult {
-                RenderResult result;
-                result.timelineTick = tick;
-                result.frame = fn ? fn(snapshot, tick, nextTick, width, height,
-                                       scrubMode, preserveAlpha) : nullptr;
-                result.status = result.frame ? RenderResultStatus::Ready
-                                             : RenderResultStatus::Pending;
-                result.diagnostics.status = result.status;
-                return result;
-            };
-    }
     void setSnapshotFrameRenderResultCallback(SnapshotFrameRenderResultFn fn) {
         m_frameRenderCb = std::move(fn);
     }
@@ -344,8 +328,7 @@ public:
     // `ctx` owns the encoder/demuxers and lives in workerThread's frame so
     // an SEH unwind (which skips processJob's local destructors — this TU
     // is not /EHa) still releases the NVENC session.
-    void processJob(ExportJob& job, JobRunContext& ctx,
-                    Timeline* timeline, Compositor* compositor);
+    void processJob(ExportJob& job, JobRunContext& ctx, Timeline* timeline);
 
 private:
     void workerThread(const std::vector<uint32_t>& batch);
@@ -370,7 +353,6 @@ private:
     WorkerThread                m_worker;
     const Project*              m_project{nullptr};
     Timeline*                   m_timeline{nullptr};
-    Compositor*                 m_compositor{nullptr};
 
     JobProgressFn               m_progressCb;
     JobCompleteFn               m_completeCb;

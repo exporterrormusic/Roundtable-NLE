@@ -102,9 +102,9 @@ void PropertiesPanel::applyAudioStream()
 {
     if (m_updating || !canMutateBoundClip() || !m_clip->isAudio() || !m_audioStreamCombo) return;
     auto* ac = static_cast<AudioClip*>(m_clip);
-    const QVariant data = m_audioStreamCombo->currentData();
-    if (!data.isValid()) return;
-    const int newVal = data.toInt();
+    const QVariant streamData = m_audioStreamCombo->currentData();
+    if (!streamData.isValid()) return;
+    const int newVal = streamData.toInt();
     const int oldVal = ac->audioStreamIndex();
     if (newVal == oldVal) return;
     const quint64 clipId = ac->id();

@@ -36,9 +36,6 @@ public:
     HWAlphaEncoder() = default;
     ~HWAlphaEncoder() override;
 
-    /// Check whether NVENC H.264 encoding is available on this system.
-    static bool isNvencAvailable();
-
     /// Open an output file for writing.
     /// @param path     Output file path (.mp4)
     /// @param width    Nominal frame width in pixels (must be even)

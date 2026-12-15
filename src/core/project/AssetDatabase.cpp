@@ -126,9 +126,7 @@ void AssetDatabase::scanImageSequences(const std::filesystem::path& dir)
 
         std::sort(frames.begin(), frames.end());
 
-        // Determine digit padding from the first frame number
-        std::string firstFile = key.prefix + std::to_string(frames.front()) + key.ext;
-        // Scan for actual file to get exact digit width
+        // Digit padding: take the width from an actual file of this sequence.
         int digitWidth = 1;
         for (const auto& entry : std::filesystem::directory_iterator(key.dir)) {
             std::string fn = pathToUtf8(entry.path().stem());

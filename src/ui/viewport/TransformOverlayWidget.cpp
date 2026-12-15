@@ -521,7 +521,7 @@ void TransformOverlayWidget::computeOverlayCornersFor(
                 float ox = dx * cosR - dy * sinR + cx + lax + ov.posX;
                 float oy = dx * sinR + dy * cosR + cy + lay + ov.posY;
 
-                // Clip-level transform (outer): compositor blitLayerWithTransform
+                // Clip-level transform (outer), as the compositor applies it
                 float rx = (ox - cx - clipAnchorPxX) * ov.clipScaleX;
                 float ry = (oy - cy - clipAnchorPxY) * ov.clipScaleY;
                 float fx = rx * clipCosR - ry * clipSinR

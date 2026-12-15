@@ -368,11 +368,6 @@ void PropertyRow::addValuePair(ScrubbySpinBox* spinA, ScrubbySpinBox* spinB)
     m_valueLayout->addWidget(spinB, 1);
 }
 
-void PropertyRow::addCustomWidget(QWidget* widget)
-{
-    m_valueLayout->addWidget(widget, 1);
-}
-
 void PropertyRow::updateForTime(int64_t time)
 {
     if (!m_track) return;

@@ -20,8 +20,6 @@
 
 namespace rt {
 
-namespace ck = corridorkey;
-
 CorridorKeySetupDialog::CorridorKeySetupDialog(CorridorKeyService* service, QWidget* parent)
     : QDialog(parent)
     , m_service(service)

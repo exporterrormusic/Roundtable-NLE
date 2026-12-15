@@ -59,8 +59,6 @@ public:
         VkFence fence,
         const GpuWaitPolicy& policy) noexcept;
 
-    [[nodiscard]] GpuWaitOutcome pollFence(VkDevice device, VkFence fence) noexcept;
-
     [[nodiscard]] bool requiresPresentationDrain(VkQueue computeQueue, VkQueue graphicsQueue) const noexcept;
     void noteQueueIdleAvoided() noexcept { ++m_stats.queueIdleAvoided; }
     void noteHeldFrame() noexcept { ++m_stats.heldFrames; }
@@ -77,8 +75,6 @@ public:
     /// Get the shared staging ring for GPU uploads.
     [[nodiscard]] StagingRing* stagingRing() noexcept { return m_stagingRing.get(); }
     [[nodiscard]] const StagingRing* stagingRing() const noexcept { return m_stagingRing.get(); }
-
-    [[nodiscard]] bool hasStagingRing() const noexcept { return m_stagingRing != nullptr; }
 
 private:
     GpuResourceStats m_stats;

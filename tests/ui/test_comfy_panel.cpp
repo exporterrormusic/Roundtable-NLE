@@ -41,6 +41,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QHeaderView>
+#include <QLineEdit>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QSettings>
@@ -51,6 +52,7 @@
 #include <QTreeWidget>
 #include <QWindow>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 
@@ -200,7 +202,83 @@ QString row(const char* shot, const char* action, const char* text)
     return QString("<tr><td>%1</td><td>%2</td><td>%3</td></tr>").arg(shot, action, text);
 }
 
+// A writable access matters even if the caller never changes a field. Once
+// an editable reference escapes, the session can no longer assume it is clean.
+class TrackedAudioSync : public AudioSync
+{
+public:
+    using AudioSync::pipeline;
+    ShowPipelineState& pipeline() noexcept override
+    {
+        ++writableAccesses;
+        return AudioSync::pipeline();
+    }
+    int writableAccesses{0};
+};
+
 } // namespace
+
+TEST_F(ComfyPanelTest, NavigationAndEmptyEditsLeavePipelineUnexposed)
+{
+    TrackedAudioSync sync;
+    const QString html = "<html><body><table>" + row("SHOT", "ACTION", "SCRIPT")
+        + row("WIDE", "", "First line.") + row("CLOSE-UP", "", "Second line.")
+        + "</table></body></html>";
+    ASSERT_TRUE(sync.loadScript(html.toStdString(), "read-only-shots"));
+    const auto before = sync.serializeToBlob();
+    sync.writableAccesses = 0;
+    ComfyPanel panel(&sync);
+    panel.refresh();
+    auto* segment = panel.shotTree()->topLevelItem(0);
+    ASSERT_NE(segment, nullptr);
+    ASSERT_EQ(segment->childCount(), 2);
+    panel.shotTree()->setCurrentItem(segment->child(1));
+    panel.shotTree()->setCurrentItem(segment->child(0));
+    auto* seed = panel.findChild<QLineEdit*>("comfyShotSeed");
+    ASSERT_NE(seed, nullptr);
+    emit seed->editingFinished();
+    for (const QString& page : {QStringLiteral("SETTINGS"), QStringLiteral("QUEUE"), QStringLiteral("SHOTS")}) {
+        const auto buttons = panel.findChildren<QPushButton*>();
+        auto button = std::find_if(buttons.begin(), buttons.end(), [&](const auto* b) { return b->text() == page; });
+        ASSERT_NE(button, buttons.end());
+        (*button)->click();
+    }
+    panel.refresh();
+    EXPECT_TRUE(sync.pipelineView().shots.empty());
+    EXPECT_EQ(sync.writableAccesses, 0);
+    EXPECT_EQ(sync.serializeToBlob(), before);
+}
+
+TEST_F(ComfyPanelTest, LateEditsCannotAttachToAnotherSessionWithTheSameShotKey)
+{
+    TrackedAudioSync sync;
+    const QString html = "<html><body><table>" + row("SHOT", "ACTION", "SCRIPT")
+        + row("WIDE", "", "Repeated line.") + "</table></body></html>";
+    ASSERT_TRUE(sync.loadScript(html.toStdString(), "first-session"));
+    ComfyPanel panel(&sync);
+    panel.refresh();
+    const auto batchSession = sync.sessionGeneration();
+    auto* seed = panel.findChild<QLineEdit*>("comfyShotSeed");
+    ASSERT_NE(seed, nullptr);
+    seed->setText("123");
+    sync.resetForNewProject();
+    ASSERT_TRUE(sync.loadScript(html.toStdString(), "first-session"));
+    ASSERT_NE(sync.sessionGeneration(), batchSession);
+    sync.writableAccesses = 0;
+    // A queued render completion and a focus-out from the old controls both
+    // arrive after the new project opens, before the panel has refreshed.
+    EXPECT_EQ(sync.pipelineForEdit(batchSession), nullptr);
+    emit seed->editingFinished();
+    EXPECT_TRUE(sync.pipelineView().shots.empty());
+    EXPECT_EQ(sync.writableAccesses, 0);
+    panel.refresh();
+    EXPECT_EQ(sync.pipelineForEdit(batchSession), nullptr);
+    seed->setText("456");
+    emit seed->editingFinished();
+    ASSERT_EQ(sync.showShots().size(), 1u);
+    EXPECT_EQ(sync.pipelineView().seedFor(sync.showShots().front().key), 456);
+    EXPECT_GT(sync.writableAccesses, 0);
+}
 
 TEST_F(ComfyPanelTest, PaintsTransparencyOntoEveryFrameOfANewRender)
 {
@@ -1017,6 +1095,10 @@ TEST_F(ComfyPanelTest, LivePreviewClipDecodesEveryFrame)
     ASSERT_EQ(QProcess::execute(ffmpeg, {"-y", "-loglevel", "error", "-f", "lavfi",
                                          "-i", "testsrc=s=640x352:r=2:d=3", "-c:v", "mpeg4", clip}), 0);
     const std::vector<QImage> frames = VideoFrameGrabber::decodeAllFrames(clip.toStdString(), QSize(320, 320));
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    EXPECT_TRUE(VideoFrameGrabber::decodeAllFrames(clip.toStdString(), QSize(320, 320), 600,
+                                                   cancelled.get_token()).empty());
     ASSERT_EQ(frames.size(), 6u);
     EXPECT_EQ(frames.front().size(), QSize(320, 176));
     EXPECT_NE(frames.front(), frames.back());   // distinct frames, not one repeated

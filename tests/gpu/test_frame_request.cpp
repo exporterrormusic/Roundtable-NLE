@@ -98,7 +98,7 @@ TEST_F(FrameRequestTest, ExactBlockingReturnsTheRequestedPicture)
 
 TEST_F(FrameRequestTest, PastTheEndClampsToTheLastFrameAndIsExact)
 {
-    const auto* info = m_pool->getInfo(m_handle);
+    const auto info = m_pool->getInfo(m_handle);
     ASSERT_TRUE(info);
     ASSERT_GT(info->frameCount, 1);
     const int64_t last = info->frameCount - 1;
@@ -120,6 +120,28 @@ TEST_F(FrameRequestTest, ExactCacheOnlyNeverReturnsANeighbour)
     const auto hit = request(50, FramePolicy::ExactCacheOnly);
     EXPECT_EQ(hit.frame, seeded);
     EXPECT_TRUE(hit.exact);
+}
+
+TEST_F(FrameRequestTest, ExactCacheOnlyHitKeepsDecodeAheadGoing)
+{
+    // Playback's Optical Flow / Frame Blending endpoints. A hit that queued
+    // nothing left each new source frame to be asked for when it was due,
+    // so that display frame showed an unblended picture.
+    const auto seeded = seed(100);
+    ASSERT_FALSE(m_pool->isFrameCached(m_handle, 106, ResolutionTier::Full));
+    ASSERT_EQ(request(100, FramePolicy::ExactCacheOnly).frame, seeded);
+    EXPECT_TRUE(waitCached(106));
+}
+
+TEST_F(FrameRequestTest, DecodeAheadReachesTheLastFrame)
+{
+    // Near the end of a file the window runs past it. After a jump there,
+    // the remaining frames still have to be fetched.
+    const int64_t last = m_pool->getInfo(m_handle)->frameCount - 1;
+    const auto seeded = seed(last - 2);
+    ASSERT_FALSE(m_pool->isFrameCached(m_handle, last, ResolutionTier::Full));
+    ASSERT_EQ(request(last - 2, FramePolicy::ExactCacheOnly).frame, seeded);
+    EXPECT_TRUE(waitCached(last));
 }
 
 TEST_F(FrameRequestTest, ExactOrStandInFlagsTheStandInThenDeliversTheFrame)

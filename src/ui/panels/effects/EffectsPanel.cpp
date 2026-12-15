@@ -122,9 +122,6 @@ protected:
         auto* item = currentItem();
         if (!item) return;
 
-        auto* drag = new QDrag(this);
-        auto* mimeData = new QMimeData;
-
         // Transition (UserRole+1), audio-FX processor (UserRole+3),
         // glitch preset (UserRole+4), or effect (UserRole).
         QVariant transData   = item->data(0, Qt::UserRole + 1);
@@ -132,20 +129,27 @@ protected:
         QVariant glitchData  = item->data(0, kGlitchPresetRole);
         QVariant effectData  = item->data(0, Qt::UserRole);
 
+        const char* mimeType = nullptr;
+        int value = 0;
         if (glitchData.isValid()) {
-            mimeData->setData(kGlitchPresetMimeType, QByteArray::number(glitchData.toInt()));
+            mimeType = kGlitchPresetMimeType;
+            value = glitchData.toInt();
         } else if (transData.isValid()) {
-            int transType = transData.toInt();
-            mimeData->setData(kTransitionMimeType, QByteArray::number(transType));
+            mimeType = kTransitionMimeType;
+            value = transData.toInt();
         } else if (audioFxData.isValid()) {
-            mimeData->setData(kAudioFxMimeType, QByteArray::number(audioFxData.toInt()));
+            mimeType = kAudioFxMimeType;
+            value = audioFxData.toInt();
         } else if (effectData.isValid()) {
-            int effectType = effectData.toInt();
-            mimeData->setData(kEffectMimeType, QByteArray::number(effectType));
+            mimeType = kEffectMimeType;
+            value = effectData.toInt();
         } else {
-            return;
+            return;   // a category row: nothing to drag
         }
 
+        auto* mimeData = new QMimeData;
+        mimeData->setData(mimeType, QByteArray::number(value));
+        auto* drag = new QDrag(this);
         drag->setMimeData(mimeData);
         drag->exec(Qt::CopyAction);
     }

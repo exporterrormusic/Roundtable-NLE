@@ -5,6 +5,7 @@
 #include "diag/FrameSignatureLog.h"
 #include "diag/FrameSignature.h"
 #include "GpuContext.h"
+#include "EnvVar.h"
 
 #include <spdlog/spdlog.h>
 
@@ -26,11 +27,11 @@ struct FrameSignatureLog::Impl {
 };
 
 FrameSignatureLog::FrameSignatureLog() {
-    const char* env = std::getenv("ROUNDTABLE_FRAMEHASH");
-    if (!env || env[0] == '\0') return;   // disabled — stays a no-op
+    const auto env = envVar("ROUNDTABLE_FRAMEHASH");
+    if (!env || env->empty()) return;   // disabled — stays a no-op
 
     m_impl = new Impl();
-    std::string path = env;
+    std::string path = *env;
     if (path == "1" || path == "on" || path == "true")
         path = "framehash.csv";
     m_impl->csv.open(path, std::ios::out | std::ios::trunc);

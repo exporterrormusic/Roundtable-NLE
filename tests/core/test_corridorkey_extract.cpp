@@ -161,6 +161,12 @@ TEST_P(CorridorKeyExtract, RenderFrameKIsTheAppsSourceFrameFirstPlusK)
     const std::string video = pathToUtf8(dir / "indexed.mp4");
     if (!writeIndexedVideo(video, c.offset)) GTEST_SKIP() << "no MPEG-4 encoder in this FFmpeg";
 
+    // The fixture really starts `offset` frames into stream time (else this
+    // test would prove nothing), and the app counts from its first picture.
+    VideoDecoder decoder;
+    ASSERT_TRUE(decoder.open(video, /*forceSoftware=*/true, 1));
+    ASSERT_EQ(decoder.info().originFrames, c.offset);
+
     ck::RenderPlan plan;
     plan.sourcePath = video;
     plan.fps = {30000, 1001};
@@ -170,6 +176,7 @@ TEST_P(CorridorKeyExtract, RenderFrameKIsTheAppsSourceFrameFirstPlusK)
     plan.sourceHeight = kH;
     plan.keyRect = {0, 0, kW, kH};
     plan.matrix = ColorMatrix::BT709;
+    plan.originFrames = decoder.info().originFrames;
     ASSERT_TRUE(runFfmpeg(ck::extractArgs(plan, dir / "frames")));
     ASSERT_TRUE(runFfmpeg({"-hide_banner", "-loglevel", "error", "-y", "-i",
                            pathToUtf8(dir / "frames" / "%06d.png"), "-f", "rawvideo",
@@ -178,8 +185,6 @@ TEST_P(CorridorKeyExtract, RenderFrameKIsTheAppsSourceFrameFirstPlusK)
     const std::vector<uint8_t> gray((std::istreambuf_iterator<char>(in)), {});
     ASSERT_EQ(gray.size(), size_t(kW * kH) * size_t(plan.frameCount()));
 
-    VideoDecoder decoder;
-    ASSERT_TRUE(decoder.open(video, /*forceSoftware=*/true, 1));
     for (int64_t k = 0; k < plan.frameCount(); ++k) {
         ASSERT_TRUE(decoder.seekToFrame(plan.firstFrame + k, SeekMode::Precise));
         DecodedFrame shown;
@@ -187,10 +192,7 @@ TEST_P(CorridorKeyExtract, RenderFrameKIsTheAppsSourceFrameFirstPlusK)
         const int app = indexFromRow(shown.data[0] + (kH / 2) * shown.linesize[0]);
         const int render = indexFromRow(gray.data() + size_t(k) * kW * kH + size_t(kH / 2) * kW);
         EXPECT_EQ(render, app) << "offset " << c.offset << ", app frame " << plan.firstFrame + k;
-        // The fixture really starts late: away from the start, app frame f
-        // is picture f - offset (else this test would prove nothing).
-        if (plan.firstFrame + k >= c.offset + 1)
-            EXPECT_EQ(app, plan.firstFrame + k - c.offset) << "fixture offset not in the file";
+        EXPECT_EQ(app, plan.firstFrame + k) << "app frame f is the file's picture f";
     }
     decoder.close();
     in.close();

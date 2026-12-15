@@ -133,9 +133,6 @@ public:
     void setSpeed(float speed) noexcept { m_speed = speed; }
     [[nodiscard]] float speed() const noexcept { return m_speed; }
 
-    /// Set the mix duration for talk overlay fade in/out
-    void setTalkMixDuration(float seconds) noexcept { m_talkMixDuration = seconds; }
-
     /// Get the underlying spine AnimationState (for advanced usage)
     [[nodiscard]] spine::AnimationState* getAnimationState() const noexcept { return m_animState.get(); }
 

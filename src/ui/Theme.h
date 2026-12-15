@@ -194,7 +194,6 @@ struct ThemeTypography
     [[nodiscard]] QFont caption() const { QFont f(fontFamily); f.setPixelSize(sizeCaption); f.setWeight(static_cast<QFont::Weight>(weightRegular)); return f; }
     [[nodiscard]] QFont smallFont() const { QFont f(fontFamily); f.setPixelSize(sizeSmall); f.setWeight(static_cast<QFont::Weight>(weightLight)); return f; }
     [[nodiscard]] QFont mono() const    { QFont f(monoFamily); f.setPixelSize(sizeMono); f.setWeight(static_cast<QFont::Weight>(weightRegular)); return f; }
-    [[nodiscard]] QFont monoBold() const { QFont f(monoFamily); f.setPixelSize(sizeMono); f.setWeight(static_cast<QFont::Weight>(weightBold)); return f; }
 };
 
 // ═════════════════════════════════════════════════════════════════════════════

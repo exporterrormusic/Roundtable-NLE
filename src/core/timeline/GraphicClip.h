@@ -43,9 +43,6 @@ public:
     /// Remove a layer by index. Returns the removed layer.
     std::unique_ptr<GraphicLayer> removeLayer(size_t index);
 
-    /// Move a layer from one position to another (reorder).
-    void moveLayer(size_t fromIndex, size_t toIndex);
-
     /// Find layer by ID. Returns nullptr if not found.
     [[nodiscard]] GraphicLayer* findLayerById(uint64_t id) const;
 

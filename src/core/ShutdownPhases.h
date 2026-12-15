@@ -48,19 +48,9 @@ class ShutdownManager {
 public:
     static ShutdownManager& instance();
 
-    /// True if any shutdown phase has been entered.
-    bool isShuttingDown() const {
-        return m_phase.load() != ShutdownPhase::Running;
-    }
-
     /// Current shutdown phase.
     ShutdownPhase currentPhase() const {
         return m_phase.load(std::memory_order_acquire);
-    }
-
-    /// True if we have passed (or are at) the given phase.
-    bool havePassed(ShutdownPhase phase) const {
-        return static_cast<int>(currentPhase()) >= static_cast<int>(phase);
     }
 
     /// Advance to next phase. Returns false if already past that phase.

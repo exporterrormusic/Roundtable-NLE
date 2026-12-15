@@ -57,19 +57,14 @@ public:
     void refresh();
 
     // ── Test accessors ──────────────────────────────────────────────────
-    [[nodiscard]] QListWidget* browserList()   const noexcept { return m_browserList; }
     [[nodiscard]] QTreeWidget* browserTree()   const noexcept { return m_browserTree; }
-    [[nodiscard]] QListWidget* stackList()     const noexcept { return m_stackList; }
     [[nodiscard]] QPushButton* addButton()     const noexcept { return m_addButton; }
     [[nodiscard]] QPushButton* removeButton()  const noexcept { return m_removeButton; }
-    [[nodiscard]] QPushButton* moveUpButton()  const noexcept { return m_moveUpButton; }
-    [[nodiscard]] QPushButton* moveDownButton()const noexcept { return m_moveDownButton; }
 
 signals:
     void effectAdded();
     void effectRemoved();
     void effectMoved();
-    void effectChanged();
 
 private:
     void setupUI();

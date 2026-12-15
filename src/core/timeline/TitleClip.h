@@ -3,7 +3,8 @@
  *
  * Contains rich text content, font selection, and text-specific
  * animated properties (tracking, line height, etc.).
- * Rendering is handled by TextRenderer (gpu/).
+ * Legacy: new text uses GraphicClip. Old projects still load TitleClips;
+ * renderTitleClip (ui/panels/timeline/ClipRenderers.cpp) draws them.
  */
 
 #pragma once

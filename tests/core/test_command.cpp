@@ -699,7 +699,7 @@ TEST(TransitionCmds, AddAndRemove)
     t.duration = 24000;
 
     CommandStack stack;
-    stack.execute(std::make_unique<AddTransitionCommand>(&track, 0, 1, t));
+    stack.execute(std::make_unique<AddTransitionCommand>(&track, t));
     EXPECT_EQ(track.transitionCount(), 1u);
 
     stack.undo();
@@ -757,7 +757,7 @@ TEST(TransitionCmds, UndoRestoresReplacedTransition)
     replacement.duration = 48000;
 
     CommandStack stack;
-    stack.execute(std::make_unique<AddTransitionCommand>(&track, 0, 1, replacement));
+    stack.execute(std::make_unique<AddTransitionCommand>(&track, replacement));
     EXPECT_EQ(track.transitionCount(), 1u);
     EXPECT_EQ(track.transition(0)->duration, 48000);
 

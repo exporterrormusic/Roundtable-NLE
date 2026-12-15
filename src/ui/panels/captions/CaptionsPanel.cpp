@@ -890,19 +890,9 @@ void CaptionsPanel::onAddCaption()
  if (!m_timeline) return;
  if (captionTrackLocked()) return;
 
- // Find or create a caption track
- Track* captionTrack = nullptr;
- for (size_t i = 0; i < m_timeline->trackCount(); ++i) {
- if (m_timeline->track(i)->isCaptionTrack()) {
- captionTrack = m_timeline->track(i);
- break;
- }
- }
- if (!captionTrack) {
- captionTrack = m_timeline->addCaptionTrack();
- }
-
- // Create a 3-second caption at the playhead
+ // Create a 3-second caption at the playhead. doIt finds or creates the
+ // caption track inside the undoable edit, so undo also removes a track it
+ // had to create.
  int64_t playhead = m_timeline->playheadPosition();
  auto clip = std::make_unique<CaptionClip>();
  clip->setTimelineIn(playhead);

@@ -98,9 +98,6 @@ public:
  void setMonitorTextEditing(bool active) noexcept {
      m_monitorTextEditing = active;
  }
- [[nodiscard]] bool monitorTextEditing() const noexcept {
-     return m_monitorTextEditing;
- }
  [[nodiscard]] QWidget* textFormattingWidget() const noexcept {
      return m_editContainer;
  }
@@ -229,7 +226,6 @@ private:
 
  // ── Text section ────────────────────────────────────────────────────
  QWidget* m_textSection{nullptr};
- QPlainTextEdit* m_textContentEdit{nullptr};  // editable text-string box
  FontFamilyCombo* m_fontCombo{nullptr};
  QComboBox* m_fontStyleCombo{nullptr};
  QToolButton* m_boldBtn{nullptr};

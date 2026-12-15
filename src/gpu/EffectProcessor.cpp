@@ -18,6 +18,7 @@
 #include "EffectProcessor.h"
 #include "effects/LUT.h"
 #include "effects/EffectRegistry.h"
+#include "EnvVar.h"
 #include "GpuContext.h"
 #include "GpuScheduler.h"
 
@@ -641,97 +642,7 @@ bool EffectProcessor::processSync(const VkDescriptorImageInfo& sourceImage,
     return ok;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-
 // =============================================================================
-//  Snapshot output
-// =============================================================================
-
-bool EffectProcessor::snapshotOutputSync(Texture& dst)
-{
-    if (!m_initialized || !m_device || !m_cmdPool) return false;
-    VkImage srcImg = outputImage();
-    if (srcImg == VK_NULL_HANDLE) return false;
-    if (dst.image() == VK_NULL_HANDLE ||
-        dst.width() != m_config.width || dst.height() != m_config.height)
-        return false;
-
-    VkDevice dev = m_device->handle();
-    VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
-
-    VkImageMemoryBarrier toSrc{};
-    toSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    toSrc.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    toSrc.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    toSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toSrc.image = srcImg;
-    toSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
-
-    VkImageMemoryBarrier toDst{};
-    toDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toDst.image = dst.image();
-    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
-
-    VkImageCopy region{};
-    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.extent = {m_config.width, m_config.height, 1};
-    vkCmdCopyImage(cmd, srcImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        dst.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-    VkImageMemoryBarrier restoreSrc{};
-    restoreSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    restoreSrc.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    restoreSrc.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    restoreSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    restoreSrc.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    restoreSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    restoreSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    restoreSrc.image = srcImg;
-    restoreSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    VkImageMemoryBarrier dstReadable{};
-    dstReadable.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    dstReadable.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    dstReadable.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    dstReadable.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    dstReadable.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    dstReadable.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    dstReadable.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    dstReadable.image = dst.image();
-    dstReadable.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    VkImageMemoryBarrier post[2] = {restoreSrc, dstReadable};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, post);
-
-    vkEndCommandBuffer(cmd);
-    if (m_syncFence != VK_NULL_HANDLE) {
-        vkResetFences(dev, 1, &m_syncFence);
-        rt::GpuSubmission sub{};
-        sub.cmd = cmd; sub.queue = queueKind(m_queue);
-        sub.completionFence = m_syncFence; sub.tag = "EffectProcessor::snapshot";
-        rt::GpuContext::get().scheduler().submit(sub);
-        vkWaitForFences(dev, 1, &m_syncFence, VK_TRUE, 100'000'000ull);
-        m_cmdPool->freeBuffer(cmd);
-    } else {
-        m_cmdPool->endSingleTime(cmd, m_queue);
-    }
-    return true;
-}
-
 //  Resize
 // =============================================================================
 
@@ -1617,8 +1528,8 @@ int EffectProcessor::dispatchUltraKey(VkCommandBuffer cmd,
 
     // ── Experimental single-pass path (opt-in via env var) ─────────────
     static bool singlePass = []() {
-        const char* v = std::getenv("ROUNDTABLE_ULTRAKEY_SINGLEPASS");
-        return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0);
+        const auto v = envVar("ROUNDTABLE_ULTRAKEY_SINGLEPASS");
+        return v && (*v == "1" || *v == "true");
     }();
 
     if (singlePass) {

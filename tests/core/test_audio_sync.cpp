@@ -15,16 +15,19 @@
 #endif
 
 #include "ai/Transcriber.h"
+#include "PathUtils.h"
 #include "ai/ScriptMatcher.h"
 #include "ai/ShotPipeline.h"
 #include "Constants.h"
 #include "project/BinaryIO.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -543,6 +546,26 @@ TEST(ScriptTest, ParseJson)
     EXPECT_EQ(script.lines[0].segment, "INTRO");
 }
 
+TEST(ScriptTest, ParseJsonEscapesBracesAndNumbers)
+{
+    // Escaped quotes and braces inside dialogue are text, unicode escapes
+    // decode to UTF-8, and a numeric timecode is read.
+    std::string json = R"({"lines": [
+        {"character": "CROWN", "dialogue": "Say \"cheese\" {now}", "timecode": 12.5},
+        {"character": "CREW", "dialogue": "Café \\ 😀", "segment": "OUTRO"}
+    ]})";
+
+    auto script = Script::fromJson(json);
+    ASSERT_EQ(script.lineCount(), 2u);
+    EXPECT_EQ(script.lines[0].dialogue, "Say \"cheese\" {now}");
+    ASSERT_TRUE(script.lines[0].timecode.has_value());
+    EXPECT_DOUBLE_EQ(*script.lines[0].timecode, 12.5);
+    EXPECT_EQ(script.lines[0].segment, "UNTITLED");
+    EXPECT_EQ(script.lines[1].dialogue, "Caf\xc3\xa9 \\ \xf0\x9f\x98\x80");
+    EXPECT_EQ(script.lines[1].lineNumber, 2);
+    EXPECT_EQ(script.lines[1].segment, "OUTRO");
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  Script auto-detection
 // ═══════════════════════════════════════════════════════════════════════════
@@ -975,6 +998,195 @@ TEST(ShotPipelineTest, StateRoundTrips)
     EXPECT_EQ(back, state);
 }
 
+namespace {
+
+// Independent positional fixtures. In particular v2/v3 render records have
+// no trim fields and v1 has neither renders nor a chosen-render index.
+struct PipelineBlock
+{
+    BinaryWriter w;
+    size_t shotCountAt{}, flagAt{}, padAt{}, renderCountAt{}, reviewCountAt{}, reviewKeyAt{};
+
+    explicit PipelineBlock(uint32_t version)
+    {
+        w.writeU32(version);
+        w.writeU32(1);
+        w.writeString("rec");
+        w.writeF64(0.65); w.writeF64(-0.2); w.writeF64(1.2);
+        w.writeF64(0.9); w.writeF64(0.5); w.writeF64(0.4);
+        shotCountAt = w.size();
+        w.writeU32(1);
+        w.writeString("line");
+        flagAt = w.size();
+        w.writeU8(1);
+        w.writeF64(0.5); w.writeF64(0.5); w.writeF64(0.5);
+        padAt = w.size();
+        w.writeI64(0); w.writeString("smile"); w.writeI64(12);
+        w.writeString("source.mp4"); w.writeF64(0.25);
+        if (version >= 2) {
+            w.writeI64(-1);
+            renderCountAt = w.size();
+            w.writeU32(1); w.writeString("take.mp4"); w.writeI64(42);
+            w.writeString("smile"); w.writeI64(16); w.writeF64(0.25); w.writeI64(1700000000);
+            if (version >= 4) { w.writeF64(0.25); w.writeF64(1.25); }
+            w.writeI64(0);
+        }
+        w.writeI64(2); w.writeString("happy"); w.writeI64(120); w.writeString("out");
+        if (version >= 2) {
+            w.writeString("flow.json"); w.writeString("wide.png"); w.writeString("cu.png");
+            w.writeI64(1234567890123LL);
+        }
+        if (version >= 3) { w.writeString("bg.mp4"); w.writeF64(2.0); w.writeF64(0.0); }
+        if (version >= 5) {
+            reviewCountAt = w.size();
+            w.writeU32(1);
+            reviewKeyAt = w.size() + 4;
+            w.writeString("line"); w.writeU8(1); w.writeString("take.mp4");
+        }
+        if (version >= 6) { w.writeF64(-5.0); w.writeF64(4.0); }
+        if (version >= 7) w.writeU32(3);
+        if (version >= 8) w.writeString("recipe.json");
+    }
+};
+
+void expectPipelineFailure(const std::vector<uint8_t>& bytes)
+{
+    ShowPipelineState live;
+    live.shots["keep"].renders.push_back({"untouched.mp4"});
+    const auto before = live;
+    BinaryReader reader(bytes.data(), bytes.size());
+    size_t budget = 1024 * 1024;
+    EXPECT_FALSE(live.read(reader, budget));
+    EXPECT_FALSE(reader.ok());
+    EXPECT_EQ(live, before);
+    EXPECT_EQ(budget, 1024u * 1024u);
+}
+
+} // namespace
+
+TEST(ShotPipelineTest, ReadsVersionsOneThroughEightWithOriginalDefaults)
+{
+    ShowPipelineState state;
+    for (uint32_t version = 1; version <= 8; ++version) {
+        SCOPED_TRACE(version);
+        PipelineBlock block(version);
+        state.timelineTemplate = "old";
+        BinaryReader r(block.w.data().data(), block.w.size());
+        size_t budget = 1024 * 1024;
+        ASSERT_TRUE(state.read(r, budget));
+        EXPECT_TRUE(r.ok());
+        EXPECT_EQ(r.remaining(), 0u);
+        EXPECT_EQ(state.recordings.at("rec").wide, (ShotFraming{0.65, -0.2, 1.2}));
+        const auto& shot = state.shots.at("line");
+        EXPECT_EQ(shot.fps, 12);
+        EXPECT_EQ(shot.chosenRender, version >= 2 ? 0 : -1);
+        ASSERT_EQ(shot.renders.size(), version >= 2 ? 1u : 0u);
+        if (version >= 2) {
+            EXPECT_DOUBLE_EQ(shot.renders[0].trimIn, version >= 4 ? 0.25 : 0.0);
+            EXPECT_DOUBLE_EQ(shot.renders[0].trimOut, version >= 4 ? 1.25 : -1.0);
+        }
+        EXPECT_EQ(state.seed, version >= 2 ? 1234567890123LL : -1LL);
+        EXPECT_DOUBLE_EQ(state.segmentGapSec, version >= 3 ? 0.0 : 3.0);
+        EXPECT_EQ(shot.review, version >= 5 ? ShotReview::Approved : ShotReview::Unreviewed);
+        EXPECT_DOUBLE_EQ(state.closeUpBackgroundOffsetX, version >= 6 ? -5.0 : 0.0);
+        EXPECT_EQ(state.backgroundFramingRevision, version >= 7 ? 3u : 0u);
+        EXPECT_EQ(state.timelineTemplate, version >= 8 ? "recipe.json" : "");
+    }
+}
+
+TEST(ShotPipelineTest, RejectsEveryTruncationTrailingDataAndUnsupportedVersions)
+{
+    for (uint32_t version = 1; version <= 8; ++version) {
+        SCOPED_TRACE(version);
+        auto bytes = PipelineBlock(version).w.data();
+        bytes.push_back(0x42);
+        expectPipelineFailure(bytes);
+        bytes.pop_back();
+        while (!bytes.empty()) {
+            bytes.pop_back();
+            SCOPED_TRACE(bytes.size());
+            expectPipelineFailure(bytes);
+        }
+    }
+    for (const auto version : {uint8_t{0}, uint8_t{9}}) {
+        auto bytes = PipelineBlock(8).w.data();
+        bytes[0] = version;
+        expectPipelineFailure(bytes);
+    }
+}
+
+TEST(ShotPipelineTest, RejectsImpossibleCountsInvalidFlagsAndNarrowing)
+{
+    const PipelineBlock block(8);
+    for (const auto offset : {size_t{4}, block.shotCountAt, block.renderCountAt,
+                              block.reviewCountAt, block.reviewKeyAt - 4}) {
+        SCOPED_TRACE(offset);
+        auto bytes = block.w.data();
+        std::fill_n(bytes.begin() + offset, 4, 0xff);
+        expectPipelineFailure(bytes);
+    }
+    for (const auto offset : {block.flagAt, block.padAt + 4, block.reviewKeyAt}) {
+        // The high word of padFrames must not silently narrow to zero.
+        auto bytes = block.w.data();
+        bytes[offset] = 2;
+        expectPipelineFailure(bytes);
+    }
+    auto bytes = block.w.data();
+    bytes[block.renderCountAt] = 100; // within the absolute cap but cannot fit this block
+    expectPipelineFailure(bytes);
+}
+
+TEST(ShotPipelineTest, RejectsInvalidNumbersReviewAndRenderReferences)
+{
+    auto reject = [](auto corrupt) {
+        ShowPipelineState state;
+        auto& shot = state.shots["line"];
+        shot.renders.push_back({"render.mp4"});
+        corrupt(shot);
+        BinaryWriter w;
+        state.write(w);
+        expectPipelineFailure(w.data());
+    };
+    reject([](auto& s) { s.framing.scale = 0; });
+    reject([](auto& s) { s.framing.centerX = std::numeric_limits<double>::quiet_NaN(); });
+    reject([](auto& s) { s.fps = -1; });
+    reject([](auto& s) { s.renders[0].tailPadSec = std::numeric_limits<double>::infinity(); });
+    reject([](auto& s) { s.renders[0].trimIn = 1.0; s.renders[0].trimOut = 0.5; });
+    reject([](auto& s) { s.chosenRender = 1; });
+    reject([](auto& s) { s.review = static_cast<ShotReview>(255); });
+}
+
+TEST(ShotPipelineTest, SharedBudgetIncludesNestedRendersAndTextAcrossSessions)
+{
+    ShowPipelineState source;
+    source.shots["line"].renders.push_back({"take.mp4", -1, std::string(1024, 'x'), 24});
+    BinaryWriter w;
+    source.write(w);
+    ShowPipelineState first, second;
+    size_t budget = 65536;
+    BinaryReader a(w.data().data(), w.size());
+    ASSERT_TRUE(first.read(a, budget));
+    EXPECT_EQ(first, source);
+    const size_t charge = 65536 - budget;
+    EXPECT_GE(charge, sizeof(ShotSettings) + sizeof(RenderVersion) + 1024);
+    budget = charge - 1;
+    BinaryReader b(w.data().data(), w.size());
+    EXPECT_FALSE(second.read(b, budget));
+    EXPECT_FALSE(b.ok());
+    EXPECT_EQ(second, ShowPipelineState{});
+    EXPECT_EQ(budget, charge - 1);
+    ++budget;
+    BinaryReader c(w.data().data(), w.size());
+    ASSERT_TRUE(second.read(c, budget));
+    EXPECT_EQ(budget, 0u);
+    EXPECT_EQ(second, source);
+
+    BinaryReader unsupported(nullptr, 0);
+    second.read(unsupported);
+    EXPECT_FALSE(unsupported.ok());
+    EXPECT_EQ(second, source);
+}
+
 TEST(ShotPipelineTest, VersionSixBackgroundCanReceiveRevisedDefaults)
 {
     ShowPipelineState state;
@@ -1284,6 +1496,45 @@ std::filesystem::path localModelsDir(std::initializer_list<const char*> files)
 }
 
 } // namespace
+
+TEST(TranscriberEndToEnd, FailedModelSwitchAndReentryDoNotReuseFreedContext)
+{
+    const auto models = localModelsDir({"ggml-tiny.bin"});
+    if (models.empty()) GTEST_SKIP() << "whisper tiny model not found locally";
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("rt-model-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(dir / "ggml-base.bin", ec);
+            std::filesystem::remove(dir, ec);
+        }
+    } cleanup{dir};
+    std::ofstream(dir / "ggml-base.bin", std::ios::binary) << "invalid ggml";
+    Transcriber transcriber;
+    transcriber.setVadEnabled(false);
+    transcriber.setModelsDirectory(pathToUtf8(models));
+    ASSERT_TRUE(transcriber.loadModel(WhisperModelSize::Tiny));
+    ASSERT_TRUE(transcriber.isModelLoaded());
+    transcriber.setModelsDirectory(pathToUtf8(dir));
+    bool reentered = false;
+    EXPECT_FALSE(transcriber.loadModel(WhisperModelSize::Base, [&](float, const std::string&) {
+        reentered = true;
+        EXPECT_FALSE(transcriber.isModelLoaded());
+        EXPECT_FALSE(transcriber.loadModel(WhisperModelSize::Base));
+        EXPECT_EQ(transcriber.transcribe("unused.wav").status, TranscriptionStatus::Unavailable);
+    }));
+    EXPECT_TRUE(reentered);
+    EXPECT_FALSE(transcriber.isModelLoaded());
+    EXPECT_FALSE(transcriber.isLoading());
+    EXPECT_EQ(transcriber.transcribe("unused.wav").error.code, TranscriptionErrorCode::ModelUnavailable);
+    transcriber.setModelsDirectory(pathToUtf8(models));
+    ASSERT_TRUE(transcriber.loadModel(WhisperModelSize::Tiny));
+    EXPECT_TRUE(transcriber.isModelLoaded());
+    EXPECT_EQ(transcriber.currentModel(), WhisperModelSize::Tiny);
+}
 
 TEST(TranscriberEndToEnd, VoiceActivityDetectionRunsWithoutAborting)
 {

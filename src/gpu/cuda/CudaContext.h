@@ -49,12 +49,6 @@ public:
     /// Device info for the active GPU.
     [[nodiscard]] const CudaDeviceInfo& deviceInfo() const noexcept { return m_info; }
 
-    /// Raw CUDA context handle (CUcontext). Returns nullptr if unavailable.
-    [[nodiscard]] void* nativeContext() const noexcept { return m_context; }
-
-    /// Raw CUDA device (CUdevice as int).
-    [[nodiscard]] int nativeDevice() const noexcept { return m_device; }
-
     /// Push CUDA context onto current thread's context stack.
     /// Must be paired with popContext(). Safe to call from any thread.
     void pushContext();

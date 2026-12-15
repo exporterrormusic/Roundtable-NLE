@@ -80,6 +80,11 @@ struct VideoStreamInfo
     double      fps{0.0};
     double      duration{0.0};      // Seconds
     int64_t     frameCount{0};
+    /// Whole frames between stream time zero and the first picture when
+    /// the app counts source frames from that picture (pictureOrigin in
+    /// PresentationTime.h); 0 otherwise. Tools that read the file by its
+    /// own timestamps (FFmpeg) add this to reach the app's frame.
+    int64_t     originFrames{0};
     int64_t     bitrate{0};
     std::string codecName;
     std::string containerFormat;
@@ -263,9 +268,6 @@ public:
     /// The DecodedFrame is valid until the next call to decodeNext() or seek().
     bool decodeNext(DecodedFrame& outFrame);
 
-    /// Decode and return a frame at a specific time. Convenience method.
-    bool decodeAt(double timeSeconds, DecodedFrame& outFrame);
-
     /// Is hardware (NVDEC) acceleration active?
     [[nodiscard]] bool isHardwareAccelerated() const noexcept;
 
@@ -317,7 +319,6 @@ private:
     // overwrite/delete while the decoder is cached. Premiere-style
     // hot-swap requires the lock be cooperative, not exclusive.
     AVIOContext*         m_avioCtx{nullptr};
-    void*                m_avioBuf{nullptr};   // av_malloc'd, owned by m_avioCtx after init
     void*                m_avioFile{nullptr};  // FILE* opened in shared mode
     void*                m_avioMemory{nullptr}; // MemoryAvioSource for stills; no live file handle
     AVFrame*             m_frame{nullptr};
@@ -333,7 +334,6 @@ private:
     bool                 m_hasHeldPacket{false};
     AVPacket*            m_packet{nullptr};
     AVBufferRef*         m_hwDeviceCtx{nullptr};
-    int                  m_hwPixFmt{-1};         // AV_PIX_FMT_CUDA or AV_PIX_FMT_D3D11
 
     VideoStreamInfo      m_info;
     bool                 m_isOpen{false};

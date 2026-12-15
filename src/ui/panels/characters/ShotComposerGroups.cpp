@@ -87,38 +87,4 @@ void ShotComposer::ungroupSelectedGroup()
     emit shotChanged();
 }
 
-void ShotComposer::addEmptyGroup()
-{
-    pushUndoState();
-    LayerGroupInfo grp;
-    grp.name = "Group";
-    grp.expanded = true;
-    // Empty group sits at the end of the layer list with no children.
-    // We use firstChild = -1 to indicate it's an empty group folder.
-    grp.firstChild = -1;
-    grp.lastChild  = -1;
-
-    // Make name unique
-    int suffix = 2;
-    for (;;) {
-        bool conflict = false;
-        for (const auto& g : m_layerGroups) {
-            if (g.name == grp.name) { conflict = true; break; }
-        }
-        if (!conflict) break;
-        grp.name = QString("Group %1").arg(suffix++).toStdString();
-    }
-
-    m_layerGroups.push_back(grp);
-
-    // Select the last item in the layer list (or the group if empty shot)
-    int selectIdx = m_currentShot.layerCount() > 0 ? m_currentShot.layerCount() - 1 : 0;
-    if (selectIdx >= 0) {
-        m_selectedLayer = selectIdx;
-        refreshLayerList();
-        m_layerList->setCurrentRow(m_selectedLayer);
-    }
-    emit shotChanged();
-}
-
 } // namespace rt

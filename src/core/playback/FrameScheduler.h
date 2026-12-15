@@ -99,11 +99,6 @@ public:
         const Request& req,
         std::shared_ptr<CachedFrame> cachedFrame = nullptr);
 
-    /// Called by the consumer after a request() returned nullptr to signal
-    /// that this frame is the MOST important one right now.  If it's already
-    /// queued, it gets promoted to the front.
-    void prioritize(MediaHandle handle, int64_t frameNumber, ResolutionTier tier);
-
     /// Notify the scheduler of the current playhead position so it can
     /// bound lookahead and trim stale work.
     void setPlayhead(int64_t tick);
@@ -129,21 +124,10 @@ public:
                         ResolutionTier tier,
                         std::shared_ptr<CachedFrame> frame);
 
-    /// Called by a decode worker when a frame decode FAILED.
-    /// Removes the work item without caching anything.
-    void onFrameFailed(MediaHandle handle, int64_t frameNumber,
-                       ResolutionTier tier);
-
-    /// Notify workers that new work is available (wake from dequeue wait).
-    void notifyWorkers() { m_workerCv.notify_all(); }
-
     // ── Configuration ───────────────────────────────────────────────────
 
     void setMaxLookahead(int maxFrames) { m_maxLookahead = std::max(1, maxFrames); }
     [[nodiscard]] int maxLookahead() const { return m_maxLookahead; }
-
-    void setMaxWorkers(int count) { m_maxWorkers = std::max(1, count); }
-    [[nodiscard]] int maxWorkers() const { return m_maxWorkers; }
 
     // ── Lookahead query ──────────────────────────────────────────────
 
@@ -155,7 +139,6 @@ public:
     // ── Stats ───────────────────────────────────────────────────────────
 
     [[nodiscard]] Stats stats() const;
-    void resetStats();
 
 private:
     /// Internal work queue entry.
@@ -174,9 +157,6 @@ private:
 
     /// Max frames to decode ahead of playhead.
     int m_maxLookahead{8};
-
-    /// Max concurrent decode workers.
-    int m_maxWorkers{2};
 
     // ── Work queue ──────────────────────────────────────────────────────
     mutable std::mutex              m_mtx;

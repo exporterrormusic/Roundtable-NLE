@@ -47,7 +47,7 @@
  *
  * The panel's own files: AudioSync.cpp (construction, script load, import,
  * starting transcription), AudioSyncHandlers (buttons, transcription
- * results), AudioSyncData / AudioSyncAlign / AudioSyncResegmentAndManual
+ * results), AudioSyncData / AudioSyncResegmentAndManual
  * (the panel side of the sync algorithms, manual match), AudioSyncSession
  * (script sessions: session() is the open script's ScriptSession, or the
  * scratch session before any script), AudioSyncPersistence (project blob,
@@ -194,24 +194,9 @@ public:
     /// Run auto-sync (match transcribed segments to script lines).
     void runAutoSync();
 
-    /// Word-level forced alignment of transcript words to the script (see
-    /// AudioSyncAlign.cpp).  Rebuilds session().clips so each clip spans exactly one
-    /// script line's words.  Returns true when it handled the segmentation
-    /// (word timestamps present + at least one file aligned), false to fall
-    /// back to the heuristic merge/resegment/match path in runAutoSync().
-    bool alignClipsToScript();
-
-    /// Shot-table scripts: one tentative clip per TAKE of each line (a line
-    /// read several times yields several candidate clips for the user to pick
-    /// from). Confirmed clips are kept. Called by alignClipsToScript().
-    bool alignShotTakes();
-
     /// Save/restore state for project persistence.
     void saveProjectState(const QString& projectName);
     void restoreProjectState(const QString& projectName);
-
-    /// Restore audio paths from QSettings (supplemental).
-    void restoreAudioPaths(const QString& projectName);
 
     /// Switch documents without discarding the previous project's live edits.
     void bindAudioSessions(std::shared_ptr<AudioSessionStore> store);
@@ -392,12 +377,9 @@ public:
     /// Reset all state for a new/opened project.
     void resetForNewProject();
 
-    [[nodiscard]] QListWidget* clipListWidget() const { return m_clipList; }
     [[nodiscard]] QListWidget* scriptListWidget() const { return m_leftScriptList; }
     [[nodiscard]] QPushButton* transcribeButton() const { return m_transcribeBtn; }
     [[nodiscard]] QComboBox* transcriptionModelCombo() const { return m_modelCombo; }
-    [[nodiscard]] QPushButton* autoSyncButton() const { return m_autoSyncBtn; }
-    [[nodiscard]] QPushButton* exportButton() const { return m_exportBtn; }
     [[nodiscard]] QPushButton* voiceGenerationButton() const { return m_voiceRailBtn; }
     [[nodiscard]] int audioSidePanelMode() const noexcept { return m_audioSidePanelMode; }
     [[nodiscard]] QProgressBar* progressBar() const { return m_progressBar; }
@@ -428,7 +410,6 @@ private slots:
     void onReExportClicked();
     void onTranscriptionProgress(float percent, const QString& status);
     void onClipSelectionChanged();
-    void onScriptFilterChanged(int index);
 
 private:
     void setupUi();
@@ -438,8 +419,6 @@ private:
     void populateScriptList();   // delegates to populateLeftList + populateCards
     void populateClipList();     // delegates to populateCards (compat)
     void runAutoSyncImpl();      // algorithm body; public runAutoSync adds undo history
-    void createClipsFromTranscription();
-    void createClipsFromAllTranscriptions();
     void resegmentByScript();          // script-guided re-segmentation (#2)
     void startSingleFileTranscription(size_t index);
     void beginTranscriptionRun(std::vector<size_t> indices);
@@ -462,12 +441,10 @@ private:
     [[nodiscard]] bool isCrisperWhisperSelected() const;
     void selectDefaultWhisperModel();
     void fetchScriptFromUrl(const QString& url);
-    void loadScriptHistory();
     void addToScriptHistory(const QString& url);
     void deleteScriptHistoryEntry(int index);
     void renameScriptHistoryEntry(int index);
-    void populateScriptFilter();       // updates character tabs
-    void populateCharacterTabs();      // rebuild tabs from script
+    void populateCharacterTabs();      // rebuild the MATCH character filter list
     void clearTranscriptionForFile(size_t fileIndex);
     void clearAllTranscriptions();
     void setupScriptPage();
@@ -482,8 +459,6 @@ private:
                                      std::unique_ptr<Script> newScript,
                                      const std::string& rawContent);
     void closeInterClipGaps();
-    void downloadWhisperModel(const std::string& modelName, std::function<void(bool)> onComplete);
-    void toggleSetupPanel();           // disclosure expand/collapse (legacy)
     void updateSmartBar();             // refresh smart bar label/actions
     void showAudioSidePanel(int mode);  // 0=Script, 1=Import, 2=Transcribe, 3=Match, 4=Settings, 5=TTS
     void hideAudioSidePanel();
@@ -563,8 +538,6 @@ private:
     void setHighlightedCard(QWidget* card);
     void splitClip(size_t clipIdx);
     void mergeClipWithNext(size_t clipIdx);
-    void updateSelectedClipHighlight();
-    void updateTransportBar();
     QColor characterColor(const std::string& character) const;
 
     /// Walk up from a child widget to find which clip-list row it belongs to.
@@ -622,7 +595,7 @@ private:
     // TTS drafts): buffers, sync-clock detach. What plays and the widgets
     // that follow it stay here.
     AudioSyncPlayer m_player;
-    bool loadPreviewAudio(const std::string& key, const AudioSampleData& data, double rangeStart, double rangeEnd,
+    bool loadPreviewAudio(const std::string& key, const AudioSampleData& audio, double rangeStart, double rangeEnd,
                           double dataStart = 0.0);
 
     // Playback state
@@ -726,17 +699,9 @@ private:
     QLabel*       m_statusLabel{nullptr};
 
     // Smart Bar (top) — kept for updateSmartBar compat
-    QWidget*      m_smartBar{nullptr};
     QLabel*       m_smartBarIcon{nullptr};
     QLabel*       m_smartBarLabel{nullptr};
-    QPushButton*  m_disclosureBtn{nullptr};
-    QPushButton*  m_smartAutoSyncBtn{nullptr};
-    QPushButton*  m_smartImportBtn{nullptr};
-    QPushButton*  m_smartConfirmAllBtn{nullptr};
     bool          m_setupExpanded{false};
-
-    // Setup Panel (collapsible, below smart bar)
-    QWidget*      m_setupPanel{nullptr};
 
     std::shared_ptr<AudioSessionStore> m_sessions = std::make_shared<AudioSessionStore>();
     uint64_t m_generation{1};
@@ -779,7 +744,6 @@ private:
     QSplitter*    m_splitter{nullptr};
 
     // Left pane (character tabs + script lines + orphans)
-    QTabBar*      m_charTabBar{nullptr};  // hidden legacy, kept for compat
     QListWidget*  m_leftScriptList{nullptr};
     QLabel*       m_leftOrphanLabel{nullptr};
     QListWidget*  m_leftOrphanList{nullptr};
@@ -861,35 +825,12 @@ private:
     int      m_preTrimMatchState{0};
     size_t   m_trimDebounceClipIdx{0};
 
-    // Hidden clip list (kept for compat with clipRowForWidget)
-    QListWidget*  m_clipList{nullptr};
-
     // Workflow control (in smart bar / setup)
-    QPushButton*  m_autoSyncBtn{nullptr};
     QCheckBox*    m_retakesCheck{nullptr};
     QLabel*       m_syncStatus{nullptr};
 
     // Bottom bar
-    QPushButton*  m_exportBtn{nullptr};
     QPushButton*  m_confirmBtn{nullptr};      // Clear Matches
-    QPushButton*  m_confirmAllBtn{nullptr};    // Batch Confirm
-
-    // Transport bar
-    QPushButton*  m_transportPlayBtn{nullptr};
-    QPushButton*  m_transportStopBtn{nullptr};
-    QLabel*       m_transportTimeLabel{nullptr};
-    QLabel*       m_transportClipLabel{nullptr};
-
-    // Legacy — kept for updateWorkflowState compat
-    QLineEdit*    m_audioPathEdit{nullptr};
-    QGroupBox*    m_scriptGroup{nullptr};
-    QGroupBox*    m_audioGroup{nullptr};
-    QGroupBox*    m_transcribeGroup{nullptr};
-    QGroupBox*    m_syncGroup{nullptr};
-    QGroupBox*    m_reviewGroup{nullptr};
-    QLabel*       m_clipCountLabel{nullptr};
-    QListWidget*  m_scriptList{nullptr};
-    QComboBox*    m_scriptFilterCombo{nullptr};
 
     // Snapshotted when Auto-Sync is clicked; confirmed clip bounds are never
     // rebuilt, so changing these only affects the next unconfirmed sync pass.

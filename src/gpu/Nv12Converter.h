@@ -141,26 +141,6 @@ public:
                                     uint32_t dstW, uint32_t dstH,
                                     std::vector<Texture::StagingCleanup>& stagingOut);
 
-    /// Convert NV12 data from a Vulkan buffer (GPU→GPU, no CPU staging).
-    /// Used for CUDA-Vulkan interop: NVDEC writes NV12 to a shared VkBuffer,
-    /// then this method copies to Y/UV textures and dispatches the compute
-    /// shader — all in GPU memory, zero PCIe transfers.
-    ///
-    /// @param cmd          External command buffer (recording state).
-    /// @param nv12Buffer   VkBuffer containing NV12 data.
-    /// @param width        Frame width in pixels.
-    /// @param height       Frame height in pixels.
-    /// @param yOffset      Byte offset of Y plane in the buffer.
-    /// @param yRowPitch    Row pitch of Y plane in bytes (0 = tightly packed = width).
-    /// @param uvOffset     Byte offset of UV plane in the buffer.
-    /// @param uvRowPitch   Row pitch of UV plane in bytes (0 = tightly packed = width).
-    /// @return true on success.
-    bool convertFromVkBuffer(VkCommandBuffer cmd,
-                             VkBuffer nv12Buffer,
-                             uint32_t width, uint32_t height,
-                             VkDeviceSize yOffset  = 0, uint32_t yRowPitch  = 0,
-                             VkDeviceSize uvOffset = 0, uint32_t uvRowPitch = 0);
-
     /// Record (only) NV12 → BGRA with integrated downscale, reading the
     /// NV12 source planes from a Vulkan buffer (zero-copy from CUDA via
     /// CudaVulkanInterop) into the converter's internal Y/UV textures,
@@ -324,15 +304,6 @@ public:
                                           uint32_t srcW, uint32_t srcH,
                                           uint32_t dstW, uint32_t dstH,
                                           std::vector<uint8_t>& outPixels);
-
-    /// Public accessor on the converter's internal API mutex (the one that
-    /// convertAndReadback* lock).  Required by external callers (e.g. the
-    /// GPU-resident prefetch path, UPGRADE_PLAN Phase 4) that want to
-    /// record into a caller-provided command buffer alongside downstream
-    /// commands and submit once — the lock protects the shared internal
-    /// textures (m_yTexture/m_uvTexture/m_uTexture/m_vTexture/
-    /// m_outputTexture) and the descriptor sets from concurrent recorders.
-    [[nodiscard]] std::mutex& apiMutex() const noexcept { return m_apiMutex; }
 
 private:
     bool createTextures();

@@ -31,7 +31,6 @@ public:
 
     /// Set the active channel (determines display color and which curve is edited).
     void setActiveChannel(Channel ch);
-    [[nodiscard]] Channel activeChannel() const noexcept { return m_activeChannel; }
 
     /// Get the 256-entry LUT for a channel (output values 0–1).
     [[nodiscard]] std::array<float, 256> lut(Channel ch) const;

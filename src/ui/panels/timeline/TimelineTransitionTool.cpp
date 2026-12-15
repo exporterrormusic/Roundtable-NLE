@@ -196,8 +196,7 @@ void TimelineTransitionTool::dragHandle(QPointF pos)
     // (dragEdge reuses this macro; the panel closes it).
     if (m_panel.m_commandStack && !m_panel.m_commandStack->isMacroActive())
         m_panel.m_commandStack->beginMacro("Add Transition");
-    m_panel.executeCommand(std::make_unique<AddTransitionCommand>(
-        track, idx, idx, trans));
+    m_panel.executeCommand(std::make_unique<AddTransitionCommand>(track, trans));
 
     size_t transIdx = SIZE_MAX;
     for (size_t i = 0; i < track->transitionCount(); ++i) {

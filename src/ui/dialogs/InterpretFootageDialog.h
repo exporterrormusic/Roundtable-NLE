@@ -30,7 +30,6 @@ private:
     QDoubleSpinBox* m_fpsSpin{nullptr};
     QComboBox*      m_alphaCombo{nullptr};
     QComboBox*      m_parCombo{nullptr};
-    double          m_nativeFps{0.0};
 };
 
 } // namespace rt

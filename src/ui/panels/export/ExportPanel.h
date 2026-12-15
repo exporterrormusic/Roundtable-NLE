@@ -68,7 +68,6 @@ namespace rt {
 
 class Project;
 class Timeline;
-class Compositor;
 class ExportMiniTimeline;
 class ExportRenderExecutor;
 class ExportRenderSession;
@@ -99,9 +98,8 @@ public:
 
     // ── Configuration ───────────────────────────────────────────────────
 
-    /// Set the timeline and compositor used for rendering.
+    /// Set the timeline used for rendering.
     void setTimeline(Timeline* timeline);
-    void setCompositor(Compositor* compositor);
     void setProject(Project* project);
 
     /// Build and return the current export job config from UI state.
@@ -185,17 +183,12 @@ public:
     [[nodiscard]] QSpinBox*    widthSpin()      const { return m_widthSpin; }
     [[nodiscard]] QSpinBox*    heightSpin()     const { return m_heightSpin; }
     [[nodiscard]] QComboBox*   fpsCombo()       const { return m_fpsCombo; }
-    [[nodiscard]] QComboBox*   codecCombo()     const { return m_codecCombo; }
-    [[nodiscard]] QComboBox*   accelCombo()     const { return m_accelCombo; }
 
     /// True when the user requested an alpha export AND the current target
     /// supports it (the checkbox is only enabled for alpha-capable targets).
     /// The Export Panel preview callback reads this to put the compositor in
     /// straight-alpha mode for the export.
     [[nodiscard]] bool exportAlphaRequested() const;
-    [[nodiscard]] QSlider*     crfSlider()      const { return m_crfSlider; }
-    [[nodiscard]] QLabel*      crfLabel()       const { return m_crfLabel; }
-    [[nodiscard]] QComboBox*   containerCombo() const { return m_containerCombo; }
     [[nodiscard]] QLineEdit*   outputPath()     const { return m_outputPath; }
     [[nodiscard]] QPushButton* startButton()    const { return m_startButton; }
     [[nodiscard]] QPushButton* cancelButton()   const { return m_cancelButton; }
@@ -213,9 +206,6 @@ signals:
 
     /// Emitted when a job completes or fails.
     void exportFinished(uint32_t jobId, bool success, const QString& message);
-
-    /// Emitted when the user presses Escape in the Export panel.
-    void navigateBack();
 
     /// Emitted when the in-panel preview play/pause state changes.
     /// MainWindow uses this to suspend the Program Monitor's playback
@@ -438,7 +428,6 @@ private:
     // Backend
     Project*      m_project{nullptr};
     Timeline*     m_timeline{nullptr};
-    Compositor*   m_compositor{nullptr};
     PlaybackController* m_playbackController{nullptr};
     AudioEngine*  m_audioEngine{nullptr};
     CommandStack* m_commandStack{nullptr};

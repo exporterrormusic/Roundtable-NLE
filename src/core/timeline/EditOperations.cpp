@@ -274,10 +274,7 @@ std::unique_ptr<Command> EditOperations::moveClipToTrack(
         if (t.rightClipId == clipId) {
             t.editPointTick = newTimelineIn;
         }
-        // clipIndexA / clipIndexB are unused by AddTransitionCommand (the
-        // Transition struct already carries the clip IDs).
-        compound->addCommand(std::make_unique<AddTransitionCommand>(
-            dstTrack, 0, 0, t));
+        compound->addCommand(std::make_unique<AddTransitionCommand>(dstTrack, t));
     }
 
     return compound;
@@ -968,7 +965,7 @@ std::unique_ptr<Command> EditOperations::paste(
         t.rightClipId  = newRight;
         t.editPointTick = playhead + te.relEditPoint;
 
-        auto addTrans = std::make_unique<AddTransitionCommand>(track, 0, 0, t);
+        auto addTrans = std::make_unique<AddTransitionCommand>(track, t);
         addTrans->execute();
         compound->addExecuted(std::move(addTrans));
     }
@@ -1141,8 +1138,6 @@ std::unique_ptr<Command> EditOperations::pasteTransitionAtEdge(
     pasted.leftClipId = 0;
     pasted.rightClipId = 0;
 
-    size_t leftIndex = clipIndex;
-    size_t rightIndex = clipIndex;
     if (edge == ClipEdge::Head) {
         pasted.rightClipId = targetClip->id();
         pasted.editPointTick = targetClip->timelineIn();
@@ -1151,7 +1146,6 @@ std::unique_ptr<Command> EditOperations::pasteTransitionAtEdge(
             if (candidate && candidate->id() != targetClip->id()
                 && candidate->timelineOut() == pasted.editPointTick) {
                 pasted.leftClipId = candidate->id();
-                leftIndex = i;
                 break;
             }
         }
@@ -1163,7 +1157,6 @@ std::unique_ptr<Command> EditOperations::pasteTransitionAtEdge(
             if (candidate && candidate->id() != targetClip->id()
                 && candidate->timelineIn() == pasted.editPointTick) {
                 pasted.rightClipId = candidate->id();
-                rightIndex = i;
                 break;
             }
         }
@@ -1171,8 +1164,7 @@ std::unique_ptr<Command> EditOperations::pasteTransitionAtEdge(
 
     if (!fitTransitionToAvailableDuration(*track, pasted)) return nullptr;
 
-    return std::make_unique<AddTransitionCommand>(
-        track, leftIndex, rightIndex, pasted);
+    return std::make_unique<AddTransitionCommand>(track, pasted);
 }
 
 std::unique_ptr<Command> EditOperations::pasteInsert(
@@ -1350,8 +1342,7 @@ std::unique_ptr<Command> EditOperations::pasteInsert(
         t.rightClipId   = newRight;
         t.editPointTick = playhead + te.relEditPoint;
 
-        compound->addCommand(
-            std::make_unique<AddTransitionCommand>(track, 0, 0, t));
+        compound->addCommand(std::make_unique<AddTransitionCommand>(track, t));
     }
 
     if (compound->size() == 0) return nullptr;
@@ -1434,8 +1425,8 @@ std::unique_ptr<Command> EditOperations::duplicateSelection(
             t.rightClipId   = newRight;
             t.editPointTick = trans->editPointTick + kDuplicateOffset;
 
-            compound->addCommand(std::make_unique<AddTransitionCommand>(
-                destTrack, 0, 0, t));
+            compound->addCommand(
+                std::make_unique<AddTransitionCommand>(destTrack, t));
         }
     }
 
@@ -1593,31 +1584,6 @@ const Clip* EditOperations::clipAtTime(const Track& track, int64_t tick)
             return clip;
     }
     return nullptr;
-}
-
-EditOperations::EditPoint EditOperations::findEditPoint(const Track& track, int64_t nearTime)
-{
-    EditPoint result;
-    int64_t bestDist = std::numeric_limits<int64_t>::max();
-
-    for (size_t ci = 0; ci + 1 < track.clipCount(); ++ci)
-    {
-        const Clip* left  = track.clip(ci);
-        const Clip* right = track.clip(ci + 1);
-
-        int64_t editTime = left->timelineOut();
-        int64_t dist = std::abs(editTime - nearTime);
-
-        if (dist < bestDist)
-        {
-            bestDist = dist;
-            result.leftClip  = left;
-            result.rightClip = right;
-            result.editTime  = editTime;
-        }
-    }
-
-    return result;
 }
 
 EditOperations::MatchFrameResult EditOperations::matchFrame(

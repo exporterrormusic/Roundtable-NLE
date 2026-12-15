@@ -1,19 +1,19 @@
 /*
- * test_golden_frames.cpp — whole-timeline pixel regression harness.
+ * test_golden_frames.cpp ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â whole-timeline pixel regression harness.
  *
  * Builds synthetic projects in code, renders chosen frames through the real
  * compositor and checks them three ways:
- *   1. frame identity — every source video frame carries its index as a
+ *   1. frame identity ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â every source video frame carries its index as a
  *      stripe barcode, read back from the composited output (exact on any
  *      machine: catches clip-start jitter, cadence, trim and cut mistakes);
- *   2. preview == export — each frame is rendered by a preview compositor
+ *   2. preview == export ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â each frame is rendered by a preview compositor
  *      (the paused Program Monitor's request) and by an ExportRenderSession
  *      from the same published snapshot, and must be byte-identical;
- *   3. golden images — small reference PNGs in tests/golden, compared with
+ *   3. golden images ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â small reference PNGs in tests/golden, compared with
  *      a tolerance. These are per machine: after a GPU/driver change, or to
  *      accept an intended visual change, re-run with ROUNDTABLE_GOLDEN_UPDATE=1
  *      and review the changed PNGs before committing them.
- * Composited cases also save → load the project and must render identically.
+ * Composited cases also save ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ load the project and must render identically.
  *
  * Failures write actual/expected/diff PNGs to ROUNDTABLE_GOLDEN_FAILURE_DIR.
  * Needs a Vulkan device; skips without one.
@@ -21,12 +21,17 @@
 
 #include <gtest/gtest.h>
 
+#include <volk.h>
+
 #include "CompositeService.h"
+#include "ScopedSpineTestLoader.h"
 #include "Constants.h"
 #include "GpuContext.h"
 #include "cache/FrameCache.h"
 #include "decode/VideoDecoder.h"
+#include "effects/Echo.h"
 #include "effects/Effect.h"
+#include "effects/ColorGrading.h"
 #include "panels/export/ExportRenderSession.h"
 #include "playback/EngineContracts.h"
 #include "playback/MediaPool.h"
@@ -85,9 +90,9 @@ constexpr int      kBits = 8, kBandH = 48, kGop = 45, kVideoFrames = 240;
 int64_t seconds(double s) { return static_cast<int64_t>(std::llround(s * kTicksPerSecond)); }
 int64_t frames(int64_t n) { return n * kFrameTicks; }
 
-// ─── Fixtures ────────────────────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Fixtures ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
-/// 256×144 MPEG-4 (GOP 45, 2 B-frames): frame i carries i as 8 stripes in
+/// 256ÃƒÆ’Ã¢â‚¬â€144 MPEG-4 (GOP 45, 2 B-frames): frame i carries i as 8 stripes in
 /// the top band, with a gradient below that moves with i.
 bool writeIndexedVideo(const std::string& path, int fps)
 {
@@ -184,7 +189,7 @@ QImage checker()
     return image;
 }
 
-// ─── Frame helpers ───────────────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Frame helpers ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 const uint8_t* pixelAt(const CachedFrame& f, uint32_t x, uint32_t y)
 {
@@ -231,12 +236,12 @@ QImage toImage(const CachedFrame& f)
                   QImage::Format_ARGB32).copy();
 }
 
-// ─── Render harness (GPU, pool, both compositors) ────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Render harness (GPU, pool, both compositors) ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 struct Harness
 {
     fs::path dir;
-    std::map<int, std::string> videos;           // fps → indexed video
+    std::map<int, std::string> videos;           // fps ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ indexed video
     std::string bars, checker;
     std::shared_ptr<FrameCache> cache;
     std::unique_ptr<MediaPool> pool;
@@ -387,7 +392,7 @@ std::shared_ptr<CachedFrame> renderPreview(Scene& scene, int64_t tick, std::stri
     request.caller = "test_golden_frames";
     // Still requests never block on decode: a miss shows a nearby cached
     // frame (marked provisional) while the exact one decodes, and the monitor
-    // keeps re-rendering the tick — so does this.
+    // keeps re-rendering the tick ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â so does this.
     RenderResult result;
     for (int attempt = 0; attempt < 400; ++attempt) {
         result = h.preview->renderFrame(request);
@@ -462,7 +467,7 @@ std::shared_ptr<CachedFrame> renderBoth(Scene& scene, int64_t tick)
     return exported;
 }
 
-/// Save → load → render: must match the original export render exactly.
+/// Save ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ load ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ render: must match the original export render exactly.
 /// Export the same tick as NV12 (an 8-bit 4:2:0 encoder's format): the GPU
 /// conversion of the composite must equal the CPU encoder's conversion of the
 /// BGRA export frame within one code value (test_rgb_to_nv12 pins the
@@ -518,7 +523,7 @@ void expectRoundTrip(Scene& scene, int64_t tick, const CachedFrame& original)
         << "the saved and reloaded project renders differently at tick " << tick;
 }
 
-// ─── Golden images ───────────────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Golden images ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 bool updateGoldens()
 {
@@ -539,7 +544,7 @@ void expectGolden(const CachedFrame& frame, const std::string& name)
     QImage expected(QString::fromStdWString(golden.wstring()));
     if (expected.isNull()) {
         ADD_FAILURE() << "no golden image " << golden.string()
-                      << " — run with ROUNDTABLE_GOLDEN_UPDATE=1 and review it";
+                      << " ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â run with ROUNDTABLE_GOLDEN_UPDATE=1 and review it";
         return;
     }
     expected = expected.convertToFormat(QImage::Format_ARGB32);
@@ -580,7 +585,7 @@ void expectGolden(const CachedFrame& frame, const std::string& name)
                   << (out / name).string() << "_{actual,expected,diff}.png";
 }
 
-// ─── Scene builders ──────────────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Scene builders ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 VideoClip* addIndexedVideo(Track& track, int fps, int64_t timelineIn,
                            int64_t duration, int64_t sourceInFrames = 0,
@@ -663,7 +668,7 @@ void driveParams(Effect& effect)
 
 } // namespace
 
-// ─── A. Frame identity ───────────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ A. Frame identity ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 TEST(GoldenFrames, PlainClipShowsEverySourceFrameInOrder)
 {
@@ -806,7 +811,7 @@ TEST(GoldenFrames, StandInPreviewFramesAreMarkedProvisional)
     std::cout << "[golden] stand-in answers in a 90-frame step: " << standIns << std::endl;
 }
 
-// ─── B. Transitions ──────────────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ B. Transitions ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 namespace {
 
@@ -876,6 +881,334 @@ TEST(GoldenFrames, TransitionsAtStartMiddleAndEnd)
     }
 }
 
+// A dissolve from a clip to the same clip with a mask: outside the mask the
+// picture must fade away over the whole transition, not cut at its end.
+TEST(GoldenFrames, DissolveToTheSameClipWithAMask)
+{
+    REQUIRE_GPU();
+    OpacityMask ellipse;
+    ellipse.shape = MaskShape::Ellipse;
+    ellipse.base.width = 0.4f;
+    ellipse.base.height = 0.4f;
+    auto regionLuma = [](const CachedFrame& f, uint32_t x0, uint32_t y0) {
+        double sum = 0.0;
+        for (uint32_t y = y0; y < y0 + 16; ++y)
+            for (uint32_t x = x0; x < x0 + 16; ++x) {
+                const uint8_t* p = pixelAt(f, x, y);
+                sum += 0.114 * p[0] + 0.587 * p[1] + 0.299 * p[2];
+            }
+        return sum / 256.0;
+    };
+    const uint32_t cx = kW / 2 - 8, cy = kH / 2 - 8;
+
+    for (const bool maskIncoming : {true, false}) {
+        SCOPED_TRACE(maskIncoming ? "masked clip comes in" : "masked clip goes out");
+        Scene scene;
+        auto* v1 = scene.seq().addVideoTrack("V1");
+        auto* left = addImage(*v1, g_harness->bars, 0, seconds(2));
+        auto* right = addImage(*v1, g_harness->bars, seconds(2), seconds(2));
+        (maskIncoming ? right : left)->addMask(ellipse);
+        Transition t;
+        t.type = TransitionType::CrossDissolve;
+        t.duration = seconds(1);
+        t.leftClipId = left->id();
+        t.rightClipId = right->id();
+        t.editPointTick = seconds(2);
+        v1->addTransition(t);
+
+        const int64_t start = seconds(1.5);
+        auto open = renderBoth(scene, maskIncoming ? start - kFrameTicks : seconds(2.5));
+        ASSERT_TRUE(open);
+        const double cornerOpen = regionLuma(*open, 4, 4);
+        const double centreOpen = regionLuma(*open, cx, cy);
+        ASSERT_GT(cornerOpen, 40.0);
+
+        for (int i = 0; i < 30; i += 5) {
+            SCOPED_TRACE("transition frame " + std::to_string(i));
+            auto frame = renderBoth(scene, start + frames(i));
+            ASSERT_TRUE(frame);
+            const double p = i / 30.0;
+            const double visible = maskIncoming ? 1.0 - p : p;
+            EXPECT_NEAR(regionLuma(*frame, 4, 4), cornerOpen * visible, 3.0);
+            EXPECT_NEAR(regionLuma(*frame, cx, cy), centreOpen, 2.0);
+        }
+    }
+}
+
+namespace {
+
+/// A half-size clip crossing the frame, with four echoes behind it.
+void addEchoTrail(Clip& clip, EchoOperator op, float decay)
+{
+    clip.scaleX().setDefaultValue(0.5f);
+    clip.scaleY().setDefaultValue(0.5f);
+    clip.positionX().addKeyframe(0, -400.0f);
+    clip.positionX().addKeyframe(seconds(2), 400.0f);
+    auto echo = createEffect(EffectType::Echo);
+    echo->param(0).track.setDefaultValue(-0.1f);
+    echo->param(1).track.setDefaultValue(4.0f);
+    echo->param(2).track.setDefaultValue(1.0f);
+    echo->param(3).track.setDefaultValue(decay);
+    echo->param(4).track.setDefaultValue(static_cast<float>(op));
+    clip.effects().addEffect(std::move(echo));
+}
+
+} // namespace
+
+// A clip must look the same inside a transition as outside it: no jump on the
+// first or last frame in opacity, blend mode, mask, crop or motion blur.
+TEST(GoldenFrames, TransitionsKeepEachClipsOwnLook)
+{
+    REQUIRE_GPU();
+    using Setup = std::function<void(Clip&, bool isLeft)>;
+    const std::pair<const char*, Setup> looks[] = {
+        {"opacity", [](Clip& c, bool isLeft) {
+             c.opacity().setDefaultValue(isLeft ? 0.5f : 0.3f); }},
+        {"same blend mode", [](Clip& c, bool) { c.setBlendMode(1); }},
+        {"different blend modes", [](Clip& c, bool isLeft) {
+             c.setBlendMode(isLeft ? 1 : 2); }},
+        {"blend mode into normal", [](Clip& c, bool isLeft) {
+             if (isLeft) c.setBlendMode(7); }},
+        {"normal into half-strength blend mode", [](Clip& c, bool isLeft) {
+             if (!isLeft) { c.setBlendMode(4); c.opacity().setDefaultValue(0.5f); } }},
+        {"mask and crop", [](Clip& c, bool isLeft) {
+             if (isLeft) { c.setCrop(10.0f, 20.0f, 5.0f, 15.0f); return; }
+             OpacityMask ellipse;
+             ellipse.shape = MaskShape::Ellipse;
+             ellipse.base.width = 0.6f;
+             ellipse.base.height = 0.6f;
+             c.addMask(ellipse); }},
+        {"motion blur", [](Clip& c, bool isLeft) {
+             c.shutterAngle().setDefaultValue(360.0f);
+             c.positionX().addKeyframe(0, isLeft ? -400.0f : 400.0f);
+             c.positionX().addKeyframe(seconds(2), isLeft ? 400.0f : -400.0f); }},
+        {"echo on both", [](Clip& c, bool isLeft) {
+             addEchoTrail(c, isLeft ? EchoOperator::Add : EchoOperator::Screen, 0.5f); }},
+        {"see-through echo into a plain clip", [](Clip& c, bool isLeft) {
+             if (!isLeft) return;
+             c.opacity().setDefaultValue(0.6f);
+             addEchoTrail(c, EchoOperator::CompositeInBack, 0.7f); }},
+        {"plain clip into an echo with a blend mode", [](Clip& c, bool isLeft) {
+             if (isLeft) return;
+             c.setBlendMode(1);
+             addEchoTrail(c, EchoOperator::Maximum, 1.0f); }},
+    };
+    const TransitionType types[] = {
+        TransitionType::CrossDissolve, TransitionType::FilmDissolve,
+        TransitionType::AdditiveDissolve, TransitionType::DipToBlack,
+        TransitionType::DipToWhite, TransitionType::PushLeft,
+        TransitionType::Zoom};
+    const int64_t start = seconds(1.5), mid = seconds(2), last = seconds(2.5) - 1;
+
+    auto maxDiff = [](const CachedFrame& got, auto&& expected) {
+        double worst = 0.0;
+        for (uint32_t y = 0; y < got.height; ++y)
+            for (uint32_t x = 0; x < got.width; ++x)
+                for (int c = 0; c < 3; ++c)
+                    worst = std::max(worst, std::abs(
+                        pixelAt(got, x, y)[c] - expected(x, y, c)));
+        return worst;
+    };
+
+    for (const auto& [name, setup] : looks) {
+        SCOPED_TRACE(name);
+        // Each clip alone over the background, without a transition.
+        auto alone = [&](bool isLeft, int64_t tick) {
+            Scene scene;
+            const auto tracks = scene.videoTracks(2);
+            addImage(*tracks[0], g_harness->checker, 0, seconds(4));
+            // Long enough to still be on screen at the edit point; the clip
+            // keeps its own start, so its keyframes land at the same time.
+            auto* clip = isLeft
+                ? addImage(*tracks[1], g_harness->bars, 0, seconds(4))
+                : addImage(*tracks[1], g_harness->bars, seconds(2), seconds(2));
+            setup(*clip, isLeft);
+            return renderBoth(scene, tick);
+        };
+        auto leftStart = alone(true, start), leftMid = alone(true, mid);
+        auto rightMid = alone(false, mid), rightLast = alone(false, last);
+        ASSERT_TRUE(leftStart && leftMid && rightMid && rightLast);
+
+        for (const TransitionType type : types) {
+            SCOPED_TRACE("transition type " + std::to_string(static_cast<int>(type)));
+            Scene scene;
+            const auto tracks = scene.videoTracks(2);
+            addImage(*tracks[0], g_harness->checker, 0, seconds(4));
+            auto* left = addImage(*tracks[1], g_harness->bars, 0, seconds(2));
+            auto* right = addImage(*tracks[1], g_harness->bars, seconds(2), seconds(2));
+            setup(*left, true);
+            setup(*right, false);
+            Transition t;
+            t.type = type;
+            t.duration = seconds(1);
+            t.leftClipId = left->id();
+            t.rightClipId = right->id();
+            t.editPointTick = seconds(2);
+            tracks[1]->addTransition(t);
+
+            auto first = renderBoth(scene, start);
+            auto end = renderBoth(scene, last);
+            ASSERT_TRUE(first && end);
+            EXPECT_LE(maxDiff(*first, [&](auto x, auto y, int c) {
+                return double(pixelAt(*leftStart, x, y)[c]); }), 2.0) << "first frame jumps";
+            EXPECT_LE(maxDiff(*end, [&](auto x, auto y, int c) {
+                return double(pixelAt(*rightLast, x, y)[c]); }), 2.0) << "last frame jumps";
+            if (type == TransitionType::CrossDissolve) {
+                auto middle = renderBoth(scene, mid);
+                ASSERT_TRUE(middle);
+                EXPECT_LE(maxDiff(*middle, [&](auto x, auto y, int c) {
+                    return 0.5 * (pixelAt(*leftMid, x, y)[c] +
+                                  pixelAt(*rightMid, x, y)[c]); }), 3.0)
+                    << "halfway is not the average of the two clips";
+            }
+        }
+    }
+}
+
+// Echo makes one picture out of the clip and its copies; the tracks below and
+// the clip's own fades only ever see that finished picture.
+TEST(GoldenFrames, EchoIsOnePicture)
+{
+    REQUIRE_GPU();
+    for (const EchoOperator op : {EchoOperator::Add, EchoOperator::Maximum,
+                                  EchoOperator::Minimum, EchoOperator::Screen,
+                                  EchoOperator::CompositeInBack,
+                                  EchoOperator::CompositeInFront}) {
+        SCOPED_TRACE("operator " + std::to_string(static_cast<int>(op)));
+        // An opaque clip that fills the frame hides the track below, however
+        // weak its echoes are.
+        auto fullFrame = [&](bool background) {
+            Scene scene;
+            const auto tracks = scene.videoTracks(2);
+            if (background) addImage(*tracks[0], g_harness->checker, 0, seconds(4));
+            auto* clip = addImage(*tracks[1], g_harness->bars, 0, seconds(4));
+            auto echo = createEffect(EffectType::Echo);
+            echo->param(0).track.setDefaultValue(-0.1f);
+            echo->param(1).track.setDefaultValue(2.0f);
+            echo->param(3).track.setDefaultValue(0.5f);
+            echo->param(4).track.setDefaultValue(static_cast<float>(op));
+            clip->effects().addEffect(std::move(echo));
+            return renderBoth(scene, seconds(1));
+        };
+        auto overNothing = fullFrame(false), overChecker = fullFrame(true);
+        ASSERT_TRUE(overNothing && overChecker);
+        EXPECT_TRUE(samePixels(*overNothing, *overChecker))
+            << "the track below shows through an opaque clip";
+
+        // Halfway through a one-sided dissolve the picture, trail included,
+        // is half there.
+        auto trail = [&](bool clipOn, bool dissolve) {
+            Scene scene;
+            const auto tracks = scene.videoTracks(2);
+            addImage(*tracks[0], g_harness->checker, 0, seconds(4));
+            if (clipOn) {
+                auto* clip = addImage(*tracks[1], g_harness->bars, 0, seconds(2));
+                addEchoTrail(*clip, op, 0.6f);
+                if (dissolve) {
+                    Transition t;
+                    t.type = TransitionType::CrossDissolve;
+                    t.duration = seconds(1);
+                    t.leftClipId = clip->id();
+                    t.editPointTick = seconds(2);
+                    tracks[1]->addTransition(t);
+                }
+            }
+            return renderBoth(scene, seconds(1.5));
+        };
+        auto background = trail(false, false), whole = trail(true, false),
+             half = trail(true, true);
+        ASSERT_TRUE(background && whole && half);
+        EXPECT_FALSE(samePixels(*background, *whole));
+        double worst = 0.0;
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x)
+                for (int c = 0; c < 3; ++c)
+                    worst = std::max(worst, std::abs(
+                        pixelAt(*half, x, y)[c] -
+                        0.5 * (pixelAt(*background, x, y)[c] + pixelAt(*whole, x, y)[c])));
+        EXPECT_LE(worst, 2.0) << "the echoes fade differently from the clip";
+    }
+}
+
+// A one-clip fade or wipe on a clip with a blend mode starts and ends without
+// a jump, and the fade colour itself is not blended.
+TEST(GoldenFrames, OneClipTransitionsAtHeadAndTail)
+{
+    REQUIRE_GPU();
+    for (const int mode : {0, 1}) {
+        SCOPED_TRACE("blend mode " + std::to_string(mode));
+        auto render = [&](const TransitionType* type, bool head, int64_t tick) {
+            Scene scene;
+            const auto tracks = scene.videoTracks(2);
+            addImage(*tracks[0], g_harness->checker, 0, seconds(4));
+            auto* clip = addImage(*tracks[1], g_harness->bars, seconds(1), seconds(2));
+            clip->setBlendMode(mode);
+            if (type) {
+                Transition t;
+                t.type = *type;
+                t.duration = seconds(1);
+                (head ? t.rightClipId : t.leftClipId) = clip->id();
+                t.editPointTick = head ? clip->timelineIn() : clip->timelineOut();
+                tracks[1]->addTransition(t);
+            }
+            return renderBoth(scene, tick);
+        };
+        auto close = [](const CachedFrame& a, const CachedFrame& b) {
+            for (uint32_t y = 0; y < a.height; ++y)
+                for (uint32_t x = 0; x < a.width; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        if (std::abs(pixelAt(a, x, y)[c] - pixelAt(b, x, y)[c]) > 2)
+                            return false;
+            return true;
+        };
+        auto clipOnly = render(nullptr, true, seconds(1.5));
+        auto background = render(nullptr, true, 0);
+        ASSERT_TRUE(clipOnly && background);
+
+        const TransitionType push = TransitionType::PushLeft;
+        auto headIn = render(&push, true, seconds(1));
+        auto headDone = render(&push, true, seconds(2) - 1);
+        auto tailIn = render(&push, false, seconds(2));
+        auto tailDone = render(&push, false, seconds(3) - 1);
+        ASSERT_TRUE(headIn && headDone && tailIn && tailDone);
+        EXPECT_TRUE(close(*headIn, *background)) << "the clip is there before it is pushed in";
+        EXPECT_TRUE(close(*headDone, *clipOnly)) << "the clip is not in place at the end";
+        EXPECT_TRUE(close(*tailIn, *clipOnly)) << "the clip jumps as it starts to leave";
+        EXPECT_TRUE(close(*tailDone, *background)) << "the clip has not left at the end";
+
+        const TransitionType toWhite = TransitionType::FadeToWhite;
+        auto fadeStart = render(&toWhite, false, seconds(2));
+        auto fadeEnd = render(&toWhite, false, seconds(3) - 1);
+        ASSERT_TRUE(fadeStart && fadeEnd);
+        EXPECT_TRUE(close(*fadeStart, *clipOnly)) << "the clip jumps as the fade starts";
+        EXPECT_GT(meanLuma(*fadeEnd), 250.0) << "the fade does not reach white";
+    }
+}
+
+// A one-clip fade on a masked clip stays inside the mask.
+TEST(GoldenFrames, FadeFromWhiteOnAMaskedClipStaysInsideTheMask)
+{
+    REQUIRE_GPU();
+    Scene scene;
+    auto* v1 = scene.seq().addVideoTrack("V1");
+    auto* clip = addImage(*v1, g_harness->bars, 0, seconds(2));
+    OpacityMask ellipse;
+    ellipse.shape = MaskShape::Ellipse;
+    ellipse.base.width = 0.4f;
+    ellipse.base.height = 0.4f;
+    clip->addMask(ellipse);
+    Transition fade;
+    fade.type = TransitionType::FadeFromWhite;
+    fade.duration = seconds(1);
+    fade.rightClipId = clip->id();
+    v1->addTransition(fade);
+
+    auto head = renderBoth(scene, 0);
+    ASSERT_TRUE(head);
+    EXPECT_LE(pixelAt(*head, 4, 4)[1], 2) << "white outside the mask";
+    EXPECT_GE(pixelAt(*head, kW / 2, kH / 2)[1], 250) << "the fade does not start white";
+}
+
 TEST(GoldenFrames, FadeInStartsFromBlackOnTheClipsFirstFrame)
 {
     REQUIRE_GPU();
@@ -901,7 +1234,7 @@ TEST(GoldenFrames, FadeInStartsFromBlackOnTheClipsFirstFrame)
     EXPECT_GT(meanLuma(*done), meanLuma(*mid));
 }
 
-// ─── C. Every video effect ───────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ C. Every video effect ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 TEST(GoldenFrames, EveryVideoEffectAtDefaultAndDrivenParameters)
 {
@@ -943,7 +1276,7 @@ TEST(GoldenFrames, EveryVideoEffectAtDefaultAndDrivenParameters)
     std::cout << "[golden] effects with no visible change when driven:" << list << std::endl;
 }
 
-// ─── D. Compositing ──────────────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ D. Compositing ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 TEST(GoldenFrames, TransformAndOpacityKeyframes)
 {
@@ -980,6 +1313,284 @@ TEST(GoldenFrames, EveryBlendMode)
         expectGolden(*frame, "blend_" + std::to_string(mode));
         if (mode == 7) expectRoundTrip(scene, seconds(1), *frame);
     }
+}
+
+// Color Grading (the Color panel's effect) on a still image: each single
+// Basic Correction setting changes the picture, also when it is added and
+// edited after the image was already shown (the Color panel's live path).
+TEST(GoldenFrames, ColorGradingChangesAStillImage)
+{
+    REQUIRE_GPU();
+    Scene bare;
+    addImage(*bare.seq().addVideoTrack("V1"), g_harness->bars, 0, seconds(4));
+    auto plain = renderBoth(bare, seconds(1));
+    ASSERT_TRUE(plain);
+
+    const std::pair<size_t, float> settings[] = {
+        {ColorGrading::Exposure, 2.0f},
+        {ColorGrading::Saturation, 0.0f},
+        {ColorGrading::Temperature, 60.0f},
+        {ColorGrading::Contrast, 60.0f},
+    };
+    for (const auto& [param, value] : settings) {
+        SCOPED_TRACE("param " + std::to_string(param));
+        Scene scene;
+        auto* clip = addImage(*scene.seq().addVideoTrack("V1"), g_harness->bars, 0, seconds(4));
+        auto grading = std::make_unique<ColorGrading>();
+        grading->param(param).track = KeyframeTrack<float>(value);
+        clip->effects().addEffect(std::move(grading));
+        auto frame = renderBoth(scene, seconds(1));
+        ASSERT_TRUE(frame);
+        EXPECT_FALSE(samePixels(*frame, *plain));
+    }
+
+    // Live: shown first, then graded in place like the Color panel does.
+    Scene live;
+    auto* clip = addImage(*live.seq().addVideoTrack("V1"), g_harness->bars, 0, seconds(4));
+    live.publish();
+    std::string why;
+    auto before = renderPreview(live, seconds(1), &why);
+    ASSERT_TRUE(before) << why;
+    auto grading = std::make_unique<ColorGrading>();
+    auto* effect = grading.get();
+    clip->effects().addEffect(std::move(grading));
+    effect->param(ColorGrading::Exposure).track = KeyframeTrack<float>(2.0f);
+    live.publisher.markDirty(SnapshotPublisher::DirtyScope::ActiveSequence);
+    live.publisher.publish();
+    g_harness->preview->requestCacheInvalidation();
+    auto after = renderPreview(live, seconds(1), &why);
+    ASSERT_TRUE(after) << why;
+    EXPECT_GT(meanLuma(*after), meanLuma(*before) + 10.0);
+}
+
+// The Program Monitor's own request: GPU display output, Auto quality, a
+// large still (wider than the sequence, like a background plate) graded
+// live after it was already on screen.
+TEST(GoldenFrames, ColorGradingLiveOnLargeImageInGpuDisplay)
+{
+    REQUIRE_GPU();
+    auto& h = *g_harness;
+    const auto path = (h.dir / "large_gray.png").string();
+    {
+        QImage image(5760, 2785, QImage::Format_ARGB32);
+        image.fill(QColor(110, 110, 110));
+        QPainter painter(&image);
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.fillRect(0, 0, 5760, 400, QColor(0, 0, 0, 0));   // some alpha
+        painter.end();
+        ASSERT_TRUE(image.save(QString::fromStdString(path)));
+    }
+
+    Scene live;
+    auto* image = addImage(*live.seq().addVideoTrack("V1"), path, 0, seconds(4));
+    ASSERT_NE(image, nullptr);
+    live.publish();
+    if (h.previewScene != &live) {
+        h.preview->setProject(live.project.get());
+        h.preview->setTimeline(&live.seq());
+        h.preview->setSnapshotPublisher(&live.publisher);
+        h.preview->invalidateCacheDirect();
+        h.previewScene = &live;
+    }
+    h.preview->setGpuDisplayMode(true);
+    struct Restore { CompositeService* p; ~Restore() { p->setGpuDisplayMode(false); } } restore{h.preview.get()};
+
+    auto display = [&](RenderRequestType type, std::string* why) -> std::shared_ptr<CachedFrame> {
+        RenderRequest request;
+        request.type = type;
+        request.quality = RenderQuality::Auto;
+        request.exactness = defaultExactnessFor(type);
+        request.timelineTick = seconds(1);
+        request.outputWidth = kW;
+        request.outputHeight = kH;
+        request.stillFrame = type == RenderRequestType::Still;
+        request.scrubMode = type == RenderRequestType::Scrub;
+        request.preferGpuOutput = h.preview->gpuDisplayMode();
+        request.caller = "test_golden_frames display";
+        RenderResult result;
+        for (int attempt = 0; attempt < 400; ++attempt) {
+            result = h.preview->renderFrame(request);
+            if (result.frame && result.status != RenderResultStatus::Pending &&
+                !result.diagnostics.provisionalSource)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        vkDeviceWaitIdle(GpuContext::get().device().handle());
+        const bool hadLazy = result.frame && static_cast<bool>(result.frame->lazyReadback);
+        if (!result.frame || !result.frame->ensurePixels()) {
+            *why = std::string("display ") + toString(result.status) + ": " +
+                   result.diagnostics.warning + " frame=" + (result.frame ? "yes" : "no") +
+                   (result.frame ? " gpuReady=" + std::to_string(result.frame->gpuReady) +
+                        " lazy=" + std::to_string(hadLazy) +
+                        " size=" + std::to_string(result.frame->width) + "x" +
+                        std::to_string(result.frame->height) : std::string());
+            return nullptr;
+        }
+        return result.frame;
+    };
+
+    // GPU display records a CPU readback only for scrub frames; the
+    // composite itself is the same one a paused or playing monitor shows.
+    for (auto type : {RenderRequestType::Scrub}) {
+        SCOPED_TRACE("scrub");
+        auto& clip = *image;
+        while (clip.effects().effectCount() > 0)
+            (void)clip.effects().removeEffect(0);
+        live.publisher.markDirty(SnapshotPublisher::DirtyScope::ActiveSequence);
+        live.publisher.publish();
+        h.preview->requestCacheInvalidation();
+
+        std::string why;
+        auto before = display(type, &why);
+        ASSERT_TRUE(before) << why;
+        const double lumaBefore = meanLuma(*before);
+
+        auto grading = std::make_unique<ColorGrading>();
+        auto* effect = grading.get();
+        clip.effects().addEffect(std::move(grading));
+        effect->param(ColorGrading::Exposure).track = KeyframeTrack<float>(2.0f);
+        live.publisher.markDirty(SnapshotPublisher::DirtyScope::ActiveSequence);
+        live.publisher.publish();
+        h.preview->requestCacheInvalidation();
+        auto after = display(type, &why);
+        ASSERT_TRUE(after) << why;
+        EXPECT_GT(meanLuma(*after), lumaBefore + 10.0);
+
+        // A second edit to the same, already-added effect.
+        effect->param(ColorGrading::Exposure).track = KeyframeTrack<float>(-2.0f);
+        live.publisher.markDirty(SnapshotPublisher::DirtyScope::ActiveSequence);
+        live.publisher.publish();
+        h.preview->requestCacheInvalidation();
+        auto darker = display(type, &why);
+        ASSERT_TRUE(darker) << why;
+        EXPECT_LT(meanLuma(*darker), lumaBefore - 10.0);
+    }
+}
+
+// Diagnostic, env-gated: ROUNDTABLE_GRADE_PROJECT=<.rtp>. Lists every clip
+// carrying Color Grading and renders its middle frame with the grade on and
+// off; a grade that changes nothing on screen is reported.
+TEST(GoldenFrames, ColorGradingInProjectFromEnvironment)
+{
+    REQUIRE_GPU();
+    const char* projectPath = std::getenv("ROUNDTABLE_GRADE_PROJECT");
+    if (!projectPath || !*projectPath) GTEST_SKIP() << "ROUNDTABLE_GRADE_PROJECT not set";
+    std::vector<uint8_t> bytes;
+    {
+        std::FILE* f = std::fopen(projectPath, "rb");
+        ASSERT_NE(f, nullptr);
+        std::fseek(f, 0, SEEK_END);
+        bytes.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        ASSERT_EQ(std::fread(bytes.data(), 1, bytes.size(), f), bytes.size());
+        std::fclose(f);
+    }
+    ProjectSerializer serializer;
+    auto loaded = serializer.deserialize(bytes);
+    ASSERT_NE(loaded, nullptr);
+    Scene scene(std::move(loaded));
+    auto& h = *g_harness;
+
+    ScopedSpineTestLoader spineLoader(*h.preview);
+
+    int checked = 0;
+    int compared = 0;
+    for (size_t si = 0; si < scene.project->sequenceCount(); ++si) {
+        Timeline& seq = *scene.project->sequence(si);
+        for (size_t ti = 0; ti < seq.trackCount(); ++ti) {
+            Track* track = seq.track(ti);
+            for (size_t ci = 0; ci < track->clipCount(); ++ci) {
+                Clip* clip = track->clip(ci);
+                for (size_t ei = 0; ei < clip->effects().effectCount(); ++ei) {
+                    auto& fx = clip->effects().effect(ei);
+                    if (fx.effectType() != EffectType::ColorGrading) continue;
+                    auto& grade = static_cast<ColorGrading&>(fx);
+                    std::string nonDefault;
+                    const ColorGrading fresh;
+                    for (size_t p = 0; p < grade.paramCount(); ++p) {
+                        const float v = grade.param(p).track.evaluate(0);
+                        const float d = fresh.param(p).track.evaluate(0);
+                        if (std::abs(v - d) > 1e-4f)
+                            nonDefault += " p" + std::to_string(p) + "=" + std::to_string(v) +
+                                          "(def " + std::to_string(d) + ", keys " +
+                                          std::to_string(grade.param(p).track.keyframeCount()) + ")";
+                    }
+                    std::cout << "[GRADE] seq '" << seq.name() << "' track " << ti
+                              << " clip '" << clip->label() << "' "
+                              << (dynamic_cast<ImageClip*>(clip) ? "IMAGE" : "other")
+                              << " fx#" << ei << "/" << clip->effects().effectCount()
+                              << " enabled=" << fx.isEnabled()
+                              << " sections b" << grade.basicEnabled() << " c" << grade.creativeEnabled()
+                              << " w" << grade.wheelsEnabled() << " k" << grade.curvesEnabled()
+                              << " h" << grade.hslEnabled() << " v" << grade.vignetteEnabled()
+                              << " |" << nonDefault << "\n";
+                    if (!fx.isEnabled() || checked >= 12) continue;
+                    ++checked;
+
+                    // Render this sequence at the clip's middle, grade on / off.
+                    scene.publisher.bind(scene.project.get(), &seq);
+                    h.preview->setProject(scene.project.get());
+                    h.preview->setTimeline(&seq);
+                    h.preview->setSnapshotPublisher(&scene.publisher);
+                    h.previewScene = nullptr;
+                    const int64_t tick = clip->timelineIn() + clip->duration() / 2;
+                    auto render = [&]() -> std::shared_ptr<CachedFrame> {
+                        scene.publisher.markDirty(SnapshotPublisher::DirtyScope::ActiveSequence);
+                        scene.publisher.publish();
+                        h.preview->invalidateCacheDirect();
+                        RenderRequest request;
+                        request.type = RenderRequestType::Still;
+                        request.quality = RenderQuality::Full;
+                        request.exactness = RenderExactness::ExactRequired;
+                        request.timelineTick = tick;
+                        request.outputWidth = 960;
+                        request.outputHeight = 540;
+                        request.stillFrame = true;
+                        request.caller = "grade diagnostic";
+                        RenderResult result;
+                        for (int attempt = 0; attempt < 1500; ++attempt) {
+                            result = h.preview->renderFrame(request);
+                            if (result.status != RenderResultStatus::Pending &&
+                                !result.diagnostics.provisionalSource)
+                                break;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                        if (result.status != RenderResultStatus::Ready ||
+                            result.diagnostics.provisionalSource || result.diagnostics.heldFrame ||
+                            !result.frame || !result.frame->ensurePixels() ||
+                            result.frame->pixels.empty()) {
+                            ADD_FAILURE() << seq.name() << " / " << clip->label()
+                                << " tick " << tick << " grade " << (fx.isEnabled() ? "on" : "off")
+                                << " status " << toString(result.status)
+                                << " provisional " << result.diagnostics.provisionalSource
+                                << " layers " << result.diagnostics.layerCount
+                                << " " << result.diagnostics.warning;
+                            return nullptr;
+                        }
+                        return result.frame;
+                    };
+                    auto on = render();
+                    fx.setEnabled(false);
+                    auto off = render();
+                    fx.setEnabled(true);
+                    if (!on || !off) continue;
+                    ASSERT_EQ(on->width, off->width);
+                    ASSERT_EQ(on->height, off->height);
+                    ASSERT_EQ(on->pixels.size(), off->pixels.size());
+                    ++compared;
+                    double diff = 0.0;
+                    for (size_t i = 0; i < on->pixels.size() && i < off->pixels.size(); ++i)
+                        diff += std::abs(int(on->pixels[i]) - int(off->pixels[i]));
+                    diff /= std::max<size_t>(1, on->pixels.size());
+                    std::cout << "   tick " << tick << " mean |on-off| = " << diff
+                              << " luma on " << meanLuma(*on) << " off " << meanLuma(*off) << "\n";
+                }
+            }
+        }
+    }
+    if (!checked) GTEST_SKIP() << "No enabled color grades in this project";
+    std::cout << "[GRADE] checked " << compared << "/" << checked << " paired renders\n";
+    EXPECT_EQ(compared, checked);
 }
 
 TEST(GoldenFrames, AdjustmentClipGradesEverythingBelow)
@@ -1035,6 +1646,47 @@ TEST(GoldenFrames, ClipAndEffectMasks)
     expectNv12MatchesBgra(scene, seconds(1), *frame);
 }
 
+TEST(GoldenFrames, NestedFramesKeepTheSameChildAcrossSiblingEdits)
+{
+    REQUIRE_GPU();
+    Scene scene;
+    scene.addSequence("B");
+    auto& child = scene.addSequence("C");
+    auto& neighbor = scene.addSequence("D");
+    addImage(*child.addVideoTrack("Child"), g_harness->bars, 0, seconds(4));
+    addImage(*neighbor.addVideoTrack("Neighbor"), g_harness->checker, 0, seconds(4));
+    auto nested = std::make_unique<SequenceClip>();
+    nested->setSequenceIndex(2);
+    nested->setDuration(seconds(4));
+    auto* link = static_cast<SequenceClip*>(scene.videoTracks(1)[0]->addClip(std::move(nested)));
+    ASSERT_TRUE(link);
+    ASSERT_TRUE(scene.project->refreshSequenceReferences());
+    const auto tick = seconds(1);
+    const auto reference = renderBoth(scene, tick);
+    ASSERT_TRUE(reference);
+    const auto prior = scene.publisher.latest();
+
+    auto sibling = scene.project->extractSequence(1);
+    ASSERT_TRUE(sibling);
+    ASSERT_TRUE(scene.publisher.isDirty());
+    ASSERT_TRUE(scene.publisher.publish());
+    const auto current = scene.publisher.latest();
+    ASSERT_EQ(link->sequenceIndex(), 1u);
+    ASSERT_EQ(prior->resolveNested(*link), prior->sequenceAt(2));
+    ASSERT_EQ(current->resolveNested(*link), current->sequenceAt(1));
+    scene.exportSnapshot.reset();
+    const auto shifted = renderBoth(scene, tick);
+    ASSERT_TRUE(shifted);
+    EXPECT_TRUE(samePixels(*reference, *shifted));
+    expectRoundTrip(scene, tick, *reference);
+
+    ASSERT_TRUE(scene.project->insertSequence(1, std::move(sibling)));
+    scene.exportSnapshot.reset();
+    const auto restored = renderBoth(scene, tick);
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(samePixels(*reference, *restored));
+}
+
 TEST(GoldenFrames, NestedSequenceAndCrop)
 {
     REQUIRE_GPU();
@@ -1065,7 +1717,7 @@ TEST(GoldenFrames, NestedSequenceAndCrop)
     expectNv12MatchesBgra(scene, seconds(1), *frame);
 }
 
-// ─── E. Text ─────────────────────────────────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ E. Text ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 
 TEST(GoldenFrames, TextLayer)
 {
@@ -1088,7 +1740,7 @@ TEST(GoldenFrames, TextLayer)
     expectRoundTrip(scene, seconds(1), *frame);
 }
 
-// ─── F. Paths the render core must keep ──────────────────────────────────────
+// ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ F. Paths the render core must keep ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
 // Pins for compositor paths the sections above don't reach: partial and
 // stacked adjustment layers, several effected layers in one frame, temporal
 // interpolation, one-sided dissolves, legacy-space masks and static reuse.

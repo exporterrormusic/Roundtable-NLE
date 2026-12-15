@@ -698,7 +698,7 @@ void TimelineClipMoveTool::release(const QMouseEvent& event)
                 Track* dstTr = m_panel.m_timeline->track(s.dstTrack);
                 if (!dstTr) continue;
                 auto addCmd = std::make_unique<AddTransitionCommand>(
-                    dstTr, 0, 0, replanted);
+                    dstTr, replanted);
                 addCmd->execute();
                 masterCompound->addCommand(std::move(addCmd));
             }

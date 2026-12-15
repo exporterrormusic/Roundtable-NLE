@@ -52,8 +52,6 @@ QByteArray PanelMaximizeController::preMaximizeWindowState(const QMainWindow* wi
 void PanelMaximizeController::clear()
 {
     m_maximized = false;
-    m_maximizedWidget = nullptr;
-    m_maximizedDock   = nullptr;
     m_dockStateBeforeMaximize.clear();
     m_dockVisBeforeMax.clear();
     m_edgeVisBeforeMax.clear();
@@ -222,8 +220,6 @@ void PanelMaximizeController::toggle()
         target->setVisible(true);
     }
 
-    m_maximizedWidget = target;
-    m_maximizedDock   = targetDock;
     m_maximized       = true;
     spdlog::info("[togglePanelMaximize] maximized '{}'",
                  target->objectName().toStdString());

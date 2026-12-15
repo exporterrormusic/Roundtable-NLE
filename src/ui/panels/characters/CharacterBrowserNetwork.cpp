@@ -599,12 +599,6 @@ void CharacterBrowser::downloadFile(const QString& remotePath, const QString& lo
     });
 }
 
-void CharacterBrowser::resolveCharacterName(const QString& /*charId*/) const
-{
-    // Utility to resolve character ID to name from metadata
-    // (currently unused externally, but available for future use)
-}
-
 // ═════════════════════════════════════════════════════════════════════════════
 // Metadata caching (P1)
 // ═════════════════════════════════════════════════════════════════════════════

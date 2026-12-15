@@ -21,8 +21,6 @@ add_library(roundtable_gpu STATIC
     SpineRenderer.cpp
     Compositor.cpp
     CompositorInit.cpp
-    TextRenderer.cpp
-    WaveformRenderer.cpp
     TransitionRenderer.cpp
     TemporalInterpolator.cpp
     EffectProcessor.cpp
@@ -34,8 +32,6 @@ add_library(roundtable_gpu STATIC
     Nv12ConverterYuva444p12.cpp
     RgbToNv12Converter.cpp
     GpuTextureCache.cpp
-    VideoUploader.cpp
-    ViewportLayout.cpp
     StagingRing.cpp
     GpuResourceManager.cpp
 
@@ -135,9 +131,7 @@ if(CUDAToolkit_FOUND)
     find_package(CUDAToolkit QUIET)
     target_sources(roundtable_gpu PRIVATE
         cuda/CudaContext.cpp
-        cuda/NvencEncoder.cpp
         cuda/CudaVulkanInterop.cpp
-        cuda/WhisperCuda.cpp
     )
     target_link_libraries(roundtable_gpu PUBLIC
         CUDA::cudart

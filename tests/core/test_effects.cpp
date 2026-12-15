@@ -28,6 +28,8 @@
 #include "timeline/Track.h"
 #include "timeline/VideoClip.h"
 #include "command/CommandStack.h"
+
+#include <algorithm>
 #include "command/commands/EffectCommands.h"
 
 #include <cmath>
@@ -876,11 +878,59 @@ TEST(EffectRegistry, ShadersExistAndClockSlotsAreFree)
         // GPU passes, so its table may be longer).
         if (def.type != rt::EffectType::ColorGrading && def.type != rt::EffectType::LumetriColor)
             EXPECT_LE(def.params.size(), size_t{28});
+        // A slot is free when the table stops before it or reserves it
+        // with a hidden placeholder.
+        auto slotFree = [&](size_t slot) {
+            return def.params.size() <= slot ||
+                   def.params[slot].kind == rt::ParamKind::Hidden;
+        };
         if (def.has(rt::EffectFlag::ProceduralTime))
-            EXPECT_LE(def.params.size(), rt::kGlitchTimeSlot);
+            EXPECT_TRUE(slotFree(rt::kGlitchTimeSlot));
         if (def.has(rt::EffectFlag::BeatReact))
             EXPECT_LE(def.params.size(), rt::kBeatPulseSlot);
+        if (def.has(rt::EffectFlag::ClipLength)) {
+            EXPECT_TRUE(def.has(rt::EffectFlag::ProceduralTime));
+            EXPECT_TRUE(slotFree(rt::kClipLengthSlot));
+        }
     }
+}
+
+// Message Window gets the clock and the clip length, so it can close
+// before the clip ends; params after the reserved slots pass through.
+TEST(EffectRegistry, MessageWindowGetsClockAndClipLength)
+{
+    rt::EffectStack stack;
+    auto fx = rt::createEffect(rt::EffectType::MessageWindow);
+    fx->param(19).track.setDefaultValue(0.4f);   // Close Duration
+    stack.addEffect(std::move(fx));
+    const auto snaps = stack.evaluate(rt::secondsToTicks(1.5), rt::secondsToTicks(4.0));
+    ASSERT_EQ(snaps.size(), 1u);
+    ASSERT_GT(snaps[0].params.size(), size_t{20});
+    EXPECT_NEAR(snaps[0].params[rt::kGlitchTimeSlot], 1.5f, 1e-4f);
+    EXPECT_NEAR(snaps[0].params[rt::kClipLengthSlot], 4.0f, 1e-4f);
+    EXPECT_FLOAT_EQ(snaps[0].params[19], 0.4f);
+    EXPECT_FLOAT_EQ(snaps[0].params[1], 380.0f);   // the game's width
+
+    // Animate (appended at 21) shows above its two timers, Open / Close
+    // Duration; every param appears once in the display order.
+    const auto& def = rt::effectDef(rt::EffectType::MessageWindow);
+    ASSERT_EQ(def.params.size(), 22u);
+    EXPECT_STREQ(def.params[21].name, "Animate");
+    ASSERT_EQ(def.params[21].choices.size(), 4u);
+    ASSERT_EQ(def.displayOrder.size(), def.params.size());
+    std::vector<uint8_t> sorted = def.displayOrder;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < sorted.size(); ++i) EXPECT_EQ(sorted[i], i);
+    const auto pos = [&](uint8_t p) {
+        return std::find(def.displayOrder.begin(), def.displayOrder.end(), p)
+             - def.displayOrder.begin();
+    };
+    EXPECT_EQ(pos(21) + 1, pos(18));
+    EXPECT_EQ(pos(18) + 1, pos(19));
+
+    EXPECT_TRUE(rt::effectDef(rt::EffectType::MessageWindow).has(rt::EffectFlag::FullFrame));
+    EXPECT_TRUE(rt::effectDef(rt::EffectType::OtsLeft).has(rt::EffectFlag::FullFrame));
+    EXPECT_FALSE(rt::effectDef(rt::EffectType::Hologram).has(rt::EffectFlag::FullFrame));
 }
 
 // A created effect carries exactly the table's parameters, in order, and

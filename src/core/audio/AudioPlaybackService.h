@@ -80,9 +80,6 @@ public:
     /// Log a performance snapshot of the audio decode cache.
     void logPerfSnapshot(const char* reason);
 
-    [[nodiscard]] bool sourcesLoaded()   const noexcept { return m_sourcesLoaded; }
-    [[nodiscard]] bool isTopologyDirty() const noexcept { return m_topologyDirty; }
-
     std::atomic<bool> m_destroying{false};
 
 private:
@@ -92,8 +89,9 @@ private:
     PlaybackController*  m_playbackController{nullptr};
     Project*             m_project{nullptr};
 
-    // Provider mapping (clipId → window provider)
+    // Owns the loaded sample buffers; the mixer sources point into them.
     std::vector<std::shared_ptr<std::vector<float>>> m_audioBuffers;
+    // Provider mapping (clipId → window provider)
     std::unordered_map<uint64_t, std::shared_ptr<AudioSampleProvider>> m_clipProviders;
     bool    m_sourcesLoaded{false};
     uint64_t m_loadedSourcesRevision{0};

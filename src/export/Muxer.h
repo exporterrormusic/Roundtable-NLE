@@ -105,9 +105,6 @@ public:
     bool writeAudioData(const float* samples, int64_t frameCount,
                         uint32_t sampleRate, uint16_t channels);
 
-    /// Write pre-encoded audio packet.
-    bool writeAudioPacket(const EncodedPacket& packet);
-
     /// Write the trailer and close the file.
     bool close();
 

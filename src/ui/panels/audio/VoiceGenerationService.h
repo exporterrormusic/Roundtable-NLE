@@ -60,7 +60,6 @@ public:
     void setProject(Project* project) noexcept { m_project = project; }
     [[nodiscard]] bool isBusy() const noexcept;
     [[nodiscard]] bool isModelResident() const noexcept;
-    [[nodiscard]] QString activeProvider() const { return m_activeProvider; }
     [[nodiscard]] static bool providerInstalled(const QString& provider);
     [[nodiscard]] static QString providerInstallHint(const QString& provider);
     [[nodiscard]] static QString breezeInstallationRoot();
@@ -85,7 +84,6 @@ public:
     // Test seams.
     void setLaunchOverrideForTesting(LaunchOverride launch) { m_launchOverride = std::move(launch); }
     void setLoadTimeoutForTesting(int milliseconds) { m_loadTimeoutMs = milliseconds; }
-    void setRetireTimeoutForTesting(int milliseconds) { m_retireTimeoutMs = milliseconds; }
 
 signals:
     void statusChanged(const QString& status);

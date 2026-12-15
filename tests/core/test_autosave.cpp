@@ -83,7 +83,7 @@ protected:
     std::unique_ptr<rt::Project> createAndSaveProject(const std::string& name = "TestProject")
     {
         auto proj = rt::Project::createNew(name);
-        auto path = testDir / (name + ".rtp");
+        auto path = testDir / rt::utf8ToPath(name + ".rtp");
         proj->setFilePath(path);
 
         rt::ProjectSerializer ser;
@@ -152,16 +152,42 @@ TEST_F(AutoSaveTest, AutoSaveFolderNormal)
     auto path = testDir / "my_project.rtp";
     auto folder = rt::AutoSave::autoSaveFolder(path);
 
-    auto expected = testDir / "Roundtable Auto-Save";
+    auto expected = fs::weakly_canonical(testDir) / "Roundtable Auto-Save" / "my_project.rtp.recovery";
     EXPECT_EQ(folder, expected);
+    EXPECT_EQ(folder, rt::AutoSave::autoSaveFolder(testDir / "." / "my_project.rtp"));
+    EXPECT_NE(folder, rt::AutoSave::autoSaveFolder(testDir / "sibling.rtp"));
+    const auto nested = testDir / "elsewhere" / "my_project.rtp";
+    const auto pending = rt::AutoSave::autoSaveFolder(nested);
+    ASSERT_FALSE(pending.empty());
+    EXPECT_NE(folder, pending);
+    fs::create_directories(nested.parent_path());
+    EXPECT_EQ(rt::AutoSave::autoSaveFolder(nested), pending);
 }
 
 TEST_F(AutoSaveTest, AutoSaveFolderEmpty)
 {
-    // Unsaved project - temp directory fallback
-    auto folder = rt::AutoSave::autoSaveFolder({});
-    EXPECT_FALSE(folder.empty());
-    EXPECT_TRUE(folder.string().find("Roundtable Auto-Save") != std::string::npos);
+    // An empty path cannot identify a project. Two unsaved sessions need
+    // distinct stable folders, even when the UI shows the same name.
+    EXPECT_TRUE(rt::AutoSave::autoSaveFolder({}).empty());
+    rt::AutoSave first, second;
+    auto one = rt::Project::createNew("Untitled");
+    auto two = rt::Project::createNew("Untitled");
+    first.setProject(one.get());
+    second.setProject(two.get());
+    const auto folder = first.currentAutoSaveFolder();
+    ASSERT_FALSE(folder.empty());
+    EXPECT_NE(folder, second.currentAutoSaveFolder());
+    ASSERT_FALSE(fs::exists(folder));
+    ASSERT_TRUE(first.saveNow());
+    EXPECT_EQ(first.currentAutoSaveFolder(), folder);
+    EXPECT_TRUE(one->filePath().empty());
+    EXPECT_TRUE(rt::AutoSave::listAutoSaves({}).empty());
+    EXPECT_FALSE(fs::exists(second.currentAutoSaveFolder()));
+    for (const auto& entry : fs::directory_iterator(folder)) {
+        ASSERT_EQ(entry.path().extension(), ".rtp");
+        fs::remove(entry.path());
+    }
+    fs::remove(folder);
 }
 
 TEST_F(AutoSaveTest, CurrentAutoSaveFolder)
@@ -285,31 +311,17 @@ TEST_F(AutoSaveTest, SaveNowFailsWithNoProject)
 }
 
 #ifdef _WIN32
-TEST_F(AutoSaveTest, LockedExistingAutoSaveIsReportedAsFailure)
+TEST_F(AutoSaveTest, LockedExistingAutoSaveIsNeverReplaced)
 {
     rt::AutoSave as;
     auto proj = createAndSaveProject();
     as.setProject(proj.get());
 
-    const auto folder = as.currentAutoSaveFolder();
-    std::error_code ec;
-    fs::create_directories(folder, ec);
-    ASSERT_FALSE(ec);
-
-    // Start just after the timestamp changes so both saves reliably target
-    // the same second-resolution auto-save path.
-    const auto previousPath = rt::AutoSave::makeTimestampedPath(folder, proj->name());
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (rt::AutoSave::makeTimestampedPath(folder, proj->name()) == previousPath &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(2ms);
-    }
-    ASSERT_NE(rt::AutoSave::makeTimestampedPath(folder, proj->name()), previousPath);
-
     ASSERT_TRUE(as.saveNow());
     const auto committed = rt::AutoSave::findNewestAutoSave(proj->filePath());
     ASSERT_FALSE(committed.empty());
-    ASSERT_EQ(rt::AutoSave::makeTimestampedPath(folder, proj->name()), committed);
+    const auto originalName = proj->name();
+    proj->setName("Second save");
 
     HANDLE lockedDestination = ::CreateFileW(
         committed.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -319,19 +331,14 @@ TEST_F(AutoSaveTest, LockedExistingAutoSaveIsReportedAsFailure)
     const bool saved = as.saveNow();
     ::CloseHandle(lockedDestination);
 
-    EXPECT_FALSE(saved);
-    EXPECT_EQ(as.status(), rt::AutoSaveStatus::Failed);
-    EXPECT_EQ(as.stats().saveCount, 1u);
-    EXPECT_EQ(as.stats().failCount, 1u);
-
-    auto temporaryPath = committed;
-    temporaryPath += ".tmp";
-    EXPECT_FALSE(fs::exists(temporaryPath));
+    EXPECT_TRUE(saved);
+    EXPECT_EQ(as.stats().saveCount, 2u);
+    EXPECT_EQ(rt::AutoSave::listAutoSaves(proj->filePath()).size(), 2u);
 
     rt::ProjectSerializer serializer;
     auto recovered = serializer.load(committed);
     ASSERT_NE(recovered, nullptr);
-    EXPECT_EQ(recovered->name(), proj->name());
+    EXPECT_EQ(recovered->name(), originalName);
 }
 #endif
 
@@ -375,47 +382,144 @@ TEST_F(AutoSaveTest, HasRecoverableAutoSaveDetectsNewerFile)
     EXPECT_TRUE(rt::AutoSave::hasRecoverableAutoSave(projectPath));
 }
 
-TEST_F(AutoSaveTest, PruneKeepsMaxFiles)
+TEST_F(AutoSaveTest, RapidSavesAreDistinctAndPruneOnlyTheirOwnProject)
 {
-    auto proj = createAndSaveProject();
-    auto projectPath = proj->filePath();
-    auto folder = rt::AutoSave::autoSaveFolder(projectPath);
-    fs::create_directories(folder);
+    auto first = createAndSaveProject("First");
+    auto second = createAndSaveProject("Second");
+    first->setName("Same display name");
+    second->setName(first->name());
+    first->setModified(true);
+    rt::AutoSave as;
+    as.setProject(second.get());
+    ASSERT_TRUE(as.saveNow());
+    const auto other = rt::AutoSave::findNewestAutoSave(second->filePath());
+    ASSERT_FALSE(other.empty());
 
-    // Create 5 fake auto-save files
-    for (int i = 0; i < 5; ++i) {
-        auto fakePath = folder / ("test " + std::to_string(i) + ".rtp");
-        std::ofstream ofs(fakePath, std::ios::binary);
-        ofs << "fake data " << i;
-        ofs.close();
-        std::this_thread::sleep_for(20ms);
+    as.setProject(first.get());
+    for (uint8_t i = 0; i < 5; ++i) {
+        first->setAudioSyncBlob({i});
+        ASSERT_TRUE(as.saveNow());
     }
+    EXPECT_TRUE(first->isModified());
+    const auto folder = as.currentAutoSaveFolder();
+    const auto unrelated = folder / "my own project.rtp";
+    const auto foreign = folder / other.filename();
+    fs::copy_file(other, foreign);
+    fs::copy_file(other, unrelated);
+    const auto rapid = rt::AutoSave::listAutoSaves(first->filePath());
+    ASSERT_EQ(rapid.size(), 5u);
 
-    // Prune to keep 3
+    // A low-resolution filesystem can give all five writes the same mtime.
+    for (const auto& file : rapid)
+        fs::last_write_time(file.path, rapid[0].time);
     rt::AutoSave::pruneAutoSaves(folder, 3);
-
-    // Count remaining files
-    int count = 0;
-    for (auto& entry : fs::directory_iterator(folder)) {
-        if (entry.is_regular_file()) ++count;
+    const auto kept = rt::AutoSave::listAutoSaves(first->filePath());
+    ASSERT_EQ(kept.size(), 3u);
+    rt::ProjectSerializer serializer;
+    for (size_t i = 0; i < kept.size(); ++i) {
+        auto restored = serializer.load(kept[i].path);
+        ASSERT_NE(restored, nullptr);
+        ASSERT_EQ(restored->audioSyncBlob().size(), 1u);
+        EXPECT_EQ(restored->audioSyncBlob()[0], 4u - i);
     }
-    EXPECT_EQ(count, 3);
+
+    // Even if another file is future-dated, the verified save is protected.
+    fs::last_write_time(kept[0].path, kept[0].time + 24h);
+    as.setMaxAutoSaves(0);
+    EXPECT_EQ(as.maxAutoSaves(), 1u);
+    first->setAudioSyncBlob({42});
+    ASSERT_TRUE(as.saveNow());
+    ASSERT_EQ(rt::AutoSave::listAutoSaves(first->filePath()).size(), 1u);
+    auto latest = rt::AutoSave::loadLatestAutoSave(first->filePath());
+    ASSERT_NE(latest, nullptr);
+    EXPECT_EQ(latest->audioSyncBlob(), first->audioSyncBlob());
+    EXPECT_EQ(rt::AutoSave::findNewestAutoSave(second->filePath()), other);
+    EXPECT_TRUE(fs::exists(unrelated));
+    EXPECT_TRUE(fs::exists(foreign));
+    for (const auto& entry : fs::directory_iterator(folder))
+        EXPECT_EQ(entry.path().extension(), ".rtp");
 }
 
-TEST_F(AutoSaveTest, HasRecoverableAutoSaveNoProjectFile)
+TEST_F(AutoSaveTest, SharedLegacyBackupsAreManualOnlyAndNeverPruned)
 {
-    // Auto-save exists but project file does not
-    auto projectPath = testDir / "deleted.rtp";
-    auto folder = rt::AutoSave::autoSaveFolder(projectPath);
-    fs::create_directories(folder);
+    const auto name = rt::pathToUtf8(fs::path(u8"\u7de8\u96c6.v2"));
+    auto project = createAndSaveProject(name);
+    const auto path = project->filePath();
+    const auto folder = rt::AutoSave::autoSaveFolder(path);
+    const auto shared = folder.parent_path();
+    fs::create_directories(shared);
+    const auto matching = shared / rt::utf8ToPath(name + " 2025-01-01 at 12.00.00.rtp");
+    const auto similar = shared / rt::utf8ToPath(name + " extra 2025-01-01 at 12.00.00.rtp");
+    const auto malformed = shared / rt::utf8ToPath(name + " 2025-01-01 at 12.00.0x.rtp");
+    const auto sibling = shared / "unrelated 2025-01-01 at 12.00.00.rtp";
+    for (const auto& file : {matching, similar, malformed, sibling})
+        fs::copy_file(path, file);
 
-    // Create a fake auto-save file in the folder
-    auto fakePath = folder / "deleted 2025-01-01 at 12.00.00.rtp";
-    std::ofstream ofs(fakePath, std::ios::binary);
-    ofs << "fake data";
-    ofs.close();
+    EXPECT_TRUE(rt::AutoSave::listAutoSaves(path).empty());
+    EXPECT_FALSE(rt::AutoSave::hasRecoverableAutoSave(path));
+    EXPECT_EQ(rt::AutoSave::loadLatestAutoSave(path), nullptr);
+    const auto manual = rt::AutoSave::listAutoSaves(path, true);
+    ASSERT_EQ(manual.size(), 1u);
+    EXPECT_TRUE(manual.front().legacy);
+    EXPECT_EQ(manual.front().path, matching);
 
-    EXPECT_TRUE(rt::AutoSave::hasRecoverableAutoSave(projectPath));
+    rt::AutoSave as;
+    as.setProject(project.get());
+    as.setMaxAutoSaves(1);
+    ASSERT_TRUE(as.saveNow());
+    ASSERT_TRUE(as.saveNow());
+    const auto owned = rt::AutoSave::listAutoSaves(path);
+    ASSERT_EQ(owned.size(), 1u);
+    EXPECT_FALSE(owned.front().legacy);
+    EXPECT_NE(rt::pathToUtf8(owned.front().path.filename()).find(name), std::string::npos);
+    EXPECT_EQ(rt::AutoSave::listAutoSaves(path, true).size(), 2u);
+    rt::AutoSave::pruneAutoSaves(shared, 0);
+    for (const auto& file : {matching, similar, malformed, sibling})
+        EXPECT_TRUE(fs::exists(file));
+}
+
+TEST_F(AutoSaveTest, PartialNewestFallsBackToPriorCopyEvenWhenOriginalWasDeleted)
+{
+    auto project = createAndSaveProject("Recover");
+    const auto path = project->filePath();
+    project->setAudioSyncBlob({4, 2});
+    rt::AutoSave as;
+    as.setProject(project.get());
+    ASSERT_TRUE(as.saveNow());
+    const auto older = rt::AutoSave::findNewestAutoSave(path);
+    ASSERT_FALSE(older.empty());
+    const auto partial = rt::AutoSave::makeTimestampedPath(as.currentAutoSaveFolder(), project->name());
+    fs::copy_file(older, partial);
+    fs::resize_file(partial, fs::file_size(partial) - 10);
+    fs::last_write_time(partial, fs::last_write_time(older) + 1h);
+    fs::remove(path);
+    EXPECT_TRUE(rt::AutoSave::hasRecoverableAutoSave(path));
+    EXPECT_EQ(rt::AutoSave::findNewestAutoSave(path), partial);
+    EXPECT_EQ(rt::AutoSave::listAutoSaves(path).size(), 2u);
+    auto recovered = rt::AutoSave::loadLatestAutoSave(path);
+    ASSERT_NE(recovered, nullptr);
+    EXPECT_TRUE(recovered->isModified());
+    EXPECT_EQ(recovered->filePath(), path);
+    EXPECT_EQ(recovered->audioSyncBlob(), project->audioSyncBlob());
+    EXPECT_TRUE(fs::exists(partial));
+    EXPECT_TRUE(fs::exists(older));
+    EXPECT_FALSE(fs::exists(path));
+}
+
+TEST_F(AutoSaveTest, FailedStorageLeavesProjectDirtyAndReportsFailure)
+{
+    auto project = createAndSaveProject();
+    project->setModified(true);
+    rt::AutoSave as;
+    as.setProject(project.get());
+    const auto folder = as.currentAutoSaveFolder();
+    fs::create_directories(folder.parent_path());
+    std::ofstream(folder) << "existing file";
+    EXPECT_FALSE(as.saveNow());
+    EXPECT_TRUE(project->isModified());
+    EXPECT_EQ(as.status(), rt::AutoSaveStatus::Failed);
+    EXPECT_EQ(as.stats().failCount, 1u);
+    EXPECT_TRUE(fs::is_regular_file(folder));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -457,9 +561,13 @@ TEST_F(AutoSaveTest, MakeTimestampedPath)
 {
     auto folder = testDir / "Roundtable Auto-Save";
     auto path = rt::AutoSave::makeTimestampedPath(folder, "MyProject");
-    EXPECT_TRUE(path.string().find("MyProject") != std::string::npos);
-    EXPECT_TRUE(path.string().find(".rtp") != std::string::npos);
+    EXPECT_NE(rt::pathToUtf8(path.filename()).find("MyProject"), std::string::npos);
+    EXPECT_EQ(path.extension(), ".rtp");
     EXPECT_EQ(path.parent_path(), folder);
+    const auto next = rt::AutoSave::makeTimestampedPath(folder, "MyProject");
+    EXPECT_NE(path, next);
+    const auto unsafe = rt::AutoSave::makeTimestampedPath(folder, "../one/../../two\\name:*");
+    EXPECT_EQ(unsafe.parent_path(), folder);
 }
 
 TEST_F(AutoSaveTest, FindNewestAutoSaveEmpty)
@@ -805,21 +913,6 @@ TEST_F(CrashHandlerTest, WriteCrashLog)
     rt::CrashHandler::uninstall();
 }
 
-TEST_F(CrashHandlerTest, HasPreviousCrashLogFalseInitially)
-{
-    rt::CrashHandler::install(crashDir);
-    EXPECT_FALSE(rt::CrashHandler::hasPreviousCrashLog());
-    rt::CrashHandler::uninstall();
-}
-
-TEST_F(CrashHandlerTest, HasPreviousCrashLogAfterWrite)
-{
-    rt::CrashHandler::install(crashDir);
-    rt::CrashHandler::writeCrashLog("Simulated crash");
-    EXPECT_TRUE(rt::CrashHandler::hasPreviousCrashLog());
-    rt::CrashHandler::uninstall();
-}
-
 // ═════════════════════════════════════════════════════════════════════════════
 // CrashHandler — Path accessors
 // ═════════════════════════════════════════════════════════════════════════════
@@ -874,20 +967,6 @@ TEST_F(CrashHandlerTest, SetPostCrashCallback)
     });
 
     EXPECT_TRUE(rt::CrashHandler::isInstalled());
-    rt::CrashHandler::uninstall();
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-// CrashHandler — lastCrash
-// ═════════════════════════════════════════════════════════════════════════════
-
-TEST_F(CrashHandlerTest, LastCrashEmptyInitially)
-{
-    rt::CrashHandler::install(crashDir);
-    auto info = rt::CrashHandler::lastCrash();
-    EXPECT_TRUE(info.summary.empty());
-    EXPECT_EQ(info.exceptionCode, 0u);
-    EXPECT_EQ(info.exceptionAddress, nullptr);
     rt::CrashHandler::uninstall();
 }
 

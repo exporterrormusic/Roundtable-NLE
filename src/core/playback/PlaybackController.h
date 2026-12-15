@@ -12,7 +12,7 @@
  *   • Variable speed playback
  *   • Timecode formatting (HH:MM:SS:FF)
  *
- * No Qt dependency — this is pure logic. The UI (TransportBar) wraps this.
+ * No Qt dependency — this is pure logic; the monitors drive it.
  *
  * Thread model:
  *   All public methods are called from the main/UI thread.
@@ -209,13 +209,6 @@ public:
     /// Called just before playback starts, with the start tick.
     /// Use this to trigger pre-buffering (prefetch) before the clock begins.
     std::function<void(int64_t startTick)> onPlayStarting;
-
-    // ── Audio safety (Phase 2.C) ────────────────────────────────────────
-    // When true, the audio callback NEVER blocks waiting for GPU compositing.
-    // If the next audio buffer isn't ready, the last buffer is repeated
-    // instead. This prevents audio glitches when the GPU compositor is slow.
-    // Users may see a repeated video frame instead of hearing audio crackle.
-    std::atomic<bool> m_audioNeverBlock{true};
 
 private:
     Timeline*      m_timeline{nullptr};

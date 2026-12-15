@@ -9,7 +9,7 @@
  * AutoSyncOptions, calls these, and shows the results.
  *
  *   autoSyncClips            the whole Auto-Sync (AutoSync.cpp)
- *   alignClipsToScript       word-level alignment (AutoSyncAlign.cpp)
+ *   alignWithSpeakers        word-level alignment (Speakers.h, AutoSyncAlign.cpp)
  *   alignShotTakes           every take of a shot-table line (AutoSyncAlign.cpp)
  *   mergeSegmentsToMatchScript, resegmentByScript
  *                            heuristic pre-passes (AutoSyncResegment.cpp)
@@ -73,12 +73,6 @@ struct GapCloseResult
 [[nodiscard]] AutoSyncResult autoSyncClips(const SyncSource& source,
                                            std::vector<SyncClip>& clips,
                                            const AutoSyncOptions& options);
-
-/// Word-level forced alignment: rebuilds the clips so each spans exactly one
-/// script line's words. False (clips untouched) without word timestamps or
-/// when no file's character is in the script.
-bool alignClipsToScript(const SyncSource& source, std::vector<SyncClip>& clips,
-                        double frontPadSec, double endPadSec);
 
 /// Shot-table scripts: one candidate clip per take of each line; confirmed
 /// clips are kept. Clip ids are renumbered.

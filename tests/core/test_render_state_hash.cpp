@@ -20,6 +20,7 @@
 #include "timeline/Transition.h"
 #include "timeline/SpineClip.h"
 #include "timeline/SequenceClip.h"
+#include "timeline/ImageClip.h"
 #include "effects/Effect.h"
 #include "effects/EffectStack.h"
 #include "project/Settings.h"
@@ -145,6 +146,60 @@ TEST(RenderStateHash, MutingTrackInvalidates)
     EXPECT_NE(before, hashCompositeConfigAt(tl, 1000));
 }
 
+TEST(RenderStateHash, TransitionIncludesBothPeersBeyondTheirNaturalSpans)
+{
+    Timeline tl;
+    auto* tr = tl.addVideoTrack("V1");
+    auto* left = addClip(tr, 0, 48000);
+    auto* right = addClip(tr, 48000, 48000);
+    Transition t;
+    t.duration = 12000;
+    t.editPointTick = 48000;
+    t.leftClipId = left->id();
+    t.rightClipId = right->id();
+    tr->addTransition(t);
+    const auto before = hashCompositeConfigAt(tl, 41999);
+    const auto incoming = hashCompositeConfigAt(tl, 42000);
+    right->setBlendMode(2);
+    EXPECT_EQ(before, hashCompositeConfigAt(tl, 41999));
+    EXPECT_NE(incoming, hashCompositeConfigAt(tl, 42000));
+    const auto after = hashCompositeConfigAt(tl, 54000);
+    const auto outgoing = hashCompositeConfigAt(tl, 53999);
+    left->setBlendMode(3);
+    EXPECT_EQ(after, hashCompositeConfigAt(tl, 54000));
+    EXPECT_NE(outgoing, hashCompositeConfigAt(tl, 53999));
+
+    RenderConfigProbe probe;
+    for (int64_t tick = -100; tick <= 96100; tick += 100)
+        ASSERT_EQ(probe.hashAt(tl, tick), hashCompositeConfigAt(tl, tick)) << tick;
+    EXPECT_LE(probe.evaluations(), 6u);
+    EXPECT_EQ(probe.hashAt(tl, 0), hashCompositeConfigAt(tl, 0));
+}
+
+TEST(RenderStateHash, RevisionScanInvalidatesSamePathWithoutChangingSerializedModel)
+{
+    Timeline tl;
+    auto* tr = tl.addVideoTrack("V1");
+    auto picture = std::make_unique<ImageClip>("media/path.png");
+    picture->setDuration(48000);
+    tr->addClip(std::move(picture));
+    const auto state = hashTimelineState(tl);
+    RenderConfigProbe probe;
+    publishRenderSourceSignatures({{"media/path.png", {160, 100}}});
+    const auto oldHash = probe.hashAt(tl, 10);
+    const auto gap = hashCompositeConfigAt(tl, 50000);
+    invalidateRenderSourceSignatures();
+    EXPECT_NE(probe.hashAt(tl, 10), oldHash);
+    publishRenderSourceSignatures({{"media/path.png", {160, 101}}});
+    EXPECT_NE(probe.hashAt(tl, 10), oldHash);
+    EXPECT_EQ(probe.hashAt(tl, 10), hashCompositeConfigAt(tl, 10));
+    EXPECT_EQ(hashTimelineState(tl), state);
+    EXPECT_EQ(hashCompositeConfigAt(tl, 50000), gap);
+    publishRenderSourceSignatures({{"media/path.png", {160, 100}}});
+    EXPECT_EQ(probe.hashAt(tl, 10), oldHash);
+    invalidateRenderSourceSignatures();
+}
+
 TEST(RenderStateHash, SoloingAnotherTrackInvalidates)
 {
     // Cross-track: soloing V2 hides V1, so a tick where only V1 is active
@@ -235,6 +290,25 @@ TEST(RenderStateHash, NestedInnerEditInvalidatesParent)
     inner->setBlendMode(2);
 
     EXPECT_NE(before, hashCompositeConfigAt(*parent, 1000, &proj));
+}
+
+TEST(RenderStateHash, ProbeTracksNestedBoundariesAcrossEditsAndUndo)
+{
+    Project proj;
+    SequenceClip* nest = nullptr;
+    Track* childTrack = nullptr;
+    Clip* inner = nullptr;
+    setupNested(proj, nest, childTrack, inner);
+    nest->setSourceIn(8000);
+    for (int64_t duration : {24000, 36000, 24000}) {
+        inner->setDuration(duration);
+        RenderConfigProbe probe;
+        for (int64_t tick = 0; tick < 48000; tick += 100) {
+            ASSERT_EQ(probe.hashAt(*proj.sequence(0), tick, &proj),
+                      hashCompositeConfigAt(*proj.sequence(0), tick, &proj)) << tick;
+        }
+        EXPECT_LE(probe.evaluations(), 2u);
+    }
 }
 
 TEST(RenderStateHash, NestedEditInvisibleWithoutProject)

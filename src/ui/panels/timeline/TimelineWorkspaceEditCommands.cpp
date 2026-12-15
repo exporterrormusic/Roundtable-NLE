@@ -101,11 +101,6 @@ void TimelineWorkspace::openSequenceTab(size_t index)
     m_sequenceTabs->open(index);
 }
 
-void TimelineWorkspace::syncSequenceTabStateToProject()
-{
-    m_sequenceTabs->syncToProject();
-}
-
 void TimelineWorkspace::refreshSequenceTabs()
 {
     m_sequenceTabs->refresh();

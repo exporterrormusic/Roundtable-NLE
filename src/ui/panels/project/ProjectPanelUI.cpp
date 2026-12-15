@@ -227,13 +227,11 @@ void ProjectPanel::buildContentArea()
     searchBar->setSpacing(m.spacingMd);
 
     m_searchInput = new QLineEdit;
-    m_searchInput->setPlaceholderText(
-        QStringLiteral("\U0001F50D  Search projects..."));
+    m_searchInput->setPlaceholderText(tr("Search projects"));
     m_searchInput->setClearButtonEnabled(true);
     m_searchInput->setMinimumWidth(160);
-    m_searchInput->setMinimumHeight(56);
-    m_searchInput->setStyleSheet(QStringLiteral(
-        "QLineEdit { font-size: 22px; padding: 12px 18px; }"));
+    m_searchInput->setFixedHeight(46);
+    m_searchInput->setStyleSheet("background:#181b20;border:1px solid #383e49;font:18px 'Segoe UI';padding:4px 10px;");
     connect(m_searchInput, &QLineEdit::textChanged,
             this, &ProjectPanel::onSearchTextChanged);
     searchBar->addWidget(m_searchInput, 1);
@@ -243,10 +241,8 @@ void ProjectPanel::buildContentArea()
     m_sortCombo->addItem("Oldest First");
     m_sortCombo->addItem("Name A\u2013Z");
     m_sortCombo->addItem("Name Z\u2013A");
-    m_sortCombo->setFixedWidth(280);
-    m_sortCombo->setMinimumHeight(56);
-    m_sortCombo->setStyleSheet(QStringLiteral(
-        "QComboBox { font-size: 20px; padding: 6px 14px; }"));
+    m_sortCombo->setFixedSize(204, 46);
+    m_sortCombo->setStyleSheet("QComboBox{background:#292d34;font:18px 'Segoe UI';padding:4px 10px;}");
     connect(m_sortCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ProjectPanel::onSortChanged);
     searchBar->addWidget(m_sortCombo);
@@ -261,10 +257,11 @@ void ProjectPanel::buildContentArea()
     m_refreshBtn = new QPushButton(QStringLiteral("\U0001F504"));
     m_refreshBtn->setToolTip("Refresh project list (F5)");
     m_refreshBtn->setObjectName("GhostBtn");
-    m_refreshBtn->setFixedSize(56, 56);
+    m_refreshBtn->setFixedSize(46, 46);
+    m_refreshBtn->setIconSize({26, 26});
     m_refreshBtn->setCursor(Qt::PointingHandCursor);
-    m_refreshBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { font-size: 28px; }"));
+    m_refreshBtn->setStyleSheet("QPushButton{padding:0;background:#30353d;border:0;border-radius:3px;}"
+                               "QPushButton:hover{background:#434c5a;}");
     searchBar->addWidget(m_refreshBtn);
 
     contentLayout->addLayout(searchBar);
@@ -277,7 +274,8 @@ void ProjectPanel::buildContentArea()
     m_projectTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_projectTable->setSelectionMode(QAbstractItemView::SingleSelection);
     m_projectTable->setAlternatingRowColors(true);
-    m_projectTable->setShowGrid(true);
+    m_projectTable->setShowGrid(false);
+    m_projectTable->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     m_projectTable->setWordWrap(false);
     m_projectTable->verticalHeader()->setVisible(false);
     m_projectTable->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -288,80 +286,34 @@ void ProjectPanel::buildContentArea()
     auto* hh = m_projectTable->horizontalHeader();
     hh->setSectionsMovable(true);
     hh->setSectionsClickable(true);
-    hh->setSectionResizeMode(QHeaderView::Interactive);     // all columns
-    m_projectTable->setColumnWidth(0, 290);
-    m_projectTable->setColumnWidth(1, 400);                 // name - wide default
-    m_projectTable->setColumnWidth(2, 220);
-    m_projectTable->setColumnWidth(3, 140);
-    m_projectTable->setColumnWidth(4, 180);
-    m_projectTable->setColumnWidth(5, 300);
     hh->setDefaultAlignment(Qt::AlignCenter | Qt::AlignVCenter);
     // NAME header stays left-aligned with padding
     auto* nameHeaderItem = new QTableWidgetItem("NAME");
     nameHeaderItem->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     m_projectTable->setHorizontalHeaderItem(1, nameHeaderItem);
     hh->setHighlightSections(false);
-    hh->setStretchLastSection(true);                        // last col fills remainder
+    m_projectTable->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_projectTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    QFont headerFont(t.fontFamily, 18, t.weightBold);
-    hh->setFont(headerFont);
-    hh->setFixedHeight(52);
 
-    // Set minimum column widths based on widest header label
-    int minSectionW;
-    int minLastColW;
-    {
-        QFontMetrics fm(headerFont);
-        QStringList labels = {"THUMB", "NAME", "RESOLUTION", "FPS", "SIZE", "MODIFIED"};
-        int padding = 28;  // header padding + border
-        int maxLabelW = 50;
-        for (const auto& label : labels) {
-            int w = fm.horizontalAdvance(label) + padding;
-            if (w > maxLabelW) maxLabelW = w;
-        }
-        hh->setMinimumSectionSize(maxLabelW);
-        minSectionW = maxLabelW;
-        // Last column (MODIFIED) needs extra space for date content like "Yesterday 2:30 PM"
-        QFont dataFont(t.fontFamily, 22);
-        QFontMetrics dfm(dataFont);
-        minLastColW = dfm.horizontalAdvance("Yesterday 12:30 PM") + 40;
-        minLastColW = qMax(minLastColW, minSectionW);
-    }
-
-    // Clamp column resizes so the last column never gets pushed off-screen
-    connect(hh, &QHeaderView::sectionResized,
-            this, [this, minLastColW, minSectionW](int logicalIndex, int /*oldSize*/, int newSize) {
-        auto* hdr = m_projectTable->horizontalHeader();
-        int colCount = m_projectTable->columnCount();
-        int lastCol = colCount - 1;
-        // Don't clamp the stretch (last) column itself
-        if (logicalIndex == lastCol) return;
-
-        int viewportW = m_projectTable->viewport()->width();
-        // Compute max width this column can be: viewport minus all other non-last columns minus last col minimum
-        int otherColumnsW = 0;
-        for (int i = 0; i < colCount - 1; ++i) {
-            if (i == logicalIndex) continue;
-            if (!hdr->isSectionHidden(i))
-                otherColumnsW += hdr->sectionSize(i);
-        }
-        int maxAllowed = viewportW - otherColumnsW - minLastColW;
-        maxAllowed = qMax(maxAllowed, minSectionW);  // never below header label width
-
-        if (newSize > maxAllowed) {
-            hdr->blockSignals(true);
-            m_projectTable->setColumnWidth(logicalIndex, maxAllowed);
-            hdr->blockSignals(false);
-        }
+    // Older header states can restore stretch or fixed sizing. Keep the order
+    // and hidden columns, then enable independent resizing on every section.
+    auto settings = rt::appSettings();
+    const auto state = settings.value("ProjectPanel/HeaderState").toByteArray();
+    if (!state.isEmpty())
+        hh->restoreState(state);
+    hh->setStretchLastSection(false);
+    hh->setSectionResizeMode(QHeaderView::Interactive);
+    hh->setCascadingSectionResizes(false);
+    hh->setMinimumSectionSize(64);
+    hh->setToolTip(tr("Drag a divider to resize. Double-click to fit. Right-click for column options."));
+    m_projectColumnWidths = settings.value("ProjectPanel/ColumnWidths").toMap();
+    setProjectZoom(settings.value("ProjectPanel/ListZoom", 150).toInt());
+    connect(hh, &QHeaderView::sectionResized, this, [this](int col, int before, int after) {
+        // Hiding/showing a section also sends a resize with one zero dimension.
+        if (m_applyingColumnWidths || before <= 0 || after <= 0)
+            return;
+        m_projectColumnWidths.insert(QString::number(col), after * 100.0 / m_projectZoom);
     });
-
-    // Restore saved header layout from previous session
-    {
-        auto settings = rt::appSettings();
-        QByteArray savedState = settings.value("ProjectPanel/HeaderState").toByteArray();
-        if (!savedState.isEmpty())
-            hh->restoreState(savedState);
-    }
 
     // Header context menu -> toggle column visibility
     hh->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -372,7 +324,7 @@ void ProjectPanel::buildContentArea()
         // Columns: 0=thumb, 1=name, 2=resolution, 3=fps, 4=size, 5=modified
         QStringList names = {"", "NAME", "RESOLUTION", "FPS", "SIZE", "MODIFIED"};
         for (int col = 0; col < m_projectTable->columnCount(); ++col) {
-            if (col == 1) continue;  // NAME column always visible (it stretches)
+            if (col == 1) continue;  // NAME column always visible
             QString label = (col == 0) ? "THUMBNAIL" : names[col];
             auto* action = menu.addAction(label);
             action->setCheckable(true);
@@ -381,6 +333,11 @@ void ProjectPanel::buildContentArea()
                 m_projectTable->horizontalHeader()->setSectionHidden(col, !visible);
             });
         }
+        menu.addSeparator();
+        menu.addAction(tr("Reset column widths"), this, [this] {
+            m_projectColumnWidths.clear();
+            applyProjectColumnWidths();
+        });
         menu.exec(hdr->mapToGlobal(pos));
     });
 
@@ -497,6 +454,30 @@ void ProjectPanel::buildContentArea()
 
     // Install event filter on content area to close side panel on click
     m_contentArea->installEventFilter(this);
+}
+
+void ProjectPanel::setProjectZoom(int percent)
+{
+    if (percent < 100 || percent > 200 || percent % 25 != 0)
+        percent = 150;
+    if (percent == m_projectZoom)
+        return;
+    const bool changing = m_projectZoom != 0;
+    m_projectZoom = percent;
+    if (changing)
+        rt::appSettings().setValue("ProjectPanel/ListZoom", percent);
+
+    // Apply metrics before inserting items so new and refreshed rows match.
+    m_projectTable->setStyleSheet(QStringLiteral(
+        R"(QTableWidget{background:#1e2126;alternate-background-color:#22252b;selection-background-color:#354e6d;selection-color:white;border:none;outline:0;}
+           QTableWidget::item{border-bottom:1px solid #30343b;padding:3px;}
+           QHeaderView::section{background:#181b20;color:#a8b1c0;border:none;border-right:2px solid #464d58;font:600 %1px 'Segoe UI';padding:7px;}
+           QHeaderView::section:hover{background:#262c34;border-right-color:#79a6d6;})").arg(projectPixels(13)));
+    m_projectTable->verticalHeader()->setDefaultSectionSize(projectPixels(108));
+    m_projectTable->horizontalHeader()->setFixedHeight(projectPixels(40));
+    applyProjectColumnWidths();
+    if (changing)
+        rebuildTable();
 }
 
 } // namespace rt

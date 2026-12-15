@@ -1,7 +1,6 @@
 /*
  * MediaFileEncoderBase — shared machinery for the character-conversion
- * encoders (ChromaKeyEncoder, HWAlphaEncoder, ProResAlphaEncoder,
- * VP9AlphaEncoder).
+ * encoders (ChromaKeyEncoder, HWAlphaEncoder, ProResAlphaEncoder).
  *
  * Unlike the export-side encoders (export/FfmpegEncoderBase, which hand
  * packets to a separate Muxer), these write a complete media FILE
@@ -58,9 +57,6 @@ protected:
     [[nodiscard]] virtual const char* logName() const noexcept = 0;
 
 #ifdef ROUNDTABLE_HAS_FFMPEG
-    /// Probe: open a tiny h264_nvenc CUDA encoder to confirm NVENC works.
-    /// `logTag` names the caller in the probe's log lines.
-    static bool probeNvencH264(const char* logTag);
 
     /// avformat_alloc_output_context2 for `formatName` ("mp4"/"mov"/"webm").
     bool createOutputContainer(const std::filesystem::path& path,

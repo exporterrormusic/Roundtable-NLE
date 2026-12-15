@@ -153,7 +153,6 @@ void EffectControlsPanel::clearPropertyTree()
     m_cropSection = nullptr;
     m_opacitySection = nullptr;
     m_timeRemapSection = nullptr;
-    m_effectsContainer = nullptr;
     m_posXSpin = nullptr;
     m_posYSpin = nullptr;
     m_scaleSpin = nullptr;

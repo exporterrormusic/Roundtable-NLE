@@ -84,10 +84,6 @@ public:
     /// Release a shared allocation back to the pool (or destroy if pool is full).
     void free(std::unique_ptr<SharedAllocation> alloc);
 
-    /// Set the maximum number of pooled (idle) allocations.
-    /// Default is computed from GPU VRAM in init() (typically 8–16).
-    void setPoolCapacity(size_t cap) noexcept { m_poolCapacity = cap; }
-
     /// Copy NV12 planes from CUDA device memory to the shared Vulkan buffer.
     /// srcY/srcUV are raw CUDA device pointers (CUdeviceptr cast to void*).
     /// This is a GPU→GPU copy — no PCIe transfer involved.

@@ -17,6 +17,7 @@
 #include "timeline/Track.h"
 
 #include "CompositeEngine.h"
+#include "EnvVar.h"
 #include "GpuContext.h"
 #include "SpineRenderer.h"
 
@@ -234,7 +235,7 @@ CompositeService::SpineLayerResult CompositeService::buildSpineClipLayer(
                                 // ROUNDTABLE_SPINE_DIAG env var is set, since
                                 // it's a one-off investigation tool.
                                 static const bool s_spineDiagEnabled =
-                                    std::getenv("ROUNDTABLE_SPINE_DIAG") != nullptr;
+                                    envVar("ROUNDTABLE_SPINE_DIAG").has_value();
                                 if (s_spineDiagEnabled) {
                                     auto blendLetter = [](SpineBlendMode m) -> char {
                                         switch (m) {

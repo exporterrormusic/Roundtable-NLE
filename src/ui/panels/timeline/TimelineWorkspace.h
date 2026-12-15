@@ -211,10 +211,6 @@ public:
     /// Does nothing if already open.
     void openSequenceTab(size_t index);
 
-    /// Copy the live tab set into the Project model. Save paths call this as
-    /// a final guard so serialization never relies on a delayed UI refresh.
-    void syncSequenceTabStateToProject();
-
     /// Insert a nested sequence clip at the playhead on the first targeted video track.
     void nestSequence(size_t sequenceIndex, const QString& sequenceName);
 
@@ -239,7 +235,6 @@ public:
     [[nodiscard]] EffectControlsPanel* effectControlsPanel() const noexcept { return m_effectControlsPanel; }
     [[nodiscard]] EffectsPanel*     effectsPanel()     const noexcept { return m_effectsPanel; }
     [[nodiscard]] HistoryPanel*     historyPanel()     const noexcept { return m_historyPanel; }
-    [[nodiscard]] ScopesPanel*      scopesPanel()      const noexcept { return m_scopesPanel; }
     [[nodiscard]] CharactersPanel*   charactersPanel()   const noexcept { return m_charactersPanel; }
     [[nodiscard]] LibraryPanel*      libraryPanel()      const noexcept { return m_libraryPanel; }
     [[nodiscard]] VoiceGenerationPanel* voiceGenerationPanel() const noexcept { return m_voiceGenerationPanel; }
@@ -257,7 +252,6 @@ public:
     [[nodiscard]] GraphicsEditorPanel* graphicsEditorPanel() const noexcept { return m_GraphicsEditorPanel; }
     [[nodiscard]] ColorGradingPanel*   colorGradingPanel()   const noexcept { return m_ColorGradingPanel; }
     [[nodiscard]] CaptionsPanel*       captionsPanel()       const noexcept { return m_captionsPanel; }
-    [[nodiscard]] TierListPanel*       tierListPanel()       const noexcept { return m_tierListPanel; }
     [[nodiscard]] SelectionState&       selection()       noexcept { return m_selection; }
     [[nodiscard]] const SelectionState& selection() const noexcept { return m_selection; }
     /// Points the clip panels at a clip or releases them (see
@@ -275,21 +269,12 @@ public:
     /// once per event-loop turn). `allSequences` for edits that may touch a
     /// sequence other than the active one (undo/redo, sequence add/remove).
     void markSnapshotDirty(bool allSequences = false);
-    /// Publish pending model changes now, so a render requested from the UI
-    /// thread sees the very latest edit.
-    void publishSnapshotNow();
     /// The render snapshot including every edit made so far (publishes
     /// pending ones first). Export jobs share it instead of copying the
     /// project. UI thread only.
     [[nodiscard]] std::shared_ptr<const RenderSnapshot> publishedSnapshot();
     /// Apply all UI/cache consequences of a completed edit in a stable order.
     void applyEditImpact(const EditImpact& impact = {});
-    /// A3: drop only LRU entries whose tick is in [fromTick, toTick].
-    /// Edit commands that affect a known time slice (trim, split, ripple
-    /// of a single clip) should call this instead of the full-flush form,
-    /// to keep cached frames outside the affected range alive across
-    /// stepping/scrubbing — a major Premiere-vs-current responsiveness gap.
-    void invalidateCompositeCacheRange(int64_t fromTick, int64_t toTick);
     /// Warm the audio decode cache asynchronously (post-edit work).
     void warmAudioCacheAsync();
     /// Sync the ProgramMonitor MiniTimeline in/out from the Timeline.
@@ -324,9 +309,6 @@ public:
 
     /// Ensure all audio sources are loaded (blocking decode on cache miss).
     void ensureAudioSourcesLoaded();
-
-    /// Direct access to the audio playback service.
-    [[nodiscard]] AudioPlaybackService* audioPlayback() const noexcept { return m_audioPlayback.get(); }
 
     /// Call after undo/redo to refresh composite cache and transform overlay.
     void refreshAfterUndoRedo();
@@ -409,9 +391,6 @@ public:
 signals:
     /// Emitted when the user clicks a sequence tab.
     void sequenceTabChanged(size_t index);
-
-    /// Emitted when the user closes a sequence tab.
-    void sequenceTabClosed(size_t index);
 
     /// Emitted when the user requests renaming a sequence tab.
     void sequenceTabRenameRequested(size_t index);
@@ -532,10 +511,6 @@ private:
     // Dock widgets (owned by m_innerMainWindow)
     QMap<QString, QDockWidget*> m_dockWidgets;
 
-    // Legacy splitter pointers (no longer used, kept for compat)
-    QSplitter*        m_verticalSplitter{nullptr};
-    QSplitter*        m_topSplitter{nullptr};
-
     bool m_panelsBuilt{false};
 
     // ── Panel maximize (Premiere Pro tilde key) ─────────────────────────
@@ -557,7 +532,6 @@ private:
     // .cpp files that implement TimelineWorkspace methods can still call).
     void loadAudioSources(bool allowBlockingMisses = true);
     void scheduleAudioPlaybackWindowRefresh();
-    void logTimelineAudioPerfSnapshot(const char* reason);
     void relinkMedia(const QString& oldPath, const QString& newPath);
     // warmAudioCacheAsync() moved to the public binder-accessor block above.
     bool m_audioWindowRefreshScheduled{false};
@@ -726,9 +700,6 @@ public:
     /// workspace is found during project open — the saved layout should
     /// take priority over the USE_AS_DEFAULT preset.
     void cancelPendingDefaultLayoutReset();
-
-    /// Access the dock layout manager.
-    [[nodiscard]] DockLayoutManager* dockLayoutManager() const noexcept;
 
 protected:
     void showEvent(QShowEvent* event) override;

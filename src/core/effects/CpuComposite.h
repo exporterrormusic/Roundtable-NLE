@@ -1,7 +1,7 @@
 /*
- * CpuComposite.h - CPU pixel blending and mask rasterization.
- * Pure CPU code (no Vulkan) used by the GPU compositor's CPU paths and by
- * the mask engine; lives in core so it can be built and tested alone.
+ * CpuComposite.h - CPU mask rasterization.
+ * Pure CPU code (no Vulkan) used by the GPU compositor and the mask engine;
+ * lives in core so it can be built and tested alone.
  */
 #pragma once
 
@@ -11,21 +11,6 @@
 #include <vector>
 
 namespace rt {
-
-/// Alpha-blend a source BGRA layer onto a destination BGRA buffer
-/// with affine transform (position, scale, rotation).
-/// Source is fill-to-output (covers entire output, may crop edges) first,
-/// then clip transforms applied.
-void blitLayerWithTransform(
-    uint8_t* dst, uint32_t dstW, uint32_t dstH,
-    const uint8_t* src, uint32_t srcW, uint32_t srcH, uint32_t srcStride,
-    float opacity,
-    float posXPx, float posYPx,     // position offset in output pixels
-    float scX, float scY,           // scale multiplier (1.0 = normal)
-    float rotDeg,                   // rotation in degrees
-    float cropL = 0.0f, float cropR = 0.0f,  // crop percentages (0-100)
-    float cropT = 0.0f, float cropB = 0.0f,
-    bool containFit = false);       // true = contain fit, false = cover fit
 
 /// Optional affine mapping from normalized mask space (0–1) into the
 /// rasterization target's pixel grid:

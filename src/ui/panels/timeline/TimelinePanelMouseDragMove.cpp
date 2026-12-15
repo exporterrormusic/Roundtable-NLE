@@ -206,7 +206,6 @@ void TimelinePanel::continuePendingClipClick(QPointF pos)
     if (idx < track->clipCount()) {
         const Clip* clip = track->clip(idx);
         m_dragOriginalIn = clip->timelineIn();
-        m_dragOriginalSourceIn = clip->sourceIn();
         m_dragOriginalDuration = clip->duration();
 
         // Use the drag-start position (where user first clicked) to

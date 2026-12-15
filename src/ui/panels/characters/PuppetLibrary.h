@@ -10,7 +10,7 @@
  * "assets/png_characters/Alice/default/closed_open.png") with forward slashes
  * so projects stay portable.
  *
- * Shared by the creation/listing UI (PuppetLibraryPanel, PuppetCreatorDialog)
+ * Shared by the creation/listing UI (PuppetLibraryPanel)
  * and the timeline drop handler.
  */
 

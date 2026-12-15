@@ -54,7 +54,6 @@
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Transition.h"
-#include "timeline/VideoClip.h"
 
 #include "effects/ChromaKey.h"
 #include "cache/FrameCache.h"

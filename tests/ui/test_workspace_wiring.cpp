@@ -18,24 +18,31 @@
 #include "command/CommandStack.h"
 #include "command/commands/ClipCommands.h"
 #include "edit/EditSession.h"
+#include "effects/ColorGrading.h"
+#include "effects/Effect.h"
 #include "panels/effects/ColorGradingPanel.h"
 #include "panels/effects/EffectControlsPanel.h"
 #include "panels/effects/GraphicsEditorPanel.h"
 #include "panels/monitors/ProgramMonitor.h"
+#include "panels/project/ProjectBin.h"
 #include "panels/properties/PropertiesPanel.h"
+#include "panels/timeline/DockBehavior.h"
 #include "panels/timeline/TimelinePanel.h"
 #include "panels/timeline/TimelineWorkspace.h"
 #include "playback/EngineContracts.h"
 #include "playback/PlaybackController.h"
 #include "project/Project.h"
+#include "Settings.h"
 #include "spine/ShotPreset.h"
 #include "timeline/AudioClip.h"
 #include "timeline/EditOperations.h"
 #include "timeline/GraphicClip.h"
+#include "timeline/SequenceClip.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/VideoClip.h"
 #include "widgets/MiniTimeline.h"
+#include "widgets/MediaDragTreeWidget.h"
 #include "cache/FrameCache.h"
 #include "panels/monitors/SourceMonitor.h"
 #include "playback/MediaPool.h"
@@ -49,13 +56,21 @@
 
 #include <QApplication>
 #include <QDockWidget>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QKeyEvent>
+#include <QLineEdit>
+#include <QMouseEvent>
 #include <QLabel>
 #include <QMainWindow>
+#include <QSplitter>
+#include <QTemporaryDir>
+#include <QSettings>
 #include <QStringList>
 #include <QTabBar>
+#include <QTest>
 #include <QToolButton>
+#include <QTreeWidgetItemIterator>
 
 #include <algorithm>
 #include <filesystem>
@@ -65,14 +80,35 @@
 #include <future>
 #include <thread>
 
+// Feed the same drag coordinates through the production watcher without
+// moving the desktop cursor or depending on the platform's mouse grab.
+struct DockDragTestAccess {
+    static QWidget* preview(DockEdgeDragWatcher& w) { return w.m_overlay; }
+    static QDockWidget* hover(DockEdgeDragWatcher& w, QPoint pos) {
+        w.updateEdgeHighlight(pos);
+        return w.m_dropTarget;
+    }
+    static void release(DockEdgeDragWatcher& w, QPoint pos) { w.finishDrag(pos); }
+};
+
 namespace {
 
 void ensureApp()
 {
     static int argc = 1;
     static const char* argv[] = {"test_workspace_wiring"};
-    if (!QApplication::instance())
+    // A workspace opens in the saved layout of whoever runs the tests. Start
+    // every one from the stock layout instead, in a disposable store.
+    static QTemporaryDir settings;
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settings.path());
+    rt::appSettings().clear();
+    if (!QApplication::instance()) {
+        // On the real desktop the mouse and other windows can take the focus.
+        qputenv("QT_QPA_PLATFORM", "offscreen");
         new QApplication(argc, const_cast<char**>(argv));
+    }
 }
 
 // A project with two sequences, a clip on V1 of the first, and a workspace
@@ -163,6 +199,259 @@ QString dockLayoutFingerprint(const rt::TimelineWorkspace& ws)
 
 } // namespace
 
+TEST(WorkspaceWiring, DockPreviewStaysVisibleAndWorkspaceSwitchCancelsRelease)
+{
+    Rig rig;
+    auto& ws = *rig.ws;
+    ws.applyDualMonitorLayout();
+    QTest::qWait(25);
+    auto* watcher = ws.findChild<DockEdgeDragWatcher*>();
+    auto* bin = ws.dockForPanel("Project Bin");
+    auto* program = ws.dockForPanel("Program Monitor");
+    ASSERT_TRUE(watcher && bin && program);
+    auto* host = qobject_cast<QMainWindow*>(program->parentWidget());
+    ASSERT_TRUE(host);
+    bin->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::TopDockWidgetArea);
+    const auto areas = bin->allowedAreas();
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QSettings saved(dir.filePath("saved.ini"), QSettings::IniFormat);
+    ws.saveDockLayout(saved);
+    struct Events final : QObject {
+        int shows = 0, hides = 0;
+        bool eventFilter(QObject*, QEvent* event) override {
+            if (event->type() == QEvent::Show) ++shows;
+            if (event->type() == QEvent::Hide) ++hides;
+            return false;
+        }
+    } events;
+    auto* preview = DockDragTestAccess::preview(*watcher);
+    preview->installEventFilter(&events);
+    bin->setFloating(true);
+    QTest::qWait(20);
+    watcher->beginExternalDrag(bin);
+    const auto center = program->mapToGlobal(program->rect().center());
+    const auto split = program->mapToGlobal(QPoint(10, program->height() / 2));
+    const auto edge = ws.mapToGlobal(QPoint(2, ws.height() / 2));
+    for (int i = 0; i < 20; ++i)
+        ASSERT_EQ(DockDragTestAccess::hover(*watcher, center), program);
+    const auto full = preview->size();
+    EXPECT_EQ(DockDragTestAccess::hover(*watcher, split), program);
+    EXPECT_LT(preview->width(), full.width());
+    EXPECT_EQ(DockDragTestAccess::hover(*watcher, edge), nullptr);
+    EXPECT_EQ(DockDragTestAccess::hover(*watcher, center), program);
+    EXPECT_EQ(preview->size(), full);
+    EXPECT_EQ(events.shows, 1);
+    EXPECT_EQ(events.hides, 0);
+    EXPECT_EQ(DockDragTestAccess::hover(*watcher, ws.mapToGlobal(QPoint(-60, -60))), nullptr);
+    EXPECT_TRUE(preview->isHidden());
+    EXPECT_EQ(events.hides, 1);
+    DockDragTestAccess::release(*watcher, center);
+    ASSERT_TRUE(bin->property("_rt_edgeDrop").toBool());
+    ASSERT_TRUE(ws.restoreDockLayout(saved));
+    QTest::qWait(30);
+    EXPECT_FALSE(bin->property("_rt_edgeDrop").toBool());
+    EXPECT_EQ(bin->allowedAreas(), areas);
+    EXPECT_FALSE(bin->isFloating());
+    EXPECT_EQ(host->dockWidgetArea(bin), Qt::LeftDockWidgetArea);
+    EXPECT_FALSE(host->tabifiedDockWidgets(program).contains(bin));
+
+    // A completed drop still joins the target tab group.
+    bin->setFloating(true);
+    QTest::qWait(20);
+    watcher->beginExternalDrag(bin);
+    DockDragTestAccess::release(*watcher, program->mapToGlobal(program->rect().center()));
+    QTest::qWait(30);
+    EXPECT_FALSE(bin->isFloating());
+    EXPECT_TRUE(host->tabifiedDockWidgets(program).contains(bin));
+    EXPECT_EQ(bin->allowedAreas(), areas);
+}
+
+TEST(WorkspaceWiring, DockWatcherLeavesOtherTabBarsAndHiddenBarsAlone)
+{
+    Rig rig;
+    auto* sequence = rig.sequenceTabs();
+    ASSERT_NE(sequence, nullptr);
+    QTabBar secondary(rig.ws->projectBin());
+    secondary.addTab("Source Monitor"); // A name collision is not a dock.
+    auto check = [](QTabBar* bar) {
+        bar->setElideMode(Qt::ElideRight);
+        bar->setExpanding(true);
+        bar->setUsesScrollButtons(false);
+        bar->hide();
+        QEvent change(QEvent::LayoutRequest);
+        QApplication::sendEvent(bar, &change);
+        EXPECT_TRUE(bar->isHidden());
+        EXPECT_EQ(bar->elideMode(), Qt::ElideRight);
+        EXPECT_TRUE(bar->expanding());
+        EXPECT_FALSE(bar->usesScrollButtons());
+        EXPECT_FALSE(bar->property("roundtableDockTabBar").toBool());
+    };
+    check(&secondary);
+    check(sequence);
+}
+
+TEST(WorkspaceWiring, DockHoverRetainsFocusWithinPanelAndDuringTextEntry)
+{
+    Rig rig;
+    auto* bin = rig.ws->dockForPanel("Project Bin");
+    auto* program = rig.ws->dockForPanel("Program Monitor");
+    ASSERT_TRUE(bin && program);
+    rig.ws->applyDualMonitorLayout();
+    QApplication::setActiveWindow(rig.ws.get());
+    QWidget focused(bin->widget());
+    QLineEdit entry(bin->widget());
+    focused.show();
+    entry.show();
+    auto enter = [](QWidget* widget) {
+        QEnterEvent event(QPointF(1, 1), QPointF(1, 1), widget->mapToGlobal(QPoint(1, 1)));
+        QApplication::sendEvent(widget, &event);
+    };
+    focused.setFocus();
+    ASSERT_TRUE(focused.hasFocus());
+    enter(bin->widget());
+    EXPECT_TRUE(focused.hasFocus());
+    entry.setFocus();
+    ASSERT_TRUE(entry.hasFocus());
+    enter(program->widget());
+    EXPECT_TRUE(entry.hasFocus());
+    focused.setFocus();
+    enter(program->widget());
+    EXPECT_TRUE(program->widget()->hasFocus() ||
+                program->widget()->isAncestorOf(QApplication::focusWidget()));
+}
+
+TEST(WorkspaceWiring, DockTabReorderStillDetachesThePressedPanel)
+{
+    Rig rig;
+    rig.ws->applyDualMonitorLayout();
+    auto* watcher = rig.ws->findChild<DockEdgeDragWatcher*>();
+    auto* program = rig.ws->dockForPanel("Program Monitor");
+    auto* source = rig.ws->dockForPanel("Source Monitor");
+    ASSERT_TRUE(watcher && program && source);
+    auto* host = qobject_cast<QMainWindow*>(program->parentWidget());
+    ASSERT_NE(host, nullptr);
+    host->tabifyDockWidget(program, source);
+    program->raise();
+    QTest::qWait(30);
+    QTabBar* bar = nullptr;
+    int index = -1;
+    for (auto* tabs : rig.ws->findChildren<QTabBar*>()) {
+        if (!tabs->property("roundtableDockTabBar").toBool() || !tabs->isVisible()) continue;
+        for (int i = 0; i < tabs->count(); ++i) {
+            if (tabs->tabText(i) == program->windowTitle()) {
+                bar = tabs;
+                index = i;
+            }
+        }
+    }
+    ASSERT_TRUE(bar);
+    ASSERT_EQ(bar->count(), 2);
+    const auto pos = bar->tabRect(index).center();
+    QMouseEvent press(QEvent::MouseButtonPress, pos, bar->mapToGlobal(pos),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(bar, &press);
+    bar->moveTab(index, 1 - index);
+    const auto outside = pos + QPoint(0, 80);
+    QMouseEvent move(QEvent::MouseMove, outside, bar->mapToGlobal(outside),
+                     Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(bar, &move);
+    EXPECT_TRUE(program->isFloating());
+    EXPECT_FALSE(source->isFloating());
+    watcher->cancelTracking();
+}
+
+TEST(WorkspaceWiring, DockSwitchSupersedesPendingRestoreAndKeepsClosedFloatingPanel)
+{
+    Rig rig;
+    auto& ws = *rig.ws;
+    auto* bin = ws.dockForPanel("Project Bin");
+    auto* source = ws.dockForPanel("Source Monitor");
+    ASSERT_TRUE(bin && source);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QSettings normal(dir.filePath("normal.ini"), QSettings::IniFormat);
+    QSettings custom(dir.filePath("custom.ini"), QSettings::IniFormat);
+    ws.saveDockLayout(normal);
+    bin->setFloating(true);
+    bin->hide();
+    ws.hide();
+    ws.saveDockLayout(custom);
+    EXPECT_TRUE(custom.value("closedDocks").toStringList().contains("Project Bin"));
+    EXPECT_FALSE(custom.value("closedDocks").toStringList().contains("Source Monitor"));
+    EXPECT_FALSE(custom.value("floatingDocks/Project Bin/geometry").toByteArray().isEmpty());
+    ASSERT_TRUE(ws.restoreDockLayout(normal));
+    ws.show();
+    ASSERT_TRUE(ws.restoreDockLayout(custom));
+    QTest::qWait(50);
+    EXPECT_TRUE(bin->isFloating());
+    EXPECT_TRUE(bin->isHidden());
+    EXPECT_FALSE(source->isHidden());
+    ASSERT_TRUE(ws.restoreDockLayout(normal));
+    QTest::qWait(30);
+    EXPECT_FALSE(bin->isFloating());
+    EXPECT_FALSE(bin->isHidden());
+}
+
+TEST(WorkspaceWiring, EdgePanelsReturnToTheirSavedHostAndOrder)
+{
+    Rig rig;
+    auto& ws = *rig.ws;
+    auto* source = ws.dockForPanel("Source Monitor");
+    auto* effects = ws.dockForPanel("Effect Controls");
+    auto* bin = ws.dockForPanel("Project Bin");
+    ASSERT_TRUE(source && effects && bin);
+    auto* host = qobject_cast<QMainWindow*>(source->parentWidget());
+    ASSERT_NE(host, nullptr);
+    auto* columns = qobject_cast<QSplitter*>(host->parentWidget());
+    ASSERT_NE(columns, nullptr);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QSettings plain(dir.filePath("plain.ini"), QSettings::IniFormat);
+    QSettings edges(dir.filePath("edges.ini"), QSettings::IniFormat);
+    ws.saveDockLayout(plain);
+    const auto original = dockLayoutFingerprint(ws);
+
+    for (auto* dock : {bin, source, effects}) {
+        auto* edge = new QMainWindow;
+        edge->setObjectName("EdgeColumn");
+        edge->setAnimated(false);
+        columns->insertWidget(dock == bin ? 0 : columns->count(), edge);
+        host->removeDockWidget(dock);
+        edge->addDockWidget(Qt::TopDockWidgetArea, dock);
+        edge->show();
+        dock->show();
+    }
+    columns->setSizes({260, 720, 260, 360});
+    QTest::qWait(25);
+    const auto widths = columns->sizes();
+    ws.saveDockLayout(edges);
+    ASSERT_EQ(edges.value("edgeColumns").toStringList().size(), 3);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass);
+        ASSERT_TRUE(ws.restoreDockLayout(plain));
+        QTest::qWait(25);
+        EXPECT_EQ(columns->count(), 1);
+        for (auto* dock : {bin, source, effects}) {
+            EXPECT_EQ(dock->parentWidget(), host) << dock->objectName().toStdString();
+            EXPECT_NE(host->dockWidgetArea(dock), Qt::NoDockWidgetArea);
+        }
+        EXPECT_EQ(dockLayoutFingerprint(ws), original);
+        ASSERT_TRUE(ws.restoreDockLayout(edges));
+        QTest::qWait(25);
+        ASSERT_EQ(columns->count(), 4);
+        EXPECT_EQ(columns->widget(0), bin->parentWidget());
+        EXPECT_EQ(columns->widget(1), host);
+        EXPECT_EQ(columns->widget(2), source->parentWidget());
+        EXPECT_EQ(columns->widget(3), effects->parentWidget());
+        const auto restored = columns->sizes();
+        ASSERT_EQ(restored.size(), widths.size());
+        for (qsizetype i = 0; i < widths.size(); ++i)
+            EXPECT_NEAR(restored[i], widths[i], 2) << "column " << i;
+    }
+}
+
 TEST(WorkspaceWiring, BuildCreatesTheStockDockLayout)
 {
     Rig rig;
@@ -200,6 +489,220 @@ TEST(WorkspaceWiring, FocusingAClipSelectsItAndBindsEffectControls)
     EXPECT_EQ(rig.ws->selection().clipIdx, 0u);
     // Effect Controls is the front tab of its group: bound on click.
     EXPECT_EQ(rig.ws->effectControlsPanel()->clip(), rig.clip);
+}
+
+// Premiere: click an effect in Effect Controls, Ctrl+C, click another clip,
+// Ctrl+V -> the EFFECT lands on that clip; the timeline is untouched.
+TEST(WorkspaceWiring, CopiedEffectPastesOntoTheNextSelectedClip)
+{
+    Rig rig;
+    auto source = std::make_unique<rt::VideoClip>();
+    source->setDuration(48000);
+    source->setTimelineIn(96000);
+    source->effects().addEffect(rt::createEffect(rt::EffectType::Blur));
+    rt::Clip* blurred = rig.v1->addClip(std::move(source));
+    rt::Clip* target = rig.clip;
+    const size_t clipsBefore = rig.v1->clipCount();
+    auto* panel = rig.ws->timelinePanel();
+    auto* ec = rig.ws->effectControlsPanel();
+    auto selectOnly = [&](rt::Clip* clip) {
+        panel->selection().clear();
+        panel->selection().selectClip(rt::ClipRef{rig.v1Index(), clip->id()});
+        emit panel->selectionChanged();
+        QApplication::processEvents();
+    };
+    auto pressCtrl = [](Qt::Key key) {
+        QWidget* to = QApplication::focusWidget();
+        ASSERT_NE(to, nullptr);
+        QTest::keyClick(to, key, Qt::ControlModifier);
+        QApplication::processEvents();
+    };
+
+    rig.ws->activateWindow();
+    QApplication::setActiveWindow(rig.ws.get());
+    selectOnly(blurred);
+    ASSERT_EQ(ec->clip(), blurred);
+    QLabel* title = nullptr;
+    for (auto* label : ec->findChildren<QLabel*>())
+        if (label->text() == QStringLiteral("Gaussian Blur") && label->isVisible()) title = label;
+    ASSERT_NE(title, nullptr);
+    QTest::mouseClick(title, Qt::LeftButton, Qt::NoModifier, QPoint(4, 4));
+    QApplication::processEvents();
+    ASSERT_TRUE(ec->hasSelectedEffect());
+
+    pressCtrl(Qt::Key_C);
+    EXPECT_TRUE(ec->hasCopiedEffect()) << "focus: "
+        << (QApplication::focusWidget()
+            ? QApplication::focusWidget()->metaObject()->className() : "none");
+    EXPECT_TRUE(panel->clipboard().empty());
+
+    selectOnly(target);
+    ASSERT_EQ(ec->clip(), target);
+    pressCtrl(Qt::Key_V);
+    EXPECT_EQ(rig.v1->clipCount(), clipsBefore);
+    ASSERT_EQ(target->effects().effectCount(), 1u);
+    EXPECT_EQ(target->effects().effect(0).effectType(), rt::EffectType::Blur);
+}
+
+TEST(WorkspaceWiring, ColorPanelGradeAppearsInEffectControlsWithoutReselect)
+{
+    Rig rig;
+    auto* panel = rig.ws->timelinePanel();
+    auto* ec = rig.ws->effectControlsPanel();
+    auto* color = rig.ws->colorGradingPanel();
+    ASSERT_NE(color, nullptr);
+    panel->selection().selectClip(rt::ClipRef{rig.v1Index(), rig.clip->id()});
+    emit panel->selectionChanged();
+    QApplication::processEvents();
+    ASSERT_EQ(ec->clip(), rig.clip);
+    ASSERT_EQ(color->clip(), rig.clip);
+    ASSERT_EQ(rig.clip->effects().effectCount(), 0u);
+    auto gradeRowShown = [&] {
+        for (auto* label : ec->findChildren<QLabel*>())
+            if (label->text() == QStringLiteral("Color Grading")) return true;
+        return false;
+    };
+    ASSERT_FALSE(gradeRowShown());
+
+    // A committed edit in the Color panel, as a typed value or a scrub does.
+    QDoubleSpinBox* spin = nullptr;
+    for (auto* box : color->findChildren<QDoubleSpinBox*>())
+        if (box->metaObject()->indexOfSignal("valueCommitted(double,double)") >= 0) {
+            spin = box;
+            break;
+        }
+    ASSERT_NE(spin, nullptr);
+    const double before = spin->value();
+    const double after = before + 10.0 <= spin->maximum() ? before + 10.0 : before - 10.0;
+    spin->setValue(after);
+    ASSERT_TRUE(QMetaObject::invokeMethod(spin, "valueCommitted",
+                                          Q_ARG(double, before), Q_ARG(double, after)));
+    QApplication::processEvents();
+
+    ASSERT_EQ(rig.clip->effects().effectCount(), 1u);
+    EXPECT_EQ(rig.clip->effects().effect(0).effectType(), rt::EffectType::ColorGrading);
+    EXPECT_EQ(ec->clip(), rig.clip);
+    EXPECT_TRUE(gradeRowShown());
+}
+
+// Switching a section off on one clip must not leak into the next clip's
+// first grade (it used to: every later grade had Basic Correction off and
+// Exposure, Contrast etc. did nothing).
+TEST(WorkspaceWiring, ColorPanelSectionSwitchDoesNotCarryToTheNextClip)
+{
+    Rig rig;
+    auto other = std::make_unique<rt::VideoClip>();
+    other->setDuration(48000);
+    other->setTimelineIn(96000);
+    rt::Clip* second = rig.v1->addClip(std::move(other));
+    auto* panel = rig.ws->timelinePanel();
+    auto* color = rig.ws->colorGradingPanel();
+    ASSERT_NE(color, nullptr);
+    auto selectOnly = [&](rt::Clip* clip) {
+        panel->selection().clear();
+        panel->selection().selectClip(rt::ClipRef{rig.v1Index(), clip->id()});
+        emit panel->selectionChanged();
+        QApplication::processEvents();
+    };
+    auto sectionSwitches = [&] {
+        std::vector<QToolButton*> switches;
+        for (auto* button : color->findChildren<QToolButton*>())
+            if (button->isCheckable() && button->text().isEmpty()) switches.push_back(button);
+        return switches;
+    };
+    auto commitEdit = [&] {
+        for (auto* box : color->findChildren<QDoubleSpinBox*>())
+            if (box->metaObject()->indexOfSignal("valueCommitted(double,double)") >= 0) {
+                const double before = box->value();
+                const double after = before + 10.0 <= box->maximum() ? before + 10.0 : before - 10.0;
+                box->setValue(after);
+                QMetaObject::invokeMethod(box, "valueCommitted",
+                                          Q_ARG(double, before), Q_ARG(double, after));
+                QApplication::processEvents();
+                return true;
+            }
+        return false;
+    };
+
+    selectOnly(rig.clip);
+    auto switches = sectionSwitches();
+    ASSERT_GE(switches.size(), 6u);
+    switches[0]->click();   // Basic Correction off on the first clip
+    QApplication::processEvents();
+    ASSERT_EQ(rig.clip->effects().effectCount(), 1u);
+    EXPECT_FALSE(static_cast<rt::ColorGrading&>(rig.clip->effects().effect(0)).basicEnabled());
+
+    selectOnly(second);
+    for (auto* button : sectionSwitches()) EXPECT_TRUE(button->isChecked());
+    ASSERT_TRUE(commitEdit());
+    ASSERT_EQ(second->effects().effectCount(), 1u);
+    auto& grade = static_cast<rt::ColorGrading&>(second->effects().effect(0));
+    EXPECT_TRUE(grade.basicEnabled());
+    EXPECT_TRUE(grade.creativeEnabled());
+    EXPECT_TRUE(grade.wheelsEnabled());
+    EXPECT_TRUE(grade.curvesEnabled());
+    EXPECT_TRUE(grade.hslEnabled());
+    EXPECT_TRUE(grade.vignetteEnabled());
+
+    // Back on the first clip, its own switch state shows again.
+    selectOnly(rig.clip);
+    EXPECT_FALSE(sectionSwitches()[0]->isChecked());
+}
+
+// Keyframes on a slowed clip's last frame are selected by dragging past the
+// mini-timeline's right edge; the drag ends over another panel, and hover
+// focus goes there. Delete must still remove the keyframes, not the clip.
+TEST(WorkspaceWiring, DeleteRemovesEndKeyframesNotTheClipWhenFocusDrifts)
+{
+    Rig rig;
+    rig.clip->setSpeed(0.5);
+    rig.clip->setDuration(96000);
+    rig.clip->positionX().addKeyframe(0, 0.0f);
+    rig.clip->positionX().addKeyframe(rig.clip->duration(), 100.0f);
+    auto* panel = rig.ws->timelinePanel();
+    auto* ec = rig.ws->effectControlsPanel();
+    panel->selection().selectClip(rt::ClipRef{rig.v1Index(), rig.clip->id()});
+    emit panel->selectionChanged();
+    QApplication::processEvents();
+    ASSERT_EQ(ec->clip(), rig.clip);
+
+    auto* minitimeline = ec->findChild<rt::KeyframeTimeline*>();
+    ASSERT_NE(minitimeline, nullptr);
+    ASSERT_TRUE(minitimeline->isVisible());
+    auto send = [&](QEvent::Type type, QPoint pos, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, QPointF(pos), QPointF(minitimeline->mapToGlobal(pos)),
+                          Qt::LeftButton, buttons, Qt::NoModifier);
+        QApplication::sendEvent(minitimeline, &event);
+        QApplication::processEvents();
+    };
+    // Marquee from the middle (no keys there) to beyond the right edge.
+    const int w = minitimeline->width();
+    const int h = minitimeline->height();
+    send(QEvent::MouseButtonPress, QPoint(w / 2, 40), Qt::LeftButton);
+    send(QEvent::MouseMove, QPoint(w + 40, h - 2), Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, QPoint(w + 40, h - 2), Qt::NoButton);
+    ASSERT_TRUE(ec->hasSelectedKeyframes());
+
+    // Focus drifted to the timeline (hover), as at the end of that drag.
+    panel->setFocus(Qt::MouseFocusReason);
+    QApplication::processEvents();
+    QTest::keyClick(QApplication::focusWidget(), Qt::Key_Delete);
+    QApplication::processEvents();
+
+    ASSERT_EQ(rig.v1->clipCount(), 1u) << "Delete removed the clip";
+    ASSERT_EQ(rig.clip->positionX().keyframeCount(), 1u);
+    EXPECT_EQ(rig.clip->positionX().keyframe(0).time, 0);
+
+    // A click in another panel makes that panel the target again.
+    send(QEvent::MouseButtonPress, QPoint(w / 2, 40), Qt::LeftButton);  // key at 0
+    send(QEvent::MouseMove, QPoint(-40, h - 2), Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, QPoint(-40, h - 2), Qt::NoButton);
+    ASSERT_TRUE(ec->hasSelectedKeyframes());
+    QTest::mouseClick(panel, Qt::LeftButton, Qt::NoModifier,
+                      QPoint(panel->width() - 5, panel->height() - 5));
+    QApplication::processEvents();
+    EXPECT_FALSE(ec->hasSelectedKeyframes());
+    EXPECT_EQ(rig.clip->positionX().keyframeCount(), 1u);
 }
 
 TEST(WorkspaceWiring, SelectingOneClipBindsEveryClipPanelAndDeselectClears)
@@ -449,6 +952,239 @@ TEST(WorkspaceWiring, SequenceTabsFollowTheOpenSequences)
     rig.seq1->setName("Renamed");
     rig.ws->refreshSequenceTabs();
     EXPECT_EQ(tabs->tabText(1), QStringLiteral("Renamed"));
+}
+
+TEST(WorkspaceWiring, DuplicateInTheProjectBinLeavesTheTimelineSelectionAlone)
+{
+    Rig rig;
+    auto* bin = rig.ws->projectBin();
+    ASSERT_NE(bin, nullptr);
+    bin->setProject(&rig.project);
+    bin->setCommandStack(&rig.stack);
+    bin->refreshSequences();
+    auto* tree = bin->findChild<rt::MediaDragTreeWidget*>();
+    ASSERT_NE(tree, nullptr);
+    QTreeWidgetItem* row = nullptr;
+    for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+        if ((*it)->data(0, Qt::UserRole + 3).toBool() &&
+            (*it)->data(0, Qt::UserRole + 4).toULongLong() == 1) {
+            row = *it;
+            break;
+        }
+    }
+    ASSERT_NE(row, nullptr);
+    tree->setCurrentItem(row);
+    rig.ws->timelinePanel()->selection().selectClip({rig.v1Index(), rig.clip->id()});
+    auto* dock = rig.ws->dockForPanel(QStringLiteral("Project Bin"));
+    ASSERT_NE(dock, nullptr);
+    dock->show();
+    dock->raise();
+    QApplication::setActiveWindow(rig.ws.get());
+    bin->setFocus(Qt::OtherFocusReason);
+    QApplication::processEvents();
+    auto* focus = QApplication::focusWidget();
+    ASSERT_TRUE(focus == bin || bin->isAncestorOf(focus));
+    QTest::keyClick(focus, Qt::Key_D, Qt::ControlModifier);
+    ASSERT_EQ(rig.project.sequenceCount(), 3u);
+    ASSERT_EQ(rig.stack.undoCount(), 1u);
+    auto* copy = rig.project.sequence(2);
+    EXPECT_EQ(rig.v1->clipCount(), 1u);
+    ASSERT_TRUE(rig.stack.undo());
+    EXPECT_EQ(rig.project.sequenceCount(), 2u);
+    ASSERT_TRUE(rig.stack.redo());
+    EXPECT_EQ(rig.project.sequence(2), copy);
+}
+
+TEST(WorkspaceWiring, NestRestoresOriginalObjectsAndReplaysChildEditsAcrossSequenceSwitches)
+{
+    Rig rig;
+    auto* panel = rig.ws->timelinePanel();
+    auto* audio = rig.seq0->addAudioTrack("Dialogue");
+    auto recording = std::make_unique<rt::AudioClip>();
+    recording->setDuration(48000);
+    auto* originalAudio = audio->addClip(std::move(recording));
+    const auto audioIndex = rig.seq0->trackCount() - 1;
+    ASSERT_EQ(rig.seq0->track(audioIndex), audio);
+    const auto originalId = rig.clip->id();
+    panel->nestSelectedClips({{rig.v1Index(), originalId}, {audioIndex, originalAudio->id()}},
+                             QStringLiteral("Linked take"));
+    ASSERT_EQ(rig.stack.undoCount(), 1u);
+    ASSERT_EQ(rig.project.sequenceCount(), 3u);
+    auto* child = rig.project.sequence(2);
+    const auto childId = child->id();
+    ASSERT_GE(child->trackCount(), 2u);
+    ASSERT_EQ(child->track(0)->clipCount(), 1u);
+    auto* inner = child->track(0)->clip(0);
+    auto* videoNest = dynamic_cast<rt::SequenceClip*>(rig.v1->clip(0));
+    auto* audioNest = dynamic_cast<rt::SequenceClip*>(audio->clip(0));
+    ASSERT_NE(videoNest, nullptr);
+    ASSERT_NE(audioNest, nullptr);
+    EXPECT_EQ(videoNest->sequenceId(), childId);
+    EXPECT_EQ(audioNest->sequenceId(), childId);
+    EXPECT_NE(videoNest->groupId(), 0u);
+    EXPECT_EQ(videoNest->groupId(), audioNest->groupId());
+    const auto wrapperId = videoNest->id();
+    ASSERT_TRUE(rig.edits.edit("Trim inside nest", *child, [&] { inner->setDuration(24000); }));
+
+    // Undoing from another open tab must still edit the original parent.
+    rig.ws->openSequenceTab(1);
+    rig.project.setActiveSequence(1);
+    rig.ws->setTimeline(rig.seq1);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        SCOPED_TRACE(cycle);
+        ASSERT_TRUE(rig.stack.undo());
+        EXPECT_EQ(inner->duration(), 48000);
+        ASSERT_TRUE(rig.stack.undo());
+        ASSERT_EQ(rig.project.sequenceCount(), 2u);
+        EXPECT_EQ(rig.v1->clip(0), rig.clip);
+        EXPECT_EQ(rig.v1->clip(0)->id(), originalId);
+        EXPECT_EQ(audio->clip(0), originalAudio);
+        EXPECT_EQ(rig.ws->timeline(), rig.seq1);
+        const auto removed = rig.ws->publishedSnapshot();
+        ASSERT_TRUE(removed);
+        EXPECT_EQ(removed->sequences.size(), 2u);
+        ASSERT_TRUE(rig.stack.redo());
+        ASSERT_EQ(rig.project.sequence(2), child);
+        EXPECT_EQ(child->id(), childId);
+        EXPECT_EQ(child->track(0)->clip(0), inner);
+        ASSERT_EQ(rig.v1->clip(0), videoNest);
+        EXPECT_EQ(videoNest->id(), wrapperId);
+        EXPECT_EQ(audio->clip(0), audioNest);
+        ASSERT_TRUE(rig.stack.redo());
+        EXPECT_EQ(inner->duration(), 24000);
+        const auto restored = rig.ws->publishedSnapshot();
+        ASSERT_TRUE(restored && restored->sequenceAt(2));
+        EXPECT_EQ(restored->sequenceAt(2)->track(0)->clip(0)->duration(), 24000);
+    }
+}
+
+TEST(WorkspaceWiring, UndoWhileTheNestIsOpenRebindsItsParentAndRedoReopensItsTab)
+{
+    Rig rig;
+    const auto id = rig.clip->id();
+    rig.ws->timelinePanel()->nestSelectedClips({{rig.v1Index(), id}}, "Close-up");
+    auto* child = rig.project.sequence(2);
+    ASSERT_NE(child, nullptr);
+    auto* tabs = rig.sequenceTabs();
+    ASSERT_NE(tabs, nullptr);
+    for (int pass = 0; pass < 3; ++pass) {
+        SCOPED_TRACE(pass);
+        rig.ws->openSequenceTab(2);
+        rig.project.setActiveSequence(2);
+        rig.ws->setTimeline(child);
+        rig.playback.setTimeline(child);
+        rig.ws->refreshSequenceTabs();
+        ASSERT_EQ(tabs->count(), 2);
+        EXPECT_EQ(tabs->tabText(tabs->currentIndex()), QStringLiteral("Close-up"));
+        ASSERT_TRUE(rig.stack.undo());
+        EXPECT_EQ(rig.ws->timeline(), rig.seq0);
+        EXPECT_EQ(rig.project.timeline(), rig.seq0);
+        EXPECT_EQ(rig.edits.activeSequence(), rig.seq0);
+        EXPECT_EQ(rig.v1->clip(0), rig.clip);
+        ASSERT_EQ(tabs->count(), 1);
+        EXPECT_EQ(tabs->tabText(0), QStringLiteral("Sequence 01"));
+        EXPECT_EQ(rig.project.openSequenceIndices(), (std::vector<size_t>{0}));
+        ASSERT_TRUE(rig.stack.redo());
+        ASSERT_EQ(rig.project.sequence(2), child);
+        EXPECT_EQ(rig.project.openSequenceIndices(), (std::vector<size_t>{0, 2}));
+        ASSERT_EQ(tabs->count(), 2);
+        EXPECT_EQ(tabs->tabText(1), QStringLiteral("Close-up"));
+    }
+}
+
+TEST(WorkspaceWiring, CyclicNestDropInsertAndMixedPasteLeaveTimelineAndHistoryUntouched)
+{
+    Rig rig;
+    // B -> C -> A. Any attempt to put B into A would close the cycle.
+    auto* c = rig.project.addSequence("C");
+    auto addReference = [](rt::Timeline* parent, size_t index, rt::Timeline* child) {
+        auto clip = std::make_unique<rt::SequenceClip>();
+        clip->setSequenceReference(index, child->id());
+        clip->setDuration(48000);
+        return parent->track(0)->addClip(std::move(clip));
+    };
+    addReference(rig.seq1, 2, c);
+    addReference(c, 0, rig.seq0);
+    ASSERT_TRUE(rig.project.refreshSequenceReferences());
+    auto* panel = rig.ws->timelinePanel();
+    const auto tracks = rig.seq0->trackCount();
+    panel->sequenceDropped(0, 0, rig.v1Index());
+    panel->sequenceDropped(1, 0, rig.v1Index());
+    rig.ws->nestSequence(1, "Sequence 02");
+    EXPECT_EQ(rig.stack.undoCount(), 0u);
+    ASSERT_EQ(rig.v1->clip(0), rig.clip);
+
+    // A clipboard containing one illegal reference must reject the whole paste.
+    auto* source = rig.project.addSequence("Clipboard");
+    auto* nested = addReference(source, 1, rig.seq1);
+    auto plain = std::make_unique<rt::VideoClip>();
+    plain->setTimelineIn(48000);
+    plain->setDuration(48000);
+    auto* ordinary = source->track(0)->addClip(std::move(plain));
+    rt::SelectionSet selection;
+    selection.selectClip({0, nested->id()});
+    selection.selectClip({0, ordinary->id()}, true);
+    rt::EditOperations::copySelection(*source, selection, panel->mutableClipboard());
+    ASSERT_FALSE(panel->clipboard().empty());
+    EXPECT_FALSE(panel->makePasteCommand(0));
+    EXPECT_FALSE(rt::EditOperations::pasteInsert(*rig.seq0, panel->clipboard(), 0));
+    EXPECT_EQ(rig.seq0->trackCount(), tracks);
+    EXPECT_EQ(rig.v1->clipCount(), 1u);
+    EXPECT_EQ(rig.v1->clip(0), rig.clip);
+    EXPECT_EQ(rig.stack.undoCount(), 0u);
+}
+
+TEST(WorkspaceWiring, NestRejectsLockedAndUnresolvedSelectionsAsOneEdit)
+{
+    Rig rig;
+    auto* panel = rig.ws->timelinePanel();
+    const auto id = rig.clip->id();
+    rig.v1->setLocked(true);
+    panel->nestSelectedClips({{rig.v1Index(), id}}, "Locked");
+    rig.v1->setLocked(false);
+    ASSERT_EQ(rig.stack.undoCount(), 0u);
+    auto missing = std::make_unique<rt::SequenceClip>();
+    missing->setSequenceIndex(99);
+    missing->setTimelineIn(48000);
+    missing->setDuration(48000);
+    auto* dangling = rig.v1->addClip(std::move(missing));
+    panel->nestSelectedClips({{rig.v1Index(), id}, {rig.v1Index(), dangling->id()}}, "Invalid");
+    EXPECT_EQ(rig.stack.undoCount(), 0u);
+    EXPECT_EQ(rig.project.sequenceCount(), 2u);
+    EXPECT_EQ(rig.v1->clip(0), rig.clip);
+    EXPECT_EQ(rig.v1->clip(1), dangling);
+}
+
+TEST(WorkspaceWiring, SequenceDropAndInsertKeepTargetAcrossSiblingRemovalAndRedo)
+{
+    Rig rig;
+    auto* child = rig.project.addSequence("C");
+    auto* sibling = rig.project.addSequence("D");
+    ASSERT_NE(child, sibling);
+    auto* panel = rig.ws->timelinePanel();
+    panel->sequenceDropped(2, 48000, rig.v1Index(), -1, -1, rt::TimelinePanel::DragVideoOnly);
+    auto* dropped = dynamic_cast<rt::SequenceClip*>(rig.v1->clip(1));
+    ASSERT_NE(dropped, nullptr);
+    ASSERT_EQ(dropped->sequenceId(), child->id());
+    ASSERT_TRUE(rig.stack.undo());
+    auto parked = rig.project.extractSequence(1);
+    ASSERT_NE(parked, nullptr);
+    ASSERT_TRUE(rig.stack.redo());
+    ASSERT_EQ(rig.v1->clip(1), dropped);
+    EXPECT_EQ(dropped->sequenceIndex(), 1u);
+    EXPECT_EQ(rig.project.sequence(dropped->sequenceIndex()), child);
+    for (size_t i = 0; i < rig.seq0->trackCount(); ++i)
+        rig.seq0->track(i)->setTargeted(rig.seq0->track(i) == rig.v1);
+    rig.playback.seekTo(48000 + dropped->duration());
+    rig.ws->nestSequence(1, "C");
+    ASSERT_EQ(rig.stack.undoCount(), 2u);
+    rt::SequenceClip* inserted = nullptr;
+    for (size_t i = 0; i < rig.v1->clipCount(); ++i)
+        if (auto* c = dynamic_cast<rt::SequenceClip*>(rig.v1->clip(i)); c && c != dropped)
+            inserted = c;
+    ASSERT_NE(inserted, nullptr);
+    EXPECT_EQ(inserted->sequenceId(), child->id());
+    EXPECT_EQ(inserted->sequenceIndex(), 1u);
 }
 
 TEST(WorkspaceWiring, RecordedEditsAndUndoReachTheRenderSnapshot)

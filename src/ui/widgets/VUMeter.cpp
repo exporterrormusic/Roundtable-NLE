@@ -153,14 +153,6 @@ void VUMeter::setBackgroundColor(const QColor& color)
     update();
 }
 
-void VUMeter::setGradientColors(const QColor& low, const QColor& mid, const QColor& high)
-{
-    m_colorLow  = low;
-    m_colorMid  = mid;
-    m_colorHigh = high;
-    update();
-}
-
 void VUMeter::setClipColor(const QColor& color)
 {
     m_clipColor = color;

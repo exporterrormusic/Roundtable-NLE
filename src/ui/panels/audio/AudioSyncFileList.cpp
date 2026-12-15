@@ -166,13 +166,6 @@ static void parseHistoryLine(const QString& line, QString& outName, QString& out
     }
 }
 
-void AudioSync::loadScriptHistory()
-{
-    // History is now maintained by addToScriptHistory / deleteScriptHistoryEntry
-    // for persistence of recent URLs. The old combo-box UI has been removed.
-    // Entries are stored at: <userDataDir>/script_history.txt
-}
-
 void AudioSync::addToScriptHistory(const QString& url)
 {
     if (url.isEmpty()) return;
@@ -332,73 +325,8 @@ void AudioSync::renameScriptHistoryEntry(int index)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  Script character filter
-// ═══════════════════════════════════════════════════════════════════════════
-
-void AudioSync::populateScriptFilter()
-{
-    if (m_scriptFilterCombo && session().script) {
-        m_scriptFilterCombo->blockSignals(true);
-        m_scriptFilterCombo->clear();
-        m_scriptFilterCombo->addItem("All Characters");
-
-        for (const auto& character : session().script->characters)
-            m_scriptFilterCombo->addItem(QString::fromStdString(character));
-
-        m_scriptFilterCombo->setCurrentIndex(0);
-        m_scriptFilterCombo->blockSignals(false);
-    }
-
-    // Always populate the MATCH character filter list
-    populateCharacterTabs();
-}
-
-void AudioSync::onScriptFilterChanged(int /*index*/)
-{
-    populateScriptList();
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 //  Visual helpers
 // ═══════════════════════════════════════════════════════════════════════════
-
-void AudioSync::updateSelectedClipHighlight()
-{
-    // The QListWidget stylesheet already handles the selection highlight
-    // via :selected pseudo-state.  Just ensure the transport bar reflects
-    // the current selection.
-    updateTransportBar();
-}
-
-void AudioSync::updateTransportBar()
-{
-    if (!m_transportTimeLabel || !m_transportClipLabel) return;
-
-    if (m_playingClipIdx >= 0 && static_cast<size_t>(m_playingClipIdx) < session().clips.size()) {
-        const auto& clip = session().clips[static_cast<size_t>(m_playingClipIdx)];
-        QString charStr = clip.character.empty()
-            ? QStringLiteral("Clip #%1").arg(m_playingClipIdx + 1)
-            : QString::fromStdString(clip.character);
-        m_transportClipLabel->setText(charStr);
-
-        // Show current playhead position
-        if (auto* wf = waveformForClip(m_playingClipIdx)) {
-            double ph = wf->playhead();
-            int mins = static_cast<int>(ph) / 60;
-            double secs = ph - mins * 60;
-            m_transportTimeLabel->setText(
-                QString("%1:%2").arg(mins, 2, 10, QChar('0'))
-                               .arg(secs, 05, 'f', 2, QChar('0')));
-        }
-        if (m_transportPlayBtn)
-            m_transportPlayBtn->setText(QStringLiteral("\u23F8"));  // pause icon
-    } else {
-        m_transportClipLabel->setText(QStringLiteral("No clip playing"));
-        m_transportTimeLabel->setText(QStringLiteral("00:00.00"));
-        if (m_transportPlayBtn)
-            m_transportPlayBtn->setText(QStringLiteral("\u25B6"));  // play icon
-    }
-}
 
 QColor AudioSync::characterColor(const std::string& character) const
 {
@@ -642,12 +570,11 @@ void AudioSync::sortAudioFileList(int criterion)
     if (m_previewFileIdx >= 0)
         stopFilePlayback();
 
-        if (m_audioFileList) {
-            spdlog::debug("AudioSync: Clearing audio file list (sort)");
-            m_audioFileList->blockSignals(true);
-            m_audioFileList->clear();
-            m_audioFileList->blockSignals(false);
-        }
+    spdlog::debug("AudioSync: Clearing audio file list (sort)");
+    m_audioFileList->blockSignals(true);
+    m_audioFileList->clear();
+    m_audioFileList->blockSignals(false);
+
     std::vector<size_t> indices(session().audioPaths.size());
     std::iota(indices.begin(), indices.end(), 0);
 

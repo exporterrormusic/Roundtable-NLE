@@ -50,16 +50,6 @@ std::unique_ptr<GraphicLayer> GraphicClip::removeLayer(size_t index)
     return layer;
 }
 
-void GraphicClip::moveLayer(size_t fromIndex, size_t toIndex)
-{
-    if (fromIndex >= m_layers.size() || toIndex >= m_layers.size()) return;
-    if (fromIndex == toIndex) return;
-
-    auto layer = std::move(m_layers[fromIndex]);
-    m_layers.erase(m_layers.begin() + static_cast<ptrdiff_t>(fromIndex));
-    m_layers.insert(m_layers.begin() + static_cast<ptrdiff_t>(toIndex), std::move(layer));
-}
-
 GraphicLayer* GraphicClip::findLayerById(uint64_t id) const
 {
     for (auto& l : m_layers)

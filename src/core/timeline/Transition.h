@@ -62,6 +62,9 @@ enum class TransitionType : uint8_t
     GradientWipe,
 };
 
+/// Display name ("Cross Dissolve", …) shown in the Properties panel.
+[[nodiscard]] const char* transitionTypeName(TransitionType t) noexcept;
+
 struct Transition
 {
     TransitionType type{TransitionType::CrossDissolve};

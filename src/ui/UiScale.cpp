@@ -98,14 +98,6 @@ void setScaledFixedHeight(QWidget* w, int baseHeight)
     trackWidget(w);
 }
 
-void setScaledFixedWidth(QWidget* w, int baseWidth)
-{
-    if (!w) return;
-    w->setProperty(kBaseFixedWidth, baseWidth);
-    w->setFixedWidth(px(baseWidth));
-    trackWidget(w);
-}
-
 void setScaledFixedSize(QWidget* w, int baseW, int baseH)
 {
     if (!w) return;

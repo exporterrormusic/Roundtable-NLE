@@ -69,7 +69,7 @@ protected:
         if (items.isEmpty()) return nullptr;
         auto* item = items.first();
         // Skip group-header items (non-draggable separators)
-        if (item && !(item->flags() & Qt::ItemIsDragEnabled))
+        if (!item || !(item->flags() & Qt::ItemIsDragEnabled))
             return nullptr;
 
         QByteArray payload;

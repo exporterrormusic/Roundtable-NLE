@@ -38,6 +38,7 @@
 #include "ui/widgets/SpinBoxScrubber.h"
 #include "ui/QtHelpers.h"
 #include "CrashHandler.h"
+#include "EnvVar.h"
 #include "HangWatchdog.h"
 
 // FFmpeg log suppression
@@ -142,9 +143,9 @@ int main(int argc, char* argv[])
         // Override with ROUNDTABLE_LOG_LEVEL=trace|debug|info|warn|err|off
         // for support-channel bug reports.
         auto logLevel = spdlog::level::warn;
-        if (const char* env = std::getenv("ROUNDTABLE_LOG_LEVEL")) {
-            auto parsed = spdlog::level::from_str(env);
-            if (parsed != spdlog::level::off || std::string(env) == "off")
+        if (const auto env = rt::envVar("ROUNDTABLE_LOG_LEVEL")) {
+            auto parsed = spdlog::level::from_str(*env);
+            if (parsed != spdlog::level::off || *env == "off")
                 logLevel = parsed;
         }
         logger->set_level(logLevel);

@@ -63,7 +63,7 @@ void computeOverlayCorners(
             float ox = dx * cosR - dy * sinR + cx + lax + overlay.posX;
             float oy = dx * sinR + dy * cosR + cy + lay + overlay.posY;
 
-            // Clip-level transform (outer): compositor blitLayerWithTransform
+            // Clip-level transform (outer), as the compositor applies it
             float rx = (ox - cx - clipAnchorPxX) * overlay.clipScaleX;
             float ry = (oy - cy - clipAnchorPxY) * overlay.clipScaleY;
             float fx = rx * clipCosR - ry * clipSinR

@@ -732,7 +732,7 @@ void OverlayController::onOverlayDragFinished(
 }
 
 // Mask drag finished: undo support for mask manipulation in Program Monitor.
-void OverlayController::onOverlayMaskDragFinished(int maskIndex,
+void OverlayController::onOverlayMaskDragFinished(int /*maskIndex*/,
                                                   const OpacityMask& oldMask,
                                                   const OpacityMask& newMask)
 {

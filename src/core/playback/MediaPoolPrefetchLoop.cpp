@@ -36,7 +36,6 @@ void MediaPool::startLoopPreDecode(MediaHandle handle, ResolutionTier tier,
 {
     std::filesystem::path path;
     VideoStreamInfo info;
-    bool packed = false;
     std::shared_ptr<MediaRevision> revision;
     {
         std::lock_guard lock(m_mutex);
@@ -45,7 +44,6 @@ void MediaPool::startLoopPreDecode(MediaHandle handle, ResolutionTier tier,
         revision = entry->revision;
         path   = entry->path;
         info   = entry->info;
-        packed = entry->packedAlpha;
     }
 
     // Skip clips too long to be a meaningful loop.
@@ -81,7 +79,6 @@ void MediaPool::startLoopPreDecode(MediaHandle handle, ResolutionTier tier,
         task.handle      = handle;
         task.path        = path;
         task.info        = info;
-        task.packedAlpha = packed;
         task.tier        = tier;
         task.startFrameHint = startFrameHint;
         m_loopPreDecodeQueue.push(std::move(task));
@@ -115,13 +112,13 @@ void MediaPool::loopPreDecodeDispatcher(std::stop_token stop)
         spdlog::info("[PERF] Loop pre-decode: handle={} '{}' starting decode (priority={})",
                      task.handle, pathToUtf8(task.path.filename()), task.priority);
         loopPreDecodeWorker(task.handle, std::move(task.path), task.info,
-                            task.packedAlpha, task.tier, task.startFrameHint, task.revision);
+                            task.tier, task.startFrameHint, task.revision);
     }
 }
 
 void MediaPool::loopPreDecodeWorker(
     MediaHandle handle, std::filesystem::path path,
-    VideoStreamInfo info, bool packedAlpha, ResolutionTier tier,
+    VideoStreamInfo info, ResolutionTier tier,
     int64_t startFrameHint, std::shared_ptr<MediaRevision> revision)
 {
     if (!revision->current.load()) return;
@@ -143,7 +140,6 @@ void MediaPool::loopPreDecodeWorker(
 
     if (revision->needsProbe.load()) {
         info = decoder.info();
-        packedAlpha = info.packedAlpha;
         acceptFreshProbe(handle, revision, info);
     }
     const int64_t frameCount = info.frameCount;

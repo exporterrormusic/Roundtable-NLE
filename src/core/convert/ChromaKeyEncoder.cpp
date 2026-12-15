@@ -30,11 +30,6 @@ ChromaKeyEncoder::~ChromaKeyEncoder()
 
 #ifdef ROUNDTABLE_HAS_FFMPEG
 
-bool ChromaKeyEncoder::isNvencAvailable()
-{
-    return probeNvencH264("ChromaKeyEncoder");
-}
-
 bool ChromaKeyEncoder::open(const std::filesystem::path& path,
                             uint32_t width, uint32_t height,
                             int fps, int crf)
@@ -91,7 +86,7 @@ bool ChromaKeyEncoder::writeFrame(const uint8_t* rgbaPixels)
 
     m_frame->pts = m_framesWritten;
     m_frame->pict_type = AV_PICTURE_TYPE_I;
-    m_frame->key_frame = 1;
+    m_frame->flags |= AV_FRAME_FLAG_KEY;
 
     const bool ok = m_usingNvenc ? sendFrameWithCudaUpload()
                                  : sendFrameToEncoder(m_frame);
@@ -103,8 +98,6 @@ bool ChromaKeyEncoder::writeFrame(const uint8_t* rgbaPixels)
 }
 
 #else // !ROUNDTABLE_HAS_FFMPEG
-
-bool ChromaKeyEncoder::isNvencAvailable() { return false; }
 
 bool ChromaKeyEncoder::open(const std::filesystem::path&,
                             uint32_t, uint32_t, int, int)

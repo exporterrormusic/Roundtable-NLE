@@ -71,7 +71,6 @@ public:
     [[nodiscard]] VkImageView imageView(uint32_t index) const { return m_imageViews[index]; }
 
     [[nodiscard]] const std::vector<VkImage>&     images()     const noexcept { return m_images; }
-    [[nodiscard]] const std::vector<VkImageView>& imageViews() const noexcept { return m_imageViews; }
 
     [[nodiscard]] bool needsRecreation() const noexcept { return m_needsRecreation; }
 

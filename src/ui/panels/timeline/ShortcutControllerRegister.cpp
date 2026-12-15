@@ -39,11 +39,6 @@ void ShortcutController::registerKeyboardShortcuts()
     for (auto* btn : m_ws->toolButtons())
         if (btn) btn->setFocusPolicy(Qt::NoFocus);
 
-    auto addShortcut = [this](const QKeySequence& key, auto&& fn) {
-        auto* sc = new QShortcut(key, m_ws);
-        sc->setContext(Qt::WidgetWithChildrenShortcut);
-        connect(sc, &QShortcut::activated, this, std::forward<decltype(fn)>(fn));
-    };
     auto addActionShortcut = [this](const char* actionId,
                                     const QKeySequence& fallback,
                                     auto&& fn) {
@@ -453,8 +448,7 @@ void ShortcutController::registerKeyboardShortcuts()
         if (!EditOperations::fitTransitionToAvailableDuration(*track, trans))
             return;
 
-        auto cmd = std::make_unique<AddTransitionCommand>(
-            track, clipIdx, clipIdx, trans);
+        auto cmd = std::make_unique<AddTransitionCommand>(track, trans);
         executeTimelineEdit(m_ws->commandStack(), m_ws->timeline(), std::move(cmd));
 
         m_ws->invalidateCompositeCache();

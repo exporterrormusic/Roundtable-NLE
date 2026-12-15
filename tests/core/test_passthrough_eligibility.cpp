@@ -57,6 +57,28 @@ TEST(PassthroughEligibility, SinglePlainVideoClipIsEligible)
     EXPECT_EQ(r.localTick, 5000 - 1000);
 }
 
+TEST(PassthroughEligibility, MutedDisabledOfflineRotatedOrRetimedSourceIsIneligible)
+{
+    Timeline timeline;
+    auto* track = timeline.addVideoTrack("V1");
+    auto* clip = addVideoClip(track, 0, 48000);
+    ASSERT_TRUE(evaluatePassthroughAt(timeline, 100).eligible);
+    track->setMuted(true);
+    EXPECT_FALSE(evaluatePassthroughAt(timeline, 100).eligible);
+    track->setMuted(false);
+    clip->setEnabled(false);
+    EXPECT_FALSE(evaluatePassthroughAt(timeline, 100).eligible);
+    clip->setEnabled(true);
+    clip->setOffline(true);
+    EXPECT_FALSE(evaluatePassthroughAt(timeline, 100).eligible);
+    clip->setOffline(false);
+    clip->setSourceRotation(90);
+    EXPECT_FALSE(evaluatePassthroughAt(timeline, 100).eligible);
+    clip->setSourceRotation(0);
+    clip->speedRamp().setDefaultValue(0.75f);
+    EXPECT_FALSE(evaluatePassthroughAt(timeline, 100).eligible);
+}
+
 TEST(PassthroughEligibility, InactiveTickIsIneligible)
 {
     Timeline tl;

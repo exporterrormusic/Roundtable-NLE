@@ -37,6 +37,24 @@ TEST(FrameTime, RoundsInsteadOfTruncatingFractionalTicks)
     EXPECT_EQ(frameIndexToTick(2, 30000, 1001), 3203);
 }
 
+TEST(FrameTime, RenderRangeAndBarIncludeEveryRoundedStartOnce)
+{
+    for (double rate : {23.976, 25.0, 29.97, 50.0, 59.94}) {
+        const auto fps = canonicalFrameRate(rate);
+        const int64_t twoHours = tickToFrameIndex(7200LL * kTicksPerSecond, fps);
+        for (int64_t f = -4; f < 100; ++f) {
+            for (int64_t index : {f, f + twoHours}) {
+                const int64_t tick = frameIndexToTick(index, fps);
+                EXPECT_EQ(firstFrameAtOrAfter(tick - 1, fps), index);
+                EXPECT_EQ(firstFrameAtOrAfter(tick, fps), index);
+                EXPECT_EQ(firstFrameAtOrAfter(tick + 1, fps), index + 1);
+                EXPECT_EQ(tickToFrameIndex(tick - 1, fps), index - 1);
+                EXPECT_EQ(tickToFrameIndex(tick, fps), index);
+            }
+        }
+    }
+}
+
 TEST(FrameTime, TickToFrameIsExactInverse)
 {
     for (auto [num, den] : {std::pair{24000u, 1001u}, std::pair{30000u, 1001u},

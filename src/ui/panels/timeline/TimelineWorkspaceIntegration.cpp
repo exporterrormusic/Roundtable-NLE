@@ -261,13 +261,6 @@ void TimelineWorkspace::invalidateCompositeCache()
     if (m_compositeService) m_compositeService->requestCacheInvalidation();
 }
 
-void TimelineWorkspace::invalidateCompositeCacheRange(int64_t fromTick, int64_t toTick)
-{
-    markSnapshotDirty();
-    if (m_compositeService)
-        m_compositeService->requestCacheInvalidationRange(fromTick, toTick);
-}
-
 // ── Render snapshots ────────────────────────────────────────────────────────
 
 void TimelineWorkspace::markSnapshotDirty(bool allSequences)
@@ -276,11 +269,6 @@ void TimelineWorkspace::markSnapshotDirty(bool allSequences)
     // the bound clip is seen; Effect Controls re-reads that on repaint.
     if (m_effectControlsPanel) m_effectControlsPanel->noteTimelineChanged();
     m_snapshotSync->markDirty(allSequences);
-}
-
-void TimelineWorkspace::publishSnapshotNow()
-{
-    m_snapshotSync->publishNow();
 }
 
 void TimelineWorkspace::revalidatePanelClipBindings()

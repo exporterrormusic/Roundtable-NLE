@@ -61,7 +61,11 @@ def save(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(path.parent).free < tensor_bytes(value) + 5 * 1024**3:
         raise RuntimeError("Insufficient disk space for lossless batch intermediates (5 GB reserve)")
-    temporary = path.with_suffix(".partial")
+    # Distinct staging paths even when two clients fill the same cache.
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".",
+                                     suffix=".partial", delete=False) as staging:
+        temporary = Path(staging.name)
     try:
         torch.save(cpu(value), temporary)
         os.replace(temporary, path)
@@ -381,60 +385,68 @@ class RoundtableUnstash:
         return (torch.load(path, map_location="cpu", weights_only=False),)
 
 
+KEEP = "keep"
+
+
+def safe_directory(path):
+    """Stay inside the output folder, including on Windows junctions."""
+    if path.is_symlink():
+        return False
+    try:
+        info = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    return path.is_dir() and not (getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def release_files(key):
+    """Release only named pass files for this exact shot on explicit acknowledgement."""
+    directory = job_dir(key)
+    checkpoint = Path(folder_paths.get_output_directory()) / "gap_scail2_cache" / ("rt_batch_" + key)
+    for path in (directory.parent, directory, checkpoint.parent, checkpoint):
+        if not safe_directory(path):
+            return False
+    if os.path.lexists(directory / KEEP):
+        return False
+    for path, allowed in (
+            (directory, r"(prepared|media|frames|stash_[A-Za-z0-9_]+)\.pt"),
+            (checkpoint, r"manifest\.json|chunk_[0-9]+\.pt")):
+        if not path.exists():
+            continue
+        for file in path.iterdir():
+            if file.is_file() and not file.is_symlink() and re.fullmatch(allowed, file.name):
+                file.unlink(missing_ok=True)
+        if not any(path.iterdir()):
+            path.rmdir()
+    return True
+
+
 @PromptServer.instance.routes.post("/roundtable_batch/release")
 async def release(request):
     key = (await request.json())["artifact_key"]
-    directory = job_dir(key)
-    for name in ("prepared.pt", "media.pt", "frames.pt"):
-        (directory / name).unlink(missing_ok=True)
-    if directory.exists():
-        for path in directory.glob("stash_*.pt"):
-            path.unlink()
-    if directory.exists() and not any(directory.iterdir()):
-        directory.rmdir()
-    # The GAP checkpoint is redundant once the delivered video is saved.
-    checkpoint = Path(folder_paths.get_output_directory()) / "gap_scail2_cache" / ("rt_batch_" + key)
-    if checkpoint.exists():
-        for path in checkpoint.iterdir():
-            if path.name == "manifest.json" or re.fullmatch(r"chunk_[0-9]+\.pt", path.name):
-                path.unlink()
-        if not any(checkpoint.iterdir()):
-            checkpoint.rmdir()
+    if not release_files(key):
+        return web.json_response({"retained": key}, status=409)
     return web.json_response({"released": key})
-
-
-KEEP = "keep"
 
 
 def mark_keep(key):
     """This shot's files are the only copy of finished work: sweeps leave them alone."""
     directory = job_dir(key)
-    if directory.is_dir():
-        (directory / KEEP).touch()
-    return directory.is_dir()
+    if not safe_directory(directory.parent) or not safe_directory(directory) or not directory.is_dir():
+        return False
+    marker = directory / KEEP
+    if marker.is_symlink():
+        return False
+    marker.touch()
+    return True
 
 
 def sweep(current_batch):
-    """Delete what crashed or abandoned batches left behind: every shot folder
-    that is not part of `current_batch` and is not marked to keep. The shared
-    reference / text caches are reusable and stay."""
+    """Legacy clients supply no ownership or terminal history. They cannot
+    establish whether another client's files are abandoned or still needed."""
     if not re.fullmatch(r"[a-f0-9]{32}", current_batch):
         raise ValueError("Invalid Roundtable batch id")
-    removed = []
-    base = root()
-    if not base.is_dir():
-        return removed
-    checkpoints = Path(folder_paths.get_output_directory()) / "gap_scail2_cache"
-    for directory in base.iterdir():
-        key = directory.name
-        if not directory.is_dir() or not re.fullmatch(r"[a-f0-9]{32}_[0-9]+", key):
-            continue
-        if key.startswith(current_batch + "_") or (directory / KEEP).exists():
-            continue
-        shutil.rmtree(directory, ignore_errors=True)
-        shutil.rmtree(checkpoints / ("rt_batch_" + key), ignore_errors=True)
-        removed.append(key)
-    return removed
+    return []
 
 
 @PromptServer.instance.routes.post("/roundtable_batch/keep")
@@ -446,8 +458,6 @@ async def keep(request):
 @PromptServer.instance.routes.post("/roundtable_batch/sweep")
 async def sweep_route(request):
     removed = sweep((await request.json())["batch_id"])
-    if removed:
-        log.info("Removed %d leftover batch folder(s)", len(removed))
     return web.json_response({"removed": removed})
 
 

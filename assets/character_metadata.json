@@ -288,6 +288,14 @@
                         "aim",
                         "cover"
                     ]
+                },
+                "outfit_01": {
+                    "display_name": "Delta: Ninja Thief Undercover Santa",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
                 }
             }
         },
@@ -314,6 +322,14 @@
                 },
                 "outfit_02": {
                     "display_name": "Poli Cheer Up Police",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                },
+                "outfit_03": {
+                    "display_name": "Poli Hidden Badge",
                     "variants": [
                         "default",
                         "aim",
@@ -352,6 +368,21 @@
             "outfits": {
                 "default": {
                     "display_name": "Quiry",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                }
+            }
+        },
+        "c034": {
+            "category": "Character",
+            "has_mouth_animation": true,
+            "name": "Quiry: Blind Rudolph",
+            "outfits": {
+                "default": {
+                    "display_name": "Quiry: Blind Rudolph",
                     "variants": [
                         "default",
                         "aim",
@@ -2490,6 +2521,14 @@
                         "aim",
                         "cover"
                     ]
+                },
+                "outfit_02": {
+                    "display_name": "Rosanna Veiled Peony",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
                 }
             }
         },
@@ -3145,6 +3184,14 @@
             "outfits": {
                 "default": {
                     "display_name": "Anchor: Innocent Maid",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                },
+                "outfit_01": {
+                    "display_name": "Anchor: Innocent Maid Squishy Muffler",
                     "variants": [
                         "default",
                         "aim",
@@ -4069,6 +4116,21 @@
                 }
             }
         },
+        "c522": {
+            "category": "Character",
+            "has_mouth_animation": true,
+            "name": "Bready: Santa Stollen",
+            "outfits": {
+                "default": {
+                    "display_name": "Bready: Santa Stollen",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                }
+            }
+        },
         "c530": {
             "category": "Character",
             "has_mouth_animation": true,
@@ -4220,6 +4282,14 @@
             "outfits": {
                 "default": {
                     "display_name": "Bahamut",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                },
+                "no_machine": {
+                    "display_name": "Bahamut (No Machine)",
                     "variants": [
                         "default",
                         "aim",
@@ -6073,6 +6143,51 @@
                 }
             }
         },
+        "c9043": {
+            "category": "NPC",
+            "has_mouth_animation": true,
+            "name": "HIDDEN NPC: TBA",
+            "outfits": {
+                "default": {
+                    "display_name": "HIDDEN NPC: TBA",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                }
+            }
+        },
+        "c9044": {
+            "category": "NPC",
+            "has_mouth_animation": true,
+            "name": "HIDDEN NPC: TBA",
+            "outfits": {
+                "default": {
+                    "display_name": "HIDDEN NPC: TBA",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                }
+            }
+        },
+        "c9045": {
+            "category": "NPC",
+            "has_mouth_animation": true,
+            "name": "Sephie",
+            "outfits": {
+                "default": {
+                    "display_name": "Sephie",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                }
+            }
+        },
         "c905": {
             "category": "NPC",
             "has_mouth_animation": true,
@@ -6712,6 +6827,21 @@
             "outfits": {
                 "default": {
                     "display_name": "Faceless NPC 13",
+                    "variants": [
+                        "default",
+                        "aim",
+                        "cover"
+                    ]
+                }
+            }
+        },
+        "c958": {
+            "category": "Character",
+            "has_mouth_animation": true,
+            "name": "HIDDEN Faceless NPC 14",
+            "outfits": {
+                "default": {
+                    "display_name": "HIDDEN Faceless NPC 14",
                     "variants": [
                         "default",
                         "aim",

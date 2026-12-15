@@ -1,6 +1,9 @@
 #include "CompositeService.h"
+#include "ScopedSpineTestLoader.h"
 #include "CompositeEngine.h"
 #include "cache/FrameCache.h"
+#include "cache/SegmentRenderCache.h"
+#include "FrameTime.h"
 #include "playback/EngineContracts.h"
 #include "playback/MediaPool.h"
 #include "playback/PlaybackScheduler.h"
@@ -28,6 +31,8 @@
 #endif
 
 #include <gtest/gtest.h>
+#include <QApplication>
+#include <memory>
 
 #include <string>
 
@@ -238,6 +243,51 @@ TEST(RenderPolicyTest, ExportSessionUsesPublishedSnapshotSequences)
     EXPECT_TRUE(result.isComplete()) << result.diagnostics.warning;
 }
 
+TEST(RenderPolicyTest, NestedPreviewAndExportUseTheSameIdentityAfterRemovingASibling)
+{
+    Project project;
+    auto* parent = project.timeline();
+    project.addSequence("B");
+    auto* child = project.addSequence("C");
+    project.addSequence("D");
+    auto image = std::make_unique<ImageClip>("C:/missing/only_child_C.png");
+    image->setDuration(48000);
+    child->addVideoTrack("C")->addClip(std::move(image));
+    auto reference = std::make_unique<SequenceClip>();
+    reference->setSequenceIndex(2);
+    reference->setDuration(48000);
+    auto* link = static_cast<SequenceClip*>(
+        parent->addVideoTrack("Parent")->addClip(std::move(reference)));
+    ASSERT_TRUE(link);
+    ASSERT_TRUE(project.refreshSequenceReferences());
+    SnapshotPublisher publisher;
+    publisher.bind(&project, parent);
+    ASSERT_TRUE(publisher.publish());
+    const auto before = publisher.latest();
+    ASSERT_NE(before->sequenceAt(2), nullptr);
+    auto sibling = project.extractSequence(1);
+    ASSERT_TRUE(sibling);
+    ASSERT_TRUE(publisher.isDirty());
+    ASSERT_TRUE(publisher.publish());
+    auto after = publisher.latest();
+    ASSERT_EQ(after->sequenceAt(1)->id(), child->id());
+    EXPECT_EQ(before->resolveNested(*link), before->sequenceAt(2));
+    EXPECT_EQ(after->resolveNested(*link), after->sequenceAt(1));
+    const auto* oldLink = dynamic_cast<const SequenceClip*>(before->timeline->track(0)->clip(0));
+    ASSERT_TRUE(oldLink);
+    EXPECT_EQ(oldLink->sequenceIndex(), 2u);
+    EXPECT_EQ(after->resolveNested(*oldLink), after->sequenceAt(1));
+    ExportRenderSession session({});
+    for (auto snapshot : {before, after}) {
+        const auto result = session.preflight(snapshot);
+        EXPECT_NE(result.warning.find("only_child_C.png"), std::string::npos) << result.warning;
+    }
+    ASSERT_TRUE(project.insertSequence(1, std::move(sibling)));
+    ASSERT_TRUE(publisher.publish());
+    EXPECT_EQ(publisher.latest()->resolveNested(*link)->id(), child->id());
+    EXPECT_EQ(after->resolveNested(*link), after->sequenceAt(1));
+}
+
 TEST(RenderPolicyTest, CompositeLruRequiresCompleteRenderIdentity)
 {
     ::CompositeEngine engine;
@@ -297,6 +347,55 @@ TEST(RenderPolicyTest, FullInvalidationAdvancesLiveCacheGeneration)
 
     compositor.invalidateCacheDirect();
     EXPECT_GT(compositor.liveCacheGeneration(), deferred);
+}
+
+TEST(RenderPolicyTest, SegmentWritesRejectProvisionalAndIncompletePixels)
+{
+    Timeline tl;
+    CompositeService compositor;
+    compositor.setTimeline(&tl);
+    auto frame = std::make_shared<CachedFrame>();
+    frame->width = 16;
+    frame->height = 8;
+    frame->stride = 64;
+    frame->pixels.resize(512);
+    frame->provisionalSource = true;
+    compositor.cacheExportFrame(0, frame);
+    EXPECT_FALSE(compositor.isTickCached(0));
+    frame->provisionalSource = false;
+    frame->pixels.pop_back();
+    compositor.cacheExportFrame(0, frame);
+    EXPECT_FALSE(compositor.isTickCached(0));
+    frame->pixels.push_back(0);
+    compositor.cacheExportFrame(0, frame);
+    EXPECT_TRUE(compositor.isTickCached(0));
+}
+
+TEST(RenderPolicyTest, CachedRangeUsesRoundedStartsAndStopsAfterCanceledProgress)
+{
+    Timeline tl;
+    tl.settings().setFrameRate(29.97);
+    CompositeService compositor;
+    compositor.setTimeline(&tl);
+    auto frame = std::make_shared<CachedFrame>();
+    frame->width = 16;
+    frame->height = 8;
+    frame->stride = 64;
+    frame->pixels.resize(512);
+    const auto fps = canonicalFrameRate(29.97);
+    const auto start = frameIndexToTick(2, fps);
+    const auto end = frameIndexToTick(5, fps);
+    for (int f = 2; f <= 5; ++f) compositor.cacheExportFrame(frameIndexToTick(f, fps), frame);
+    int progress = 0;
+    bool cancel = false;
+    EXPECT_EQ(0, compositor.renderRangeToCache(start, end, 16, 8, [&] { return cancel; },
+        [&](int done, int total) {
+            EXPECT_EQ(total, 4);
+            progress = done;
+            compositor.setTimeline(nullptr);
+            cancel = true;
+        }, true));
+    EXPECT_EQ(progress, 1);
 }
 
 TEST(RenderPolicyTest, ResultDistinguishesBlankPendingAndInvalidRequests)
@@ -450,6 +549,15 @@ TEST(RenderPolicyTest, OptionalRealProjectPlaybackProfile)
 {
     const char* path = std::getenv("ROUNDTABLE_PLAYBACK_PROFILE_PROJECT");
     if (!path) GTEST_SKIP() << "Set ROUNDTABLE_PLAYBACK_PROFILE_PROJECT for real-media profiling";
+    // Mid-project frames can include Qt text layers even when the opening
+    // has only video. Font lookup requires a GUI application on this thread.
+    int argc = 1;
+    char name[] = "roundtable-playback-profile";
+    char* argv[] = {name, nullptr};
+    std::unique_ptr<QApplication> application;
+    if (!QApplication::instance())
+        application = std::make_unique<QApplication>(argc, argv);
+
     // Optional knobs: ROUNDTABLE_PLAYBACK_PROFILE_SEQUENCE (index; default
     // the project's active sequence), ..._QUALITY ("full" or "half", default
     // half) and ..._START_SECONDS (default 0).
@@ -476,6 +584,7 @@ TEST(RenderPolicyTest, OptionalRealProjectPlaybackProfile)
         MediaPool pool(cache);
         pool.onGpuContextReady();
         CompositeService compositor;
+        ScopedSpineTestLoader spineLoader(compositor);
         compositor.setProject(project.get());
         compositor.setTimeline(timeline);
         compositor.setMediaPool(&pool);
@@ -696,13 +805,18 @@ TEST(RenderPolicyTest, OptionalExportProfile)
         ExportRenderSession::Dependencies deps;
         deps.mediaPool = &pool;
         ExportRenderSession session(deps);
+        bool prepared = false;
         for (int attempt = 0; attempt < 400; ++attempt) {
             const auto preflight = session.preflight(snapshot);
-            if (preflight.status == RenderResultStatus::Ready) break;
+            if (preflight.status == RenderResultStatus::Ready) {
+                prepared = true;
+                break;
+            }
             ASSERT_EQ(preflight.status, RenderResultStatus::Pending) << preflight.warning;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
+        ASSERT_TRUE(prepared) << "Export profile dependencies did not become ready";
         EncoderConfig config;
         config.width = outW;
         config.height = outH;
@@ -760,6 +874,9 @@ TEST(RenderPolicyTest, OptionalExportProfile)
             encodeMs += ms(t2 - t1);
         }
         encoder->flush();
+        ASSERT_FALSE(encoder->hasFatalError()) << encoder->lastError();
+        ASSERT_EQ(encoder->framesSubmitted(), frames);
+        const bool usedHardware = encoder->isHardwareAccelerated();
         const double totalMs = ms(Clock::now() - start);
         encoder->shutdown();
         session.releaseMediaDecoders();
@@ -770,8 +887,8 @@ TEST(RenderPolicyTest, OptionalExportProfile)
         };
         std::cout << "EXPORT_PROFILE file=" << std::filesystem::path(path).filename().string()
                   << ' ' << info.codecName << ' ' << info.width << 'x' << info.height
-                  << " -> " << outW << 'x' << outH << (nvenc ? " nvenc" : " x264")
-                  << (encoder->isHardwareAccelerated() ? "(hw)" : "(sw)")
+                  << " -> " << outW << 'x' << outH << (nvenc ? " nvenc" : " cpu")
+                  << (usedHardware ? "(hw)" : "(sw)")
                   << (nv12 ? " nv12" : " bgra")
                   << (snapshot->gpuSourceConvert ? " gpuDecode" : " cpuDecode")
                   << " frames=" << frames

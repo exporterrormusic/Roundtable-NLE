@@ -6,7 +6,7 @@
  * The Program Monitor shows the live composite of the timeline at the
  * current playhead position:
  *   - Viewport displays the composited frame
- *   - Connects to the main PlaybackController (shared with TransportBar)
+ *   - Connects to the main PlaybackController
  *   - MiniTimeline scrub bar for quick timeline navigation
  *   - Overlay displays timecode and safe areas
  *   - Click-to-select elements in the frame (future: transform gizmo)
@@ -72,7 +72,7 @@ public:
 
     // ── Dependencies ────────────────────────────────────────────────────
 
-    /// Attach the main playback controller (shared with TransportBar).
+    /// Attach the main playback controller.
     void setController(PlaybackController* controller);
 
     /// Button-row tooltips show the user's current keys from `shortcuts`.
@@ -90,9 +90,6 @@ public:
     /// Get the attached timeline.
     [[nodiscard]] Timeline* timeline() const noexcept { return m_timeline; }
 
-    /// Set GPU display mode — when true, compositing skips CPU readback
-    /// and the compositor output is displayed directly via VulkanViewport.
-    void setGpuDisplayEnabled(bool enabled);
     [[nodiscard]] bool isGpuDisplayEnabled() const noexcept { return m_gpuDisplay; }
 
     // ── Display control ─────────────────────────────────────────────────
@@ -163,9 +160,6 @@ public:
 
     /// Direct access to the viewport widget.
     [[nodiscard]] Viewport* viewport() const noexcept { return m_viewport; }
-
-    /// Direct access to the GPU viewport widget.
-    [[nodiscard]] VulkanViewport* vulkanViewport() const noexcept { return m_vulkanViewport; }
 
     /// Direct access to the transform overlay (sits on top of GPU viewport).
     [[nodiscard]] TransformOverlayWidget* transformOverlay() const noexcept { return m_transformOverlay; }
@@ -321,7 +315,6 @@ private:
     // Last rendered tick (to avoid redundant renders)
     int64_t  m_lastRenderedTick{-1};   ///< last exact still requested; -1 = render again
     bool     m_wasPlaying{false};      ///< poll-to-poll, to see playback stop
-    int64_t  m_lastRenderedFrame{-1}; ///< Last composited project frame number
 
     // Scrub debounce — store pending scrub tick, render on next poll
     bool     m_scrubPending{false};
@@ -335,10 +328,6 @@ private:
     // to reduce GPU driver load (prevents NV driver stack overflow from
     // rapid Vulkan resource churn when spine state is recreated).
     int      m_scrubSkipCounter{0};
-
-    // Frame-budget tracking
-    QElapsedTimer m_compositeStopwatch;
-    int64_t  m_lastCompositeMs{0};   ///< How long the last composite took (ms)
 
     // Playback resolution divisor (1 = Full, 2 = 1/2, 4 = 1/4, 8 = 1/8).
     // When m_playbackResAdaptive is true, the FrameProducer's adaptive

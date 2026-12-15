@@ -26,7 +26,6 @@ class QFileInfo;
 class QMenu;
 class QSettings;
 class QButtonGroup;
-class QPushButton;
 class QStackedWidget;
 class QTabBar;
 class QLabel;
@@ -57,6 +56,7 @@ class ShotComposer;
 class TimelineWorkspace;
 class AudioEngine;
 class ModelManager;
+class NavRail;
 class NotificationCenter;
 class Timeline;
 
@@ -99,14 +99,6 @@ public:
     void showBusyIndicator(const QString& message);
     void hideBusyIndicator();
 
-    /// Whether a project open is in flight (off-thread load and/or background
-    /// media warmup still running).  While true, the loading overlay is up and
-    /// the qApp event filter swallows user input so half-wired project state
-    /// cannot be touched.
-    [[nodiscard]] bool isProjectLoading() const noexcept {
-        return m_projectLoading.load(std::memory_order_acquire);
-    }
-
     /// Check for auto-save recovery files on startup and offer recovery.
     void checkCrashRecovery();
 
@@ -138,7 +130,7 @@ public:
     void setCurrentPage(Page page);
 
     /// Get the current page.
-    [[nodiscard]] Page currentPage() const noexcept;
+    [[nodiscard]] Page currentPage() const noexcept { return m_currentPage; }
 
     // ── Workspace ───────────────────────────────────────────────────────
 
@@ -150,9 +142,6 @@ public:
 
     /// Save the current workspace layout to a binary file (for bundling as default).
     void saveWorkspaceToFile(const QString& filePath);
-
-    /// Restore a workspace layout from a binary file.
-    bool restoreWorkspaceFromFile(const QString& filePath);
 
     /// Load a saved workspace preset (e.g. "DEFAULT") into the dock layout.
     bool restoreWorkspacePreset(const QString& presetName);
@@ -260,7 +249,6 @@ public slots:
     void showGpuFatalError();
 
 private slots:
-    void onPageTabChanged(int index);
     void onNewProject();
     void onOpenProject();
     void onSaveProject();
@@ -333,18 +321,10 @@ private:
     ModelManager*          m_modelManager{nullptr};
 
     // ── Nav rail + page stack ────────────────────────────────────────────
-    QWidget*         m_navRail{nullptr};
-    QButtonGroup*    m_navGroup{nullptr};
-    QPushButton*     m_navButtons[kPageCount]{};  // one per Page enum value
+    NavRail*         m_navRail{nullptr};
+    QButtonGroup*    m_navPages{nullptr};   // ids are Page values
     QStackedWidget*  m_pageStack{nullptr};
-    QPushButton*     m_navCollapseBtn{nullptr};
-    QPushButton*     m_navExpandBtn{nullptr};
-    bool             m_navCollapsed{false};
-    void             toggleNavRail();
-    QWidget*         m_navSeparator{nullptr};
-    QWidget*         m_compactRail{nullptr};
-    QButtonGroup*    m_compactPages{nullptr};
-    void showCompactRail(bool enabled);
+    Page             m_currentPage{Page::Projects};
 
     // A private return snapshot also captures splitter columns and floating
     // geometry, without borrowing any saved preset or the last session.
@@ -424,7 +404,6 @@ private:
     void releaseOpenLock();
     QAction*      m_undoAct{nullptr};
     QAction*      m_redoAct{nullptr};
-    QMenu*        m_editMenu{nullptr};
 
     std::unique_ptr<Project> m_currentProject;
     // (the last-saved AudioSync blob moved into ProjectController — it is

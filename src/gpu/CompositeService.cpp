@@ -35,6 +35,7 @@
 #include "timeline/OpacityMask.h"
 
 #include "project/Project.h"
+#include "EnvVar.h"
 
 #ifdef ROUNDTABLE_HAS_SPINE
 #include "spine/AnimationVideoCache.h"
@@ -59,10 +60,6 @@
 #include "SpineRenderer.h"
 #include "TransitionRenderer.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 
 namespace rt {
 
@@ -82,18 +79,9 @@ void initGpuResidentDecodeFromEnv()
 {
     static std::once_flag once;
     std::call_once(once, []() {
-#ifdef _WIN32
-        char buf[16] = {};
-        size_t len = 0;
-        if (getenv_s(&len, buf, sizeof(buf),
-                     "ROUNDTABLE_GPU_RESIDENT_DECODE") != 0 || len == 0)
-            return;  // unset → keep default (ON)
-        const std::string v(buf);
-#else
-        const char* e = std::getenv("ROUNDTABLE_GPU_RESIDENT_DECODE");
-        if (!e) return;  // unset → keep default (ON)
-        const std::string v(e);
-#endif
+        const auto value = envVar("ROUNDTABLE_GPU_RESIDENT_DECODE");
+        if (!value || value->empty()) return;  // unset → keep default (ON)
+        const std::string& v = *value;
         const bool kill = v == "0" || v == "false" || v == "FALSE"
                        || v == "off" || v == "OFF"
                        || v == "no"  || v == "NO";
@@ -380,23 +368,6 @@ void CompositeService::invalidateMediaTextures(uint64_t mediaId)
     // Also drop the cached composite output so the next frame rebuilds the
     // layer with the freshly-uploaded texture instead of a cached blend.
     requestCacheInvalidation();
-}
-
-void CompositeService::requestCacheInvalidationRange(int64_t fromTick, int64_t toTick)
-{
-    // Try to acquire m_compositeMutex non-blockingly.  If the composite
-    // thread is mid-frame, fall back to the existing atomic-flag mechanism
-    // (which drops the full LRU on next compositeFrame entry).  This avoids
-    // deadlocking the UI thread on a long composite.
-    std::unique_lock lock(m_compositeMutex, std::try_to_lock);
-    if (!lock.owns_lock()) {
-        // Compositor is busy.  Fall back to full invalidation.
-        requestCacheInvalidation();
-        return;
-    }
-    if (m_engine)
-        m_engine->invalidateLruRange(m_timeline, fromTick, toTick);
-    m_hold.invalidateRange(fromTick, toTick);
 }
 
 // ── Cache policy ─────────────────────────────────────────────────────────────

@@ -1,5 +1,5 @@
 /*
- * MarkerCommands — undo/redo commands for timeline marker operations.
+ * MarkerCommands — undo/redo command for adding a timeline marker.
  */
 
 #pragma once
@@ -19,7 +19,6 @@ class Timeline;
 enum class MarkerCommandTypeId : int
 {
     AddMarker    = 500,
-    RemoveMarker = 501,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -41,27 +40,6 @@ public:
 private:
     Timeline*   m_timeline;
     Marker      m_marker;
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// RemoveMarkerCommand — removes a marker from the timeline by index
-// ─────────────────────────────────────────────────────────────────────────────
-class RemoveMarkerCommand : public Command
-{
-public:
-    RemoveMarkerCommand(Timeline* timeline, size_t index);
-
-    void execute() override;
-    void undo() override;
-    [[nodiscard]] std::string description() const override;
-    [[nodiscard]] int typeId() const override {
-        return static_cast<int>(MarkerCommandTypeId::RemoveMarker);
-    }
-
-private:
-    Timeline*   m_timeline;
-    Marker      m_marker;   // Saved on execute for undo
-    size_t      m_index;
 };
 
 } // namespace rt

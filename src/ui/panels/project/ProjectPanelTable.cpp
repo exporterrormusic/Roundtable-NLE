@@ -10,11 +10,10 @@
 #include <QFont>
 #include <QGraphicsOpacityEffect>
 #include <QHeaderView>
-#include <QComboBox>
 #include <QDir>
-#include <QLineEdit>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QTableWidget>
 #include <QWidget>
 
@@ -26,7 +25,7 @@ namespace rt {
 QString formatFileSize(qint64 bytes);
 QString formatDate(const QDateTime& dt);
 QWidget* createProjectThumb(const ProjectInfo& info, QWidget* parent,
-                             ProjectPanel* panel);
+                             ProjectPanel* panel, QSize size);
 
 // =============================================================================
 // Table rebuild (filter + sort + populate)
@@ -71,17 +70,19 @@ void ProjectPanel::rebuildTable()
     if (filtered.isEmpty()) return;
 
     const auto& c = Theme::colors();
-    const auto& t = Theme::typography();
+    QFont nameFont("Segoe UI");
+    nameFont.setPixelSize(projectPixels(18));
+    nameFont.setWeight(QFont::DemiBold);
+    QFont dataFont("Segoe UI");
+    dataFont.setPixelSize(projectPixels(15));
 
     m_projectTable->setRowCount(filtered.size());
 
     for (int row = 0; row < filtered.size(); ++row) {
         const auto& info = filtered[row];
 
-        m_projectTable->setRowHeight(row, 190);
-
         m_projectTable->setCellWidget(row, 0,
-            createProjectThumb(info, m_projectTable, this));
+            createProjectThumb(info, m_projectTable, this, {projectPixels(160), projectPixels(90)}));
 
         QString display = info.name;
         if (info.isCurrent)
@@ -93,42 +94,22 @@ void ProjectPanel::rebuildTable()
         nameItem->setData(Qt::UserRole + 3, info.isExternal);
         nameItem->setData(Qt::UserRole + 4, info.isFlat);
         nameItem->setToolTip(QDir::toNativeSeparators(info.filePath));
-        QFont nameFont(t.fontFamily, 26,
-                       info.isCurrent ? t.weightBold : t.weightSemiBold);
         nameItem->setFont(nameFont);
         if (info.isCurrent)
             nameItem->setForeground(c.accent);
         m_projectTable->setItem(row, 1, nameItem);
 
-        auto* resItem = new QTableWidgetItem(
-            QStringLiteral("%1\u00D7%2").arg(info.resW).arg(info.resH));
-        resItem->setTextAlignment(Qt::AlignCenter);
-        QFont resFont(t.fontFamily, 22);
-        resItem->setFont(resFont);
-        resItem->setForeground(c.textSecondary);
-        m_projectTable->setItem(row, 2, resItem);
-
-        auto* fpsItem = new QTableWidgetItem(
-            QString::number(info.fps, 'g', 4));
-        fpsItem->setTextAlignment(Qt::AlignCenter);
-        QFont fpsFont(t.fontFamily, 22);
-        fpsItem->setFont(fpsFont);
-        fpsItem->setForeground(c.textSecondary);
-        m_projectTable->setItem(row, 3, fpsItem);
-
-        auto* sizeItem = new QTableWidgetItem(formatFileSize(info.fileSize));
-        sizeItem->setTextAlignment(Qt::AlignCenter);
-        QFont sizeFont(t.fontFamily, 22);
-        sizeItem->setFont(sizeFont);
-        sizeItem->setForeground(c.textSecondary);
-        m_projectTable->setItem(row, 4, sizeItem);
-
-        auto* dateItem = new QTableWidgetItem(formatDate(info.lastModified));
-        dateItem->setTextAlignment(Qt::AlignCenter);
-        QFont dateFont(t.fontFamily, 22);
-        dateItem->setFont(dateFont);
-        dateItem->setForeground(c.textSecondary);
-        m_projectTable->setItem(row, 5, dateItem);
+        auto addDetail = [&](int column, const QString& value) {
+            auto* item = new QTableWidgetItem(value);
+            item->setTextAlignment(Qt::AlignCenter);
+            item->setFont(dataFont);
+            item->setForeground(c.textSecondary);
+            m_projectTable->setItem(row, column, item);
+        };
+        addDetail(2, QStringLiteral("%1\u00D7%2").arg(info.resW).arg(info.resH));
+        addDetail(3, QString::number(info.fps, 'g', 4));
+        addDetail(4, formatFileSize(info.fileSize));
+        addDetail(5, formatDate(info.lastModified));
 
         if (info.isCurrent) {
             for (int col = 0; col < 6; ++col) {
@@ -192,69 +173,19 @@ void ProjectPanel::updateActionButtons()
 }
 
 // =============================================================================
-// Responsive layout adjustments based on width
+// Project column widths
 // =============================================================================
 
-void ProjectPanel::applyResponsiveLayout()
+void ProjectPanel::applyProjectColumnWidths()
 {
-    const int w = width();
-
-    int thumbW, thumbH, rowH, railW, railBtnW, railBtnH;
-    int namePt, dataPt, searchH, refreshSz, sortW;
-
-    if (w < 1400) {
-        thumbW = 160; thumbH = 100; rowH = 120;
-        railW = 100; railBtnW = 84; railBtnH = 56;
-        namePt = 16; dataPt = 14;
-        searchH = 36; refreshSz = 36; sortW = 180;
-    } else if (w < 2200) {
-        thumbW = 220; thumbH = 140; rowH = 155;
-        railW = 128; railBtnW = 106; railBtnH = 70;
-        namePt = 21; dataPt = 18;
-        searchH = 46; refreshSz = 46; sortW = 230;
-    } else {
-        thumbW = 280; thumbH = 180; rowH = 190;
-        railW = 150; railBtnW = 128; railBtnH = 84;
-        namePt = 26; dataPt = 22;
-        searchH = 56; refreshSz = 56; sortW = 280;
-    }
-
-    if (m_searchInput) m_searchInput->setFixedHeight(searchH);
-    if (m_sortCombo) {
-        m_sortCombo->setFixedHeight(searchH);
-        m_sortCombo->setFixedWidth(sortW);
-    }
-    if (m_refreshBtn) {
-        m_refreshBtn->setFixedSize(refreshSz, refreshSz);
-        m_refreshBtn->setIconSize(QSize(refreshSz / 2, refreshSz / 2));
-    }
-
-    if (m_projectTable) {
-        const auto& c = Theme::colors();
-        const auto& m = Theme::metrics();
-
-        m_projectTable->verticalHeader()->setDefaultSectionSize(rowH);
-
-        QString tableStyle = QString(
-            "QTableWidget { background: %1; border: none; gridline-color: %2; "
-            "font-size: %3pt; }"
-            "QTableWidget::item { padding: %4px; }"
-            "QTableWidget::item:selected { background: %6; }"
-            "QHeaderView::section { background: %7; color: %8; font-size: %9pt; "
-            "font-weight: 600; padding: %10px; border: none; "
-            "border-bottom: 2px solid %11; border-right: 1px solid %5; }")
-            .arg(Theme::rgb(c.surface0))
-            .arg(Theme::rgb(c.border))
-            .arg(dataPt)
-            .arg(m.spacingMd)
-            .arg(Theme::rgb(c.border))
-            .arg(Theme::rgb(c.accentSubtle))
-            .arg(Theme::rgb(c.surface1))
-            .arg(Theme::rgb(c.textSecondary))
-            .arg(dataPt - 2)
-            .arg(m.spacingMd)
-            .arg(Theme::rgb(c.accent));
-        m_projectTable->setStyleSheet(tableStyle);
+    // Keep the original manual measurements across zoom changes. In particular,
+    // rounding or hitting the minimum width must not change the next zoom level.
+    QScopedValueRollback<bool> applying(m_applyingColumnWidths, true);
+    constexpr int defaults[] = {178, 290, 162, 82, 108, 202};
+    auto* header = m_projectTable->horizontalHeader();
+    for (int col = 0; col < m_projectTable->columnCount(); ++col) {
+        const double width = m_projectColumnWidths.value(QString::number(col), defaults[col]).toDouble();
+        header->resizeSection(col, qMax(header->minimumSectionSize(), qRound(width * m_projectZoom / 100.0)));
     }
 }
 

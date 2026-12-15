@@ -84,10 +84,6 @@ void AudioSync::clearCurrentSession()
         const QSignalBlocker blocker(m_charFilterList);
         m_charFilterList->clear();
     }
-    if (m_scriptFilterCombo) {
-        const QSignalBlocker blocker(m_scriptFilterCombo);
-        m_scriptFilterCombo->clear();
-    }
     m_fileWaveforms.clear();
     m_filePlayBtns.clear();
     m_fileTimeLabels.clear();

@@ -22,7 +22,6 @@
 #include "playback/MediaPool.h"
 #include "playback/MediaSourceService.h"
 #include "cache/CachePolicy.h"
-#include "cache/CachePolicy.h"
 #include "cache/FrameCache.h"
 #include "cache/SegmentRenderCache.h"
 #include "cache/DiskFrameCache.h"

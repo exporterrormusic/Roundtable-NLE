@@ -23,7 +23,6 @@ public:
     [[nodiscard]] int avCodecId() const noexcept override;
     [[nodiscard]] bool isHardwareAccelerated() const noexcept override { return false; }
 
-    void setProfile(DNxHRProfile p) noexcept { m_profile = p; }
     [[nodiscard]] DNxHRProfile profile() const noexcept { return m_profile; }
 
 protected:

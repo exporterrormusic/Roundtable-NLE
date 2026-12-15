@@ -416,29 +416,6 @@ bool Muxer::writeAudioData(const float* samples, int64_t frameCount,
 #endif
 }
 
-bool Muxer::writeAudioPacket(const EncodedPacket& packet)
-{
-    if (!m_isOpen || !m_audioStream) return false;
-
-    AVPacket avpkt;
-    memset(&avpkt, 0, sizeof(avpkt));
-    avpkt.data     = const_cast<uint8_t*>(packet.data);
-    avpkt.size     = packet.size;
-    avpkt.pts      = packet.pts;
-    avpkt.dts      = packet.dts;
-    avpkt.duration = packet.duration;
-    avpkt.stream_index = m_audioStream->index;
-
-    int ret = av_interleaved_write_frame(m_fmtCtx, &avpkt);
-    if (ret < 0) {
-        m_lastError = "Muxer: Failed to write audio packet";
-        return false;
-    }
-
-    m_audioPtsWritten = packet.pts;
-    return true;
-}
-
 bool Muxer::close()
 {
     m_streamAudio = nullptr;
@@ -588,7 +565,6 @@ bool Muxer::open(const MuxerConfig&, bool) { m_lastError = "FFmpeg not available
 bool Muxer::writeHeader() { m_lastError = "FFmpeg not available"; return false; }
 bool Muxer::writeVideoPacket(const EncodedPacket&) { return false; }
 bool Muxer::writeAudioData(const float*, int64_t, uint32_t, uint16_t) { return false; }
-bool Muxer::writeAudioPacket(const EncodedPacket&) { return false; }
 bool Muxer::close() { m_isOpen = false; return true; }
 bool Muxer::muxFile(const std::filesystem::path&, const std::vector<EncodedPacket>&,
                      const MuxAudioSource*, const MuxerConfig&) { return false; }

@@ -81,9 +81,6 @@ public:
  /// Rebuild the caption list from the active timeline.
  void refresh();
 
- /// Re-evaluate locked-track editability without rebuilding list contents.
- void refreshLockState();
-
  /// Select and scroll to a specific caption clip by track/clip index.
  void selectCaption(size_t trackIndex, size_t clipIndex);
 

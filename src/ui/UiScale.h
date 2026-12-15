@@ -28,7 +28,6 @@ int px(double v) noexcept;
 void setBaselineDpi(double dpi);
 void updateForScreen(QScreen* screen);
 void setScaledFixedHeight(QWidget* w, int baseHeight);
-void setScaledFixedWidth(QWidget* w, int baseWidth);
 void setScaledFixedSize(QWidget* w, int baseW, int baseH);
 void setScaledMinimumWidth(QWidget* w, int baseWidth);
 void rescaleAllRegisteredWidgets();

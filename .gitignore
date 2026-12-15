@@ -193,3 +193,7 @@ dev_defaults/
 
 # Stray root files parked 2026-11-16 (local only)
 /archive/root-strays/
+
+# Local leftovers of the abandoned Roundtable 2 prototype (portable package,
+# validation renders, builds). Nothing in the app uses them.
+/ROUNDTABLE_2/

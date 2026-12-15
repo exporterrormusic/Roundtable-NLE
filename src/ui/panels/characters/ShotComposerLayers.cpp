@@ -238,30 +238,4 @@ void ShotComposer::moveSelectedLayerDown()
     }
 }
 
-void ShotComposer::moveSelectedLayerToFront()
-{
-    if (m_selectedLayer < 0) return;
-    pushUndoState();
-    if (m_currentShot.moveLayerToFront(m_selectedLayer)) {
-        m_selectedLayer = 0;
-        refreshLayerList();
-        m_layerList->setCurrentRow(0);
-        updatePreview();
-        emit shotChanged();
-    }
-}
-
-void ShotComposer::moveSelectedLayerToBack()
-{
-    if (m_selectedLayer < 0) return;
-    pushUndoState();
-    if (m_currentShot.moveLayerToBack(m_selectedLayer)) {
-        m_selectedLayer = m_currentShot.layerCount() - 1;
-        refreshLayerList();
-        m_layerList->setCurrentRow(m_selectedLayer);
-        updatePreview();
-        emit shotChanged();
-    }
-}
-
 } // namespace rt

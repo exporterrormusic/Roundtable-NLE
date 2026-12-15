@@ -54,7 +54,6 @@ protected:
     void buildUI();
     bool isTabbed() const;
     void scheduleVisibilityUpdate();
-    void updateTitleLayout();
 
     bool m_updatingVisibility{false};
     bool m_visibilityQueued{false};

@@ -87,8 +87,6 @@ private:
     Config m_cfg;
 
     bool m_maximized{false};
-    QWidget*     m_maximizedWidget{nullptr};  // the panel shown fullscreen
-    QDockWidget* m_maximizedDock{nullptr};    // its owning dock (nullptr = central widget)
 
     /// Snapshot of the inner QMainWindow dock state taken just before the
     /// panel was maximized — see preMaximizeDockState().

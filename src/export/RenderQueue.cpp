@@ -387,7 +387,7 @@ bool RenderQueue::removeJob(uint32_t jobId)
     return false;
 }
 
-void RenderQueue::start(Timeline* timeline, Compositor* compositor, uint32_t onlyJobId)
+void RenderQueue::start(Timeline* timeline, uint32_t onlyJobId)
 {
     if (m_running.load()) return;
 
@@ -404,7 +404,6 @@ void RenderQueue::start(Timeline* timeline, Compositor* compositor, uint32_t onl
     }
     if (batch.empty()) return;
     m_timeline   = timeline;
-    m_compositor = compositor;
     m_running    = true;
     m_cancelAll  = false;
 
@@ -529,12 +528,11 @@ namespace {
 /// Hence this is a standalone free function with NO C++ object destructors
 /// (references only — ctx is owned by the caller).
 void safeProcessJob(rt::RenderQueue* queue, rt::ExportJob& job,
-                    rt::JobRunContext& ctx,
-                    rt::Timeline* timeline, rt::Compositor* compositor)
+                    rt::JobRunContext& ctx, rt::Timeline* timeline)
 {
 #if defined(_MSC_VER)
     __try {
-        queue->processJob(job, ctx, timeline, compositor);
+        queue->processJob(job, ctx, timeline);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         unsigned int code = GetExceptionCode();
         spdlog::error("RenderQueue: SEH exception 0x{:08X} in job {}", code, job.id);
@@ -546,7 +544,7 @@ void safeProcessJob(rt::RenderQueue* queue, rt::ExportJob& job,
     }
 #else
     try {
-        queue->processJob(job, ctx, timeline, compositor);
+        queue->processJob(job, ctx, timeline);
     } catch (const std::exception& e) {
         spdlog::error("RenderQueue: Unhandled exception in job {}: {}", job.id, e.what());
         job.status = rt::JobStatus::Failed;
@@ -597,7 +595,7 @@ void RenderQueue::workerThread(const std::vector<uint32_t>& batch)
         if (m_cancelAll.load() || nextJob->cancelRequested.load())
             nextJob->status = JobStatus::Cancelled;
         else
-            safeProcessJob(this, *nextJob, ctx, m_timeline, m_compositor);
+            safeProcessJob(this, *nextJob, ctx, m_timeline);
 
         // SINGLE completion-callback call site: processJob (and the SEH
         // handler) only set status/error — nothing else calls m_completeCb,
@@ -621,8 +619,7 @@ void RenderQueue::workerThread(const std::vector<uint32_t>& batch)
     spdlog::info("RenderQueue: Worker finished");
 }
 
-void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx,
-                             Timeline* timeline, Compositor* compositor)
+void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx, Timeline* timeline)
 {
     spdlog::info("RenderQueue: Processing job {} → {}", job.id, pathToUtf8(job.config.outputPath));
 

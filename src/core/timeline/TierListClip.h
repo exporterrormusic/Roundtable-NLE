@@ -134,7 +134,6 @@ public:
     /// only safe point at which to invalidate a visual-state frame cache.
     [[nodiscard]] uint64_t renderRevision() const noexcept
     { return m_renderRevision.load(std::memory_order_relaxed); }
-    void markRenderDirty() noexcept { touchRenderState(); }
 
     /// Map a timeline position to the persistent tier-list event clock.
     /// sourceIn is deliberately part of this mapping: splitting/trimming a

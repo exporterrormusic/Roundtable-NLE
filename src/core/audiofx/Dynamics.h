@@ -81,7 +81,6 @@ public:
     // ── Metering (audio thread writes, UI reads) ────────────────────────
     [[nodiscard]] float gateReductionDb()  const noexcept { return m_meterGate.load(std::memory_order_relaxed); }
     [[nodiscard]] float compReductionDb()  const noexcept { return m_meterComp.load(std::memory_order_relaxed); }
-    [[nodiscard]] float limiterReductionDb() const noexcept { return m_meterLim.load(std::memory_order_relaxed); }
 
 private:
     void recomputeCoefs();

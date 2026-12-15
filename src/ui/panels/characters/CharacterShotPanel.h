@@ -63,7 +63,6 @@ public:
 
     [[nodiscard]] CharacterBrowser*  characterBrowser()  const noexcept { return m_characterBrowser; }
     [[nodiscard]] ShotComposer*      shotComposer()      const noexcept { return m_shotComposer; }
-    [[nodiscard]] ConversionPanel*   conversionPanel()   const noexcept { return m_conversionPanel; }
 
     // ── Sub-rail mode ───────────────────────────────────────────────────
 
@@ -93,7 +92,6 @@ private:
 
     // ── Letter side panel ───────────────────────────────────────────────
     QWidget*                  m_letterSidePanel{nullptr};
-    QScrollArea*              m_letterScrollArea{nullptr};
     std::vector<QPushButton*> m_letterButtons;
     QPushButton*              m_activeLetterBtn{nullptr};
     bool                      m_letterPanelVisible{false};

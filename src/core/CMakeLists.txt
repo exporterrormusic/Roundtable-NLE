@@ -104,7 +104,6 @@ add_library(roundtable_core STATIC
     cache/CachePolicy.cpp
     cache/DiskFrameCache.cpp
     cache/SegmentRenderCache.cpp
-    audio/WaveformCache.cpp
     audio/BeatDetector.cpp
     playback/AVSyncClock.cpp
     playback/PlaybackController.cpp
@@ -137,7 +136,6 @@ add_library(roundtable_core STATIC
     spine/AnimationVideoCache.cpp
 
     # Media (alpha encoding for pre-rendered animation cache)
-    convert/VP9AlphaEncoder.cpp
     convert/HWAlphaEncoder.cpp
     convert/ChromaKeyEncoder.cpp
     convert/MediaFileEncoderBase.cpp

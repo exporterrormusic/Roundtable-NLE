@@ -95,9 +95,6 @@ public:
     /// the customizable keyboard-shortcut path without changing its binding.
     bool triggerAction(const QString& actionId);
 
-    /// Enable/disable an action.
-    void setActionEnabled(const QString& id, bool enabled);
-
     /// Update the callback for an already-registered action.
     /// Does NOT change the key binding or display name.
     void setActionCallback(const QString& id, std::function<void()> callback);

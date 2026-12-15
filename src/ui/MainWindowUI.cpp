@@ -9,8 +9,7 @@
  *
  * Sub-files (all in src/ui/):
  *   MainWindowUIBuild.cpp      — buildPanels() (all 5 pages + signal wiring)
- *   MainWindowUINav.cpp        — setupPageTabs(), setCurrentPage/currentPage,
- *                                 toggleNavRail(), onPageTabChanged()
+ *   MainWindowUINav.cpp        — setupPageTabs(), setCurrentPage()
  *   MainWindowUIWorkspace.cpp  — panel accessors, applyDefaultLayout(),
  *                                 saveWorkspace/restoreWorkspace, status bar
  *   MainWindowMenus.cpp        — all build*Menu() methods

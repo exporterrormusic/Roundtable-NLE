@@ -18,18 +18,17 @@ namespace rt {
 
 namespace {
 
-constexpr int64_t kTimelineAudioWindowBehindFrames       = 4 * 48000;
-constexpr int64_t kTimelineAudioWindowAheadFrames        = 16 * 48000;
+// Reload the window when the playhead gets this close to either edge.
 constexpr int64_t kTimelineAudioWindowRefreshMarginFrames = 1500 * 48;
 
-bool isTimelineAudioWindowValid(int64_t startFrame, int64_t endFrame, int64_t)
+bool isTimelineAudioWindowValid(int64_t startFrame, int64_t endFrame)
 {
     return (startFrame >= 0 && endFrame > startFrame);
 }
 
 bool shouldRefreshTimelineAudioWindow(int64_t startFrame, int64_t endFrame, int64_t tick)
 {
-    if (!isTimelineAudioWindowValid(startFrame, endFrame, tick)) return true;
+    if (!isTimelineAudioWindowValid(startFrame, endFrame)) return true;
     if (tick < startFrame || tick >= endFrame) return true;
 
     bool nearStart = (startFrame > 0) &&
@@ -141,11 +140,6 @@ void AudioPlaybackService::ensureSourcesLoaded()
         !shouldRefreshTimelineAudioWindow(m_loadedWindowStartFrame,
                                           m_loadedWindowEndFrame,
                                           currentTick)) {
-        return;
-    }
-
-    if (m_topologyDirty) {
-        loadSources(true);
         return;
     }
 

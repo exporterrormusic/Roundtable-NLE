@@ -43,7 +43,6 @@ void installPageMenu(MainWindow &mw,QWidget *nav,QToolButton *composer)
         if(!button) continue;
         if(match.value()==Page::Audio) {
             action->setText("Script Sync");
-            button->setAccessibleName("Script Sync");
             audio=action;
         }
         action->setCheckable(true);
@@ -101,7 +100,7 @@ void installOriginalLayouts(QSettings &settings) {
 
 bool mount(MainWindow &mw, const QString &temporaryDirectory, bool check)
 {
-    auto nav = mw.findChild<QWidget *>("CompactNavRail");
+    auto nav = mw.findChild<NavRail *>();
     if (!nav || !mw.audioSync() || !mw.shotComposer() || !mw.projectPanel()) return false;
     polish(mw);
     if(!layouts::install(mw)) spdlog::warn("Window menu unavailable");
@@ -165,14 +164,83 @@ bool mount(MainWindow &mw, const QString &temporaryDirectory, bool check)
     if(!menuShot || !mw.findChild<QAction*>("CollectProjectMedia")) return false;
     menuShot->trigger();
     if (!composer->isChecked() || mw.shotComposer()->isHidden()) return false;
+    auto columns = mw.characterShotPanel()->findChild<QSplitter *>("ComposeWorkspaceSplitter");
+    if (!columns || columns->orientation() != Qt::Horizontal ||
+        columns->widget(0) != mw.shotComposer()->showFilterColumn() ||
+        columns->widget(1) != mw.shotComposer()->charFilterColumn()) return false;
     group->button(int(Page::Characters))->click();
     if(composer->isChecked() || !mw.shotComposer()->isHidden()) return false;
     composer->click();
     if (!composer->isChecked() || mw.shotComposer()->isHidden()) return false;
     group->button(int(Page::Audio))->click();
     if (mw.currentPage()!=Page::Audio || sources->isHidden()) return false;
+    auto split = mw.audioSync()->findChild<QSplitter *>("ScriptSourceSplit");
+    if (!split || split->widget(0) != sources || split->count() != 2 ||
+        sources->minimumWidth() == sources->maximumWidth() || split->childrenCollapsible()) return false;
     group->button(int(Page::Timeline))->click();
     group->button(int(Page::Projects))->click();
+    if (QCoreApplication::arguments().contains("--check-project-zoom")) {
+        auto panel = mw.projectPanel();
+        auto zoom = panel->findChild<QComboBox *>("ProjectListZoom");
+        auto table = panel->findChild<QTableWidget *>("ProjectTable");
+        if (!zoom || !table || zoom->currentData().toInt() != 150) return false;
+        mw.setAttribute(Qt::WA_DontShowOnScreen);
+        mw.resize(1600, 900);
+        mw.show();
+        QCoreApplication::processEvents();
+        QVector<ProjectInfo> samples;
+        for (const auto &name : {"Roundtable Talk", "Gacha is Suffering", "Episode 03"}) {
+            ProjectInfo info;
+            info.name = name;
+            info.filePath = temporaryDirectory + "/" + name + ".rtp";
+            info.lastModified = QDateTime::currentDateTime();
+            info.fileSize = 1450000;
+            samples.append(info);
+        }
+        panel->setProjects(samples);
+        for (int percent : {100, 200, 150}) {
+            zoom->setCurrentIndex(zoom->findData(percent));
+            QCoreApplication::processEvents();
+            auto cell = table->cellWidget(0, 0);
+            auto thumb = cell ? cell->findChild<QLabel *>() : nullptr;
+            auto title = table->item(0, 1);
+            if (!thumb || !title || table->rowHeight(0) != 108 * percent / 100 ||
+                thumb->width() != 160 * percent / 100 || title->font().pixelSize() != 18 * percent / 100 ||
+                rt::appSettings().value("ProjectPanel/ListZoom").toInt() != percent) return false;
+            spdlog::info("Projects {}%: row {}, thumbnail {}x{}, name {}px", percent, table->rowHeight(0),
+                         thumb->width(), thumb->height(), title->font().pixelSize());
+            const auto args = QCoreApplication::arguments();
+            const auto out = args.value(args.indexOf("--capture-workspace") + 1) +
+                             QString(".projects-%1.png").arg(percent);
+            if (QFile::exists(out) || !panel->grab().save(out)) return false;
+        }
+        // Send real header drag events so the check catches a fixed section,
+        // a disappearing handle, and widths that snap back on resize.
+        auto header = table->horizontalHeader();
+        auto drag = [header](int col, int dx) {
+            auto view = header->viewport();
+            QPoint point(header->sectionViewportPosition(col) + header->sectionSize(col) - 1, view->height() / 2);
+            auto send = [&](QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons buttons) {
+                QMouseEvent event(type, point, view->mapToGlobal(point), button, buttons, Qt::NoModifier);
+                QCoreApplication::sendEvent(view, &event);
+            };
+            send(QEvent::MouseButtonPress, Qt::LeftButton, Qt::LeftButton);
+            point.rx() += dx;
+            send(QEvent::MouseMove, Qt::NoButton, Qt::LeftButton);
+            send(QEvent::MouseButtonRelease, Qt::LeftButton, Qt::NoButton);
+        };
+        const int nameWidth = header->sectionSize(1) - 90;
+        const int resolutionWidth = header->sectionSize(2) + 60;
+        drag(1, -90);
+        drag(2, 60);
+        mw.resize(1800, 900);
+        QCoreApplication::processEvents();
+        zoom->setCurrentIndex(zoom->findData(125));
+        zoom->setCurrentIndex(zoom->findData(150));
+        spdlog::info("Projects resized: name {}, resolution {}", header->sectionSize(1), header->sectionSize(2));
+        if (header->sectionSize(1) != nameWidth || header->sectionSize(2) != resolutionWidth) return false;
+        panel->setProjects({});
+    }
     if (QCoreApplication::arguments().contains("--check-layouts") && !layouts::verify(mw)) return false;
     group->button(int(Page::Projects))->click();
     if (!mw.findChild<QAction*>("OpenWorkingCopy") || !checkEpisode(mw,temporaryDirectory)) return false;

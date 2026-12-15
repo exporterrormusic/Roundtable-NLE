@@ -533,25 +533,4 @@ bool GpuWorkSubmission::isComplete() const
     return vkGetFenceStatus(m_device, s.fence) == VK_SUCCESS;
 }
 
-// ── addBarrier ──────────────────────────────────────────────────────────────
-
-void GpuWorkSubmission::addBarrier(VkPipelineStageFlags srcStage,
-                                    VkPipelineStageFlags dstStage,
-                                    VkAccessFlags srcAccess,
-                                    VkAccessFlags dstAccess)
-{
-    auto& s = slot();
-    if (s.cmdBuffer == VK_NULL_HANDLE || !m_recording)
-        return;
-
-    VkMemoryBarrier barrier{};
-    barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    barrier.srcAccessMask = srcAccess;
-    barrier.dstAccessMask = dstAccess;
-
-    vkCmdPipelineBarrier(s.cmdBuffer,
-                         srcStage, dstStage,
-                         0, 1, &barrier, 0, nullptr, 0, nullptr);
-}
-
 } // namespace rt

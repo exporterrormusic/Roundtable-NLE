@@ -84,11 +84,6 @@ void TimelineWorkspace::warmAudioCacheAsync()
     if (m_audioPlayback) m_audioPlayback->warmCacheAsync();
 }
 
-void TimelineWorkspace::logTimelineAudioPerfSnapshot(const char* reason)
-{
-    if (m_audioPlayback) m_audioPlayback->logPerfSnapshot(reason);
-}
-
 // ── Qt-dependent scheduling (cannot live in core/) ──────────────────────────
 
 void TimelineWorkspace::scheduleAudioPlaybackWindowRefresh()

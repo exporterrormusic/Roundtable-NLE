@@ -1,6 +1,7 @@
 #pragma once
 #include "lines.h"
 #include "sourceSidebar.h"
+#include "Settings.h"
 namespace review
 {
 // Preserve the editor's buttons and signal connections, including their shortcut targets.
@@ -115,21 +116,8 @@ void studio(MainWindow &mw)
     modes.buttons[3]->setObjectName("ComposerAction");
     modes.buttons[0]->setObjectName("LibraryAction");
     auto work = area->findChild<QSplitter *>("ComposeWorkspaceSplitter");
-    auto filters = new QSplitter(Qt::Vertical);
-    filters->addWidget(c->showFilterColumn());
-    filters->addWidget(c->charFilterColumn());
-    filters->setChildrenCollapsible(false);
-    filters->setHandleWidth(3);
-    filters->setSizes({240, 550});
-    auto outer = new QSplitter(Qt::Horizontal);
-    static_cast<QHBoxLayout *>(modes.content->layout())->addWidget(outer);
-    outer->addWidget(filters);
-    outer->addWidget(work);
-    filters->setMinimumWidth(170);
-    outer->setChildrenCollapsible(false);
-    outer->setStretchFactor(0, 0);
-    outer->setStretchFactor(1, 1);
-    filters->hide();
+    // CharacterShotPanel owns the horizontal Shows, Characters and Shots
+    // columns and restores their individual widths when opening the composer.
     auto list = c->shotList();
     list->setItemDelegate(new ShotRow(list));
     list->setSpacing(1);
@@ -140,16 +128,10 @@ void studio(MainWindow &mw)
     auto arrange = [=](int id) {
         bool composing = id == 3;
         modes.header->setVisible(!composing);
-        filters->setVisible(composing);
         if (!composing)
             return;
         if (auto letters = area->findChild<QWidget *>("LetterSidePanel"))
             letters->hide();
-        c->showFilterColumn()->show();
-        c->charFilterColumn()->show();
-        outer->setSizes({175, 1370});
-        filters->setSizes({238, 550});
-        work->setSizes({282, 0, 1080});
         if (!work->property("sized").toBool())
         {
             main->setSizes({610, 478});
@@ -222,7 +204,7 @@ void studio(MainWindow &mw)
         "QTabBar::tab{font:600 12px 'Segoe UI';color:#a6b0be;border:0;padding:7px 12px;background:#1c1f24;} "
         "QTabBar::tab:selected{color:white;background:#2a303a;border-bottom:2px solid #86bfff;}");
     c->shotsColumn()->setMinimumWidth(260);
-    for (auto split : {work, main, right, left, filters, outer})
+    for (auto split : {work, main, right, left})
         if (split)
         {
             split->setHandleWidth(4);
@@ -250,11 +232,11 @@ class MatchSkin : public QObject
     }
 };
 // Keep the live script and waveforms mounted. The buttons act on the one shared drawer.
-void asCommands(Toolbar &tools)
+void asCommands(Toolbar &tools, int fontSize = 12)
 {
-    tools.header->setStyleSheet(R"(#ModeHeader{background:#1b1e23;border-bottom:1px solid #101216;}
-    #ModeHeader QPushButton{font:600 12px 'Segoe UI';background:#292d34;border:1px solid #393e46;border-radius:3px;padding:0 12px;color:#d9dee5;}
-    #ModeHeader QPushButton:hover{background:#383f4b;} #ModeHeader QPushButton:checked{color:#bddcff;border-color:#54759b;background:#304359;})");
+    tools.header->setStyleSheet(QStringLiteral(R"(#ModeHeader{background:#1b1e23;border-bottom:1px solid #101216;}
+    #ModeHeader QPushButton{font:600 %1px 'Segoe UI';background:#292d34;border:1px solid #393e46;border-radius:3px;padding:0 12px;color:#d9dee5;}
+    #ModeHeader QPushButton:hover{background:#383f4b;} #ModeHeader QPushButton:checked{color:#bddcff;border-color:#54759b;background:#304359;})").arg(fontSize));
     tools.bar->setSpacing(6);
     for (auto b : tools.buttons)
         b->setFixedHeight(29);
@@ -399,7 +381,6 @@ Placeholder *scriptTools(MainWindow &mw, const QString &directory)
     auto generator = a->findChild<VoiceGenerationPanel *>();
     auto side = qobject_cast<QStackedWidget *>(generator->parentWidget());
     auto sources = new SourceSidebar(a, side);
-    static_cast<QHBoxLayout *>(tools.content->layout())->insertWidget(0, sources);
     // Keep waveform edits at a stable width. Optional tools open below the script.
     auto drawer = side->parentWidget();
     auto scriptList = a->scriptListWidget();
@@ -416,6 +397,33 @@ Placeholder *scriptTools(MainWindow &mw, const QString &directory)
     drawer->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     column->addWidget(drawer, 2);
     drawer->hide();
+
+    // Split the full-height source column from the existing script/waveform
+    // workspace, keeping the latter's internal splitter and drawer intact.
+    auto panels = tools.content->layout();
+    auto editor = panels->itemAt(panels->count() - 1)->widget();
+    auto split = new QSplitter(Qt::Horizontal);
+    split->setObjectName("ScriptSourceSplit");
+    split->addWidget(sources);
+    split->addWidget(editor);
+    split->setChildrenCollapsible(false);
+    split->setStretchFactor(0, 0);
+    split->setStretchFactor(1, 1);
+    split->setHandleWidth(6);
+    split->setStyleSheet("QSplitter#ScriptSourceSplit::handle{background:#111317;}"
+                         "QSplitter#ScriptSourceSplit::handle:hover{background:#7196c1;}");
+    split->handle(1)->setToolTip("Drag to resize scripts and recordings");
+    panels->addWidget(split);
+    const auto widthKey = QStringLiteral("ScriptSync/SourceWidth");
+    const int width = rt::appSettings().value(widthKey, 324).toInt();
+    split->setSizes({qMax(sources->minimumWidth(), width), 900});
+    auto saveWidth = new QTimer(split);
+    saveWidth->setSingleShot(true);
+    saveWidth->setInterval(200);
+    QObject::connect(split, &QSplitter::splitterMoved, saveWidth, [saveWidth] { saveWidth->start(); });
+    QObject::connect(saveWidth, &QTimer::timeout, sources, [sources, widthKey] {
+        rt::appSettings().setValue(widthKey, sources->width());
+    });
     QObject::connect(side, &QStackedWidget::currentChanged, drawer, [=](int mode) {
         scroll->verticalScrollBar()->setValue(0);
         column->setStretchFactor(drawer, mode == 3 ? 1 : 2);

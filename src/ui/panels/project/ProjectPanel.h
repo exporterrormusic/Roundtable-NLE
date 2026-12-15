@@ -28,6 +28,7 @@
 #include <QWidget>
 #include <QDateTime>
 #include <QVector>
+#include <QVariantMap>
 #include <QStringList>
 #include <QIcon>
 #include <QImage>
@@ -101,6 +102,8 @@ public:
     // ── Public API (called by MainWindow) ───────────────────────────────
 
     void setProjects(const QVector<ProjectInfo>& projects);
+    int projectZoom() const { return m_projectZoom; }
+    void setProjectZoom(int percent);
     void setCurrentProjectName(const QString& name, const QString& filePath = {});
     void finishProjectCreation(const QString& saveDir);
     void setProjectsDirectory(const QString& dir);
@@ -198,7 +201,7 @@ private:
     void showContextMenu(const QPoint& pos);
     void showOpenListContextMenu(const QPoint& pos);
     void updateActionButtons();
-    void applyResponsiveLayout();
+    void applyProjectColumnWidths();
     void applyNewPanelResponsiveLayout();
     void populateOpenList();
     QString thumbnailPathForProject(const QString& projectName, const QString& filePath) const;
@@ -313,6 +316,10 @@ private:
     QComboBox*    m_sortCombo{nullptr};
     QPushButton*  m_refreshBtn{nullptr};
     QTableWidget* m_projectTable{nullptr};
+    int m_projectZoom{0};
+    QVariantMap m_projectColumnWidths; // Manual widths in logical pixels at 100% list zoom.
+    bool m_applyingColumnWidths{false};
+    int projectPixels(int base) const { return qRound(base * m_projectZoom / 100.0); }
     QWidget*      m_emptyStateWidget{nullptr};
     QLabel*       m_emptyLabel{nullptr};
     // ── Bottom action bar ────────────────────────────────────────────

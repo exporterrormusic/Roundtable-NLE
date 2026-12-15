@@ -103,7 +103,7 @@ build with `-DROUNDTABLE_ENABLE_FISH_S2_PERSONAL=OFF` while retaining OmniVoice.
 - Clip types: Video, Audio, Spine Animation, PNG Puppet, Title, Graphic (multi-layer), Image, Image Sequence, Adjustment Layer, Color Matte, Caption, Nested Sequence, Tier List
 - Multiple sequences per project, each with independent settings (resolution/fps/colour/audio)
 - Captions: whisper auto-transcribe, SRT import/export, burn-in subtitle track
-- Render bar + segment render cache ("Render In to Out", reused at export)
+- Render bar and persistent preview cache for Render In to Out. Export jobs use a separate render session with their own frame cache.
 - Full undo/redo via command pattern with compound operations
 - Customizable keyboard shortcuts, JKL shuttle with pitch-preserved audio
 - Program Monitor with transform overlay, safe areas, and zoom controls

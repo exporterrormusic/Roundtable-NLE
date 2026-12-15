@@ -105,24 +105,6 @@ std::shared_ptr<CachedFrame> FrameScheduler::request(
     return nullptr;
 }
 
-void FrameScheduler::prioritize(MediaHandle handle, int64_t frameNumber,
-                                 ResolutionTier /*tier*/)
-{
-    std::lock_guard lock(m_mtx);
-
-    // Search for the item and move it to the front.
-    for (auto it = m_pending.begin(); it != m_pending.end(); ++it) {
-        if (it->item.handle == handle && it->item.frameNumber == frameNumber) {
-            it->item.urgent = true;
-            auto item = std::move(*it);
-            m_pending.erase(it);
-            m_pending.push_front(std::move(item));
-            m_workerCv.notify_one();
-            return;
-        }
-    }
-}
-
 void FrameScheduler::setPlayhead(int64_t tick)
 {
     m_playheadFrame.store(tick, std::memory_order_relaxed);
@@ -210,14 +192,6 @@ void FrameScheduler::onFrameDecoded(MediaHandle handle, int64_t frameNumber,
     m_active.erase(key);
 }
 
-void FrameScheduler::onFrameFailed(MediaHandle handle, int64_t frameNumber,
-                                    ResolutionTier /*tier*/)
-{
-    std::lock_guard lock(m_mtx);
-    ActiveKey key{handle, frameNumber};
-    m_active.erase(key);
-}
-
 // ═════════════════════════════════════════════════════════════════════════════
 //  Stats
 // ═════════════════════════════════════════════════════════════════════════════
@@ -232,13 +206,6 @@ FrameScheduler::Stats FrameScheduler::stats() const
     s.cacheHitBytes     = m_cacheHitBytes.load(std::memory_order_relaxed);
     s.decodeBytes       = m_decodeBytes.load(std::memory_order_relaxed);
     return s;
-}
-
-void FrameScheduler::resetStats()
-{
-    m_cancelledCount.store(0, std::memory_order_relaxed);
-    m_cacheHitBytes.store(0, std::memory_order_relaxed);
-    m_decodeBytes.store(0, std::memory_order_relaxed);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

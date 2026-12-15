@@ -25,8 +25,8 @@ class Track;
 class AddTransitionCommand : public Command
 {
 public:
-    AddTransitionCommand(Track* track, size_t clipIndexA, size_t clipIndexB,
-                         Transition transition);
+    /// The transition's leftClipId / rightClipId name the clips.
+    AddTransitionCommand(Track* track, Transition transition);
 
     void execute() override;
     void undo() override;
@@ -35,8 +35,6 @@ public:
 
 private:
     Track*     m_track;
-    size_t     m_clipIndexA;
-    size_t     m_clipIndexB;
     Transition m_transition;
     bool       m_applied{false};
     // Track::addTransition REPLACES an existing transition on the same

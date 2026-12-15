@@ -168,8 +168,6 @@ private:
     // ── Transform overlay helpers ───────────────────────────────────────
     /// Compute the 4 widget-space corners of the selected clip's bounding box.
     void computeOverlayCorners(QPointF corners[4]) const;
-    /// Invalidate cached corners (called when overlay params or layout change).
-    void invalidateCornerCache();
     /// Get cached corners (computes if stale).
     const QPointF* getCachedCorners() const;
     /// Test if widget point is near a corner handle; returns handle index 0-3 or -1.
@@ -209,7 +207,6 @@ private:
 
     enum class DragMode : uint8_t { None, MoveBody, ScaleCorner, RotateCorner };
     DragMode        m_dragMode{DragMode::None};
-    int             m_dragHandle{-1};       ///< Corner index 0-3 for scale drag
     QPointF         m_dragStartWidget;      ///< Widget position at drag start
     float           m_dragStartPosX{0.0f};  ///< posX at drag start
     float           m_dragStartPosY{0.0f};  ///< posY at drag start

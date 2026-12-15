@@ -94,12 +94,8 @@ public:
     // ── Accessors (testing) ─────────────────────────────────────────────
 
     [[nodiscard]] QLineEdit*    searchField()       const noexcept { return m_searchField; }
-    [[nodiscard]] QComboBox*    categoryFilter()    const noexcept { return m_categoryFilter; }
     [[nodiscard]] QCheckBox*    downloadedOnly()    const noexcept { return m_downloadedOnly; }
-    [[nodiscard]] QListWidget*  characterList()     const noexcept { return m_characterList; }
     [[nodiscard]] QPushButton*  refreshButton()     const noexcept { return m_refreshBtn; }
-    [[nodiscard]] QPushButton*  downloadButton()    const noexcept { return m_downloadBtn; }
-    [[nodiscard]] QPushButton*  deleteButton()      const noexcept { return m_deleteBtn; }
     [[nodiscard]] QWidget*      previewArea()       const noexcept { return m_previewArea; }
     [[nodiscard]] QComboBox*    outfitCombo()       const noexcept { return m_outfitCombo; }
     [[nodiscard]] QComboBox*    stanceCombo()       const noexcept { return m_stanceCombo; }
@@ -162,7 +158,6 @@ private:
                                 std::function<void(int, int)> onFileProgress = nullptr);
     void downloadFile(const QString& remotePath, const QString& localPath,
                       std::function<void(bool)> callback);
-    void resolveCharacterName(const QString& charId) const;
     void saveHiddenChars();
     void saveRenamedDisplayNames();
     [[nodiscard]] QString displayNameFor(const QString& folderName,

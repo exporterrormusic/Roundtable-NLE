@@ -273,7 +273,7 @@ void CharacterShotPanel::setupUI()
             [this](int, int) {
         if (currentMode() != Compose) return;
         auto settings = rt::appSettings();
-        settings.setValue(QStringLiteral("Characters/composeWorkspaceSplitter"),
+        settings.setValue(QStringLiteral("Characters/composeColumnsSplitter"),
                           m_workspaceSplitter->saveState());
     });
 
@@ -310,7 +310,7 @@ void CharacterShotPanel::setupUI()
         if (id == Compose && m_workspaceSplitter) {
             auto settings = rt::appSettings();
             const QByteArray saved = settings.value(
-                QStringLiteral("Characters/composeWorkspaceSplitter")).toByteArray();
+                QStringLiteral("Characters/composeColumnsSplitter")).toByteArray();
             if (!saved.isEmpty())
                 m_workspaceSplitter->restoreState(saved);
             else

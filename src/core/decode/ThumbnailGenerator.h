@@ -163,9 +163,6 @@ public:
     /// requestThumbnail() call regenerates from the new file bytes.
     void evictPath(const std::filesystem::path& filePath);
 
-    /// Clear both in-memory and disk caches.
-    void clearAllCaches();
-
     /// Number of cached thumbnails.
     [[nodiscard]] size_t cacheCount() const;
 

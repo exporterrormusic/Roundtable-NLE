@@ -18,6 +18,8 @@
 #include <QImage>
 #include <QDialog>
 #include <QEventLoop>
+#include <QEnterEvent>
+#include <QScopeGuard>
 #include <QFocusEvent>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
@@ -41,7 +43,9 @@
 #include <QTimer>
 #include <QPushButton>
 #include "project/Project.h"
+#include "panels/tierlist/TierListThumbnailCache.h"
 #include "panels/export/ExportPanel.h"
+#include <QCheckBox>
 
 // MiniTimeline and Viewport are Qt widgets, need headers
 #include "widgets/MiniTimeline.h"
@@ -52,6 +56,7 @@
 #include "panels/monitors/SourceMonitor.h"
 #include "panels/monitors/ProgramMonitor.h"
 #include "ShortcutManager.h"
+#include "ToolCursors.h"
 #include "widgets/TransportButton.h"
 #include "panels/monitors/ScopesPanel.h"
 #include "../support/StallGuard.h"
@@ -76,6 +81,12 @@
 using namespace rt;
 
 namespace rt {
+struct ProgramMonitorQueueTestAccess {
+    static bool enqueue(ProgramMonitor& monitor, const std::shared_ptr<CachedFrame>& frame)
+    {
+        return monitor.queuePresent(frame);
+    }
+};
 std::shared_ptr<CachedFrame> renderGraphicClip(
     GraphicClip* clip, int64_t tick, uint32_t outW, uint32_t outH,
     uint32_t refW, uint32_t refH);
@@ -108,27 +119,72 @@ TEST(TransformOverlayInput, SelectionToolPreservesSelectedMask)
     EXPECT_EQ(overlay.activeMaskIndex(), 0);
 }
 
-TEST(TransformOverlayInput, PenToolUsesCrosshairCursor)
+TEST(TransformOverlayInput, ToolCursorsAreLocalAndRespectBusyOverride)
 {
-    TransformOverlayWidget overlay(nullptr);
-    overlay.setEditTool(9);
-    ASSERT_NE(QGuiApplication::overrideCursor(), nullptr);
-    EXPECT_EQ(QGuiApplication::overrideCursor()->shape(), Qt::CrossCursor);
-
-    overlay.setEditTool(0);
-    EXPECT_EQ(QGuiApplication::overrideCursor(), nullptr);
+    using ToolCursors::Kind;
+    QWidget unrelated;
+    const auto original = unrelated.cursor();
+    QGuiApplication::setOverrideCursor(Qt::WaitCursor);
+    const auto restore = qScopeGuard([] { QGuiApplication::restoreOverrideCursor(); });
+    const QCursor* busy = QGuiApplication::overrideCursor();
+    ASSERT_NE(busy, nullptr);
+    VulkanViewport viewport;
+    {
+        TransformOverlayWidget overlay(&viewport);
+        overlay.show();
+        auto expectTool = [&](uint8_t tool, Kind kind) {
+            overlay.setEditTool(tool);
+            const auto cursor = ToolCursors::get(kind, overlay.devicePixelRatioF());
+            EXPECT_EQ(overlay.cursor(), cursor);
+            EXPECT_EQ(viewport.cursor(), cursor);
+            EXPECT_EQ(unrelated.cursor(), original);
+            EXPECT_EQ(QGuiApplication::overrideCursor(), busy);
+        };
+        expectTool(7, Kind::ZoomIn);
+        expectTool(8, Kind::Eyedropper);
+        expectTool(9, Kind::Pen);
+        expectTool(10, Kind::Ellipse);
+        expectTool(11, Kind::Rectangle);
+        overlay.setEditTool(6);
+        EXPECT_EQ(overlay.cursor().shape(), Qt::IBeamCursor);
+        EXPECT_EQ(viewport.cursor().shape(), Qt::IBeamCursor);
+        overlay.setEditTool(0);
+        EXPECT_EQ(overlay.cursor().shape(), Qt::ArrowCursor);
+        expectTool(9, Kind::Pen);
+    }
+    EXPECT_EQ(viewport.cursor().shape(), Qt::ArrowCursor);
+    ASSERT_EQ(QGuiApplication::overrideCursor(), busy);
+    EXPECT_EQ(busy->shape(), Qt::WaitCursor);
 }
 
-TEST(TransformOverlayInput, DeactivationClearsApplicationCursorOverride)
+TEST(TransformOverlayInput, LeaveHideAndDeactivateResetLocalToolCursor)
 {
-    TransformOverlayWidget overlay(nullptr);
+    VulkanViewport viewport;
+    TransformOverlayWidget overlay(&viewport);
+    overlay.show();
+    const QCursor* original = QGuiApplication::overrideCursor();
     overlay.setEditTool(9);
-    ASSERT_NE(QGuiApplication::overrideCursor(), nullptr);
+    const auto pen = ToolCursors::get(ToolCursors::Kind::Pen, overlay.devicePixelRatioF());
+    EXPECT_EQ(overlay.cursor(), pen);
+    EXPECT_EQ(QGuiApplication::overrideCursor(), original);
+
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(&overlay, &leave);
+    EXPECT_EQ(overlay.cursor().shape(), Qt::ArrowCursor);
+    EXPECT_EQ(viewport.cursor().shape(), Qt::ArrowCursor);
+    QEnterEvent enter(QPointF(8, 8), QPointF(8, 8), QPointF(8, 8));
+    QApplication::sendEvent(&overlay, &enter);
+    EXPECT_EQ(overlay.cursor(), pen);
+    EXPECT_EQ(viewport.cursor(), pen);
 
     QEvent deactivate(QEvent::ApplicationDeactivate);
     QApplication::sendEvent(qApp, &deactivate);
-
-    EXPECT_EQ(QGuiApplication::overrideCursor(), nullptr);
+    EXPECT_EQ(overlay.cursor().shape(), Qt::ArrowCursor);
+    EXPECT_EQ(viewport.cursor().shape(), Qt::ArrowCursor);
+    overlay.setEditTool(8);
+    overlay.hide();
+    EXPECT_EQ(viewport.cursor().shape(), Qt::ArrowCursor);
+    EXPECT_EQ(QGuiApplication::overrideCursor(), original);
 }
 
 TEST(TransformOverlayInput, InlineSelectionSurvivesCharacterFormatting)
@@ -1718,6 +1774,13 @@ public:
         mousePressEvent(&event);
     }
 
+    void hoverAt(const QPointF& pos, Qt::KeyboardModifiers modifiers = Qt::NoModifier)
+    {
+        QMouseEvent event(QEvent::MouseMove, pos, pos, pos,
+                          Qt::NoButton, Qt::NoButton, modifiers);
+        mouseMoveEvent(&event);
+    }
+
     void moveTo(const QPointF& pos)
     {
         QMouseEvent event(QEvent::MouseMove, pos, pos, pos,
@@ -1732,6 +1795,102 @@ public:
         mouseReleaseEvent(&event);
     }
 };
+}
+
+TEST(TransformOverlayInput, PenHoverDistinguishesDrawingClosingAndAdding)
+{
+    using ToolCursors::Kind;
+    VulkanViewport viewport;
+    viewport.resize(640, 360);
+    std::vector<OpacityMask> masks;
+    TestableTransformOverlay overlay(&viewport);
+    overlay.setGeometry(viewport.rect());
+    overlay.show();
+    overlay.setSequenceResolution(1920, 1080);
+    TransformOverlayInfo info;
+    info.visible = true;
+    info.srcW = 1920;
+    info.srcH = 1080;
+    overlay.setTransformOverlay(info);
+    overlay.setMaskOwnerOverlay(info, true);
+    overlay.setMasks(&masks);
+    overlay.setEditTool(9);
+    auto expectPen = [&](Kind kind) {
+        const auto cursor = ToolCursors::get(kind, overlay.devicePixelRatioF());
+        EXPECT_EQ(overlay.cursor(), cursor);
+        EXPECT_EQ(viewport.cursor(), cursor);
+    };
+    const QPointF start(140, 90);
+    auto click = [&](QPointF position) {
+        overlay.pressAt(position);
+        overlay.releaseAt(position);
+    };
+    click(start);
+    click({500, 90});
+    overlay.hoverAt(start);
+    expectPen(Kind::Pen);
+    click({320, 270});
+    overlay.hoverAt(start + QPointF(8, 5));
+    expectPen(Kind::PenClose);
+    EXPECT_TRUE(masks.empty());
+    click(start);
+    ASSERT_EQ(masks.size(), 1u);
+    overlay.hoverAt(start);
+    expectPen(Kind::Pen);
+    overlay.hoverAt({320, 90});
+    expectPen(Kind::PenAdd);
+    overlay.setEditTool(0);
+    overlay.hoverAt({320, 90}, Qt::ControlModifier);
+    expectPen(Kind::PenAdd);
+    EXPECT_EQ(masks.front().base.vertices.size(), 3u);
+}
+
+TEST(TransformOverlayInput, TransformCursorsFollowHitTargetsAndDrag)
+{
+    VulkanViewport viewport;
+    viewport.resize(640, 360);
+    TestableTransformOverlay overlay(&viewport);
+    overlay.setGeometry(viewport.rect());
+    overlay.show();
+    overlay.setSequenceResolution(1920, 1080);
+    TransformOverlayInfo info;
+    info.visible = true;
+    info.srcW = 1920;
+    info.srcH = 1080;
+    info.useContentRect = true;
+    info.contentCanvasW = 1920;
+    info.contentCanvasH = 1080;
+    info.contentL = 480;
+    info.contentR = 1440;
+    info.contentT = 270;
+    info.contentB = 810;
+    info.cropEnabled = true;
+    overlay.setTransformOverlay(info);
+
+    // At this zoom the transform box spans (160, 90) to (480, 270).
+    overlay.hoverAt({320, 180});
+    EXPECT_EQ(overlay.cursor().shape(), Qt::SizeAllCursor);
+    overlay.hoverAt({160, 180}, Qt::ControlModifier);
+    EXPECT_EQ(overlay.cursor().shape(), Qt::SizeHorCursor);
+    overlay.hoverAt({320, 90}, Qt::ControlModifier);
+    EXPECT_EQ(overlay.cursor().shape(), Qt::SizeVerCursor);
+    overlay.hoverAt({155, 85});
+    EXPECT_EQ(overlay.cursor().shape(), Qt::SizeFDiagCursor);
+    overlay.hoverAt({485, 85});
+    EXPECT_EQ(overlay.cursor().shape(), Qt::SizeBDiagCursor);
+    overlay.hoverAt({130, 65});
+    EXPECT_EQ(overlay.cursor(),
+              ToolCursors::get(ToolCursors::Kind::Rotate, overlay.devicePixelRatioF()));
+    overlay.hoverAt({40, 40});
+    EXPECT_EQ(overlay.cursor().shape(), Qt::ArrowCursor);
+    overlay.pressAt({485, 85});
+    EXPECT_EQ(overlay.cursor().shape(), Qt::SizeBDiagCursor);
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(&overlay, &leave);
+    EXPECT_EQ(overlay.cursor().shape(), Qt::SizeBDiagCursor);
+    overlay.releaseAt({650, 80});
+    EXPECT_EQ(overlay.cursor().shape(), Qt::ArrowCursor);
+    EXPECT_EQ(viewport.cursor().shape(), Qt::ArrowCursor);
 }
 
 TEST(TransformOverlayInput, SelectedMaskBodyMovesWithoutMovingClip)
@@ -1967,6 +2126,46 @@ TEST(ExportSettingsTest, QualitySurvivesPanelRecreation)
     EXPECT_EQ(panel.findChild<QSlider*>()->value(), 61);
 }
 
+TEST(ExportSafetyTest, ManualEntireSequenceSurvivesHiddenPreviewAndUnchangedMarks)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto previousFormat = QSettings::defaultFormat();
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+    struct RestoreFormat {
+        QSettings::Format format;
+        ~RestoreFormat() { QSettings::setDefaultFormat(format); }
+    } restore{previousFormat};
+    Timeline timeline;
+    timeline.setInPoint(3203);
+    timeline.setOutPoint(48000);
+    int previews = 0;
+    ExportPanel panel;
+    panel.setPreviewCallback([&](int64_t, uint32_t, uint32_t, bool) {
+        ++previews;
+        return std::shared_ptr<CachedFrame>{};
+    });
+    panel.setTimeline(&timeline);
+    QCheckBox* range = nullptr;
+    for (auto* check : panel.findChildren<QCheckBox*>())
+        if (check->text().startsWith(QStringLiteral("Export in "))) range = check;
+    ASSERT_NE(range, nullptr);
+    EXPECT_TRUE(range->isChecked());
+    range->setChecked(false);
+    panel.refreshPreview();
+    timeline.setOutPoint(48000);
+    panel.refreshPreview();
+    EXPECT_FALSE(range->isChecked());
+    timeline.setOutPoint(72000);
+    EXPECT_TRUE(range->isChecked());
+    timeline.clearInOutPoints();
+    EXPECT_FALSE(range->isChecked());
+    timeline.setOutPoint(72000);
+    EXPECT_TRUE(range->isChecked());
+    EXPECT_EQ(previews, 0);
+}
+
 TEST(ExportSafetyTest, CancelProtectsDirectAndQueuedDestinations)
 {
     // Queueing remembers the output folder in the application's native store.
@@ -2040,6 +2239,26 @@ TEST(ExportSafetyTest, CancelProtectsDirectAndQueuedDestinations)
     }
 }
 
+TEST(TierListThumbnailTest, EvictsByBytesAndReleasesOldArtOnInvalidation)
+{
+    rt::TierListThumbnailCache cache(2 * 16 * 16 * 4);
+    QPixmap icon(16, 16);
+    icon.fill(Qt::red);
+    cache.insert("a", icon);
+    cache.insert("b", icon);
+    EXPECT_FALSE(cache.lookup("a").isNull());
+    cache.insert("c", icon);
+    EXPECT_TRUE(cache.lookup("b").isNull());
+    EXPECT_LE(cache.bytes(), 2 * 16 * 16 * 4);
+    cache.insert("huge", QPixmap(128, 128));
+    EXPECT_TRUE(cache.lookup("huge").isNull());
+    cache.clear();
+    EXPECT_TRUE(cache.lookup("a").isNull());
+    icon.fill(Qt::blue);
+    cache.insert("a", icon);
+    EXPECT_EQ(cache.lookup("a").toImage().pixelColor(0, 0), QColor(Qt::blue));
+}
+
 // Stage 12 stop-stress (see tests/core/test_worker_shutdown.cpp): the
 // panel's worker starts in the constructor and stops in the destructor.
 TEST(ScopesPanelTest, WorkerStopsRightAfterStartAndAfterAFeed)
@@ -2053,6 +2272,37 @@ TEST(ScopesPanelTest, WorkerStopsRightAfterStartAndAfterAFeed)
         }
         guard.tick();
     }
+}
+
+TEST(ScopesPanelTest, HiddenAndThrottledFramesDoNotTriggerReadback)
+{
+    ScopesPanel panel;
+    int reads = 0;
+    auto display = [&] {
+        auto frame = std::make_shared<CachedFrame>();
+        frame->width = frame->height = 8;
+        frame->stride = 40;
+        frame->lazyReadback = [&](std::vector<uint8_t>& pixels) {
+            ++reads;
+            pixels.assign(8 * 40, 42);
+            return true;
+        };
+        panel.feedDisplayedFrame(frame);
+    };
+    display();
+    EXPECT_EQ(reads, 0);
+    panel.show();
+    QApplication::processEvents();
+    display();
+    display();
+    EXPECT_EQ(reads, 1);
+    panel.setScopeMode(ScopesPanel::Histogram);
+    display();
+    EXPECT_EQ(reads, 2);
+    panel.hide();
+    panel.setScopeMode(ScopesPanel::Waveform);
+    display();
+    EXPECT_EQ(reads, 2);
 }
 
 TEST(ScopesPanelTest, BackgroundFeedUsesCapturedModeAndRenderSize)
@@ -2338,6 +2588,44 @@ TEST_F(ViewportTest, DefaultState)
     EXPECT_EQ(vp->frameHeight(), 0u);
     EXPECT_EQ(vp->fitMode(), ViewportFitMode::Fit);
     EXPECT_FALSE(vp->safeAreasVisible());
+}
+
+TEST_F(ViewportTest, SoftwareTransformCursorsFollowTheDisplayedBox)
+{
+    std::vector<uint8_t> pixels(640 * 360 * 4, 128);
+    vp->displayRaw(pixels.data(), 640, 360);
+    vp->setMouseTracking(true);
+    TransformOverlayInfo info;
+    info.visible = true;
+    info.srcW = 640;
+    info.srcH = 360;
+    info.useContentRect = true;
+    info.contentCanvasW = 640;
+    info.contentCanvasH = 360;
+    info.contentL = 160;
+    info.contentR = 480;
+    info.contentT = 90;
+    info.contentB = 270;
+    vp->setTransformOverlay(info);
+    auto hover = [&](QPointF pos) {
+        QMouseEvent event(QEvent::MouseMove, pos, pos, pos, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(vp.get(), &event);
+        return vp->cursor();
+    };
+    for (auto mode : {ViewportFitMode::Fit, ViewportFitMode::Actual}) {
+        vp->setFitMode(mode);
+        // Fit reserves a margin around the image. Hover relative to the
+        // displayed corners rather than assuming a 1:1 pixel mapping.
+        const auto left = vp->frameToWidget({160, 90});
+        const auto right = vp->frameToWidget({480, 90});
+        EXPECT_EQ(hover({320, 180}).shape(), Qt::SizeAllCursor);
+        EXPECT_EQ(hover(left + QPointF(-5, -5)).shape(), Qt::SizeFDiagCursor);
+        EXPECT_EQ(hover(right + QPointF(5, -5)).shape(), Qt::SizeBDiagCursor);
+        EXPECT_EQ(hover(left + QPointF(-30, -25)),
+                  ToolCursors::get(ToolCursors::Kind::Rotate, vp->devicePixelRatioF()));
+    }
+    vp->clearTransformOverlay();
+    EXPECT_EQ(vp->cursor().shape(), Qt::ArrowCursor);
 }
 
 TEST_F(ViewportTest, DisplayRawFrame)
@@ -3135,6 +3423,53 @@ TEST_F(ProgramMonitorTest, PausedFrameWaitsForModalDialogToClose)
         << "paused frame was discarded while the modal dialog was active";
 }
 
+TEST_F(ProgramMonitorTest, QueuedPresentDistinguishesSupersessionFailureAndTeardown)
+{
+    const auto enqueue = [&](const std::shared_ptr<CachedFrame>& frame) {
+        return ProgramMonitorQueueTestAccess::enqueue(*pm, frame);
+    };
+    const auto makeFrame = [] {
+        auto frame = std::make_shared<CachedFrame>();
+        frame->width = frame->height = 16;
+        frame->stride = 64;
+        frame->pixels.resize(16 * 64, 128);
+        return frame;
+    };
+    const std::weak_ptr<CachedFrame> old = [&] {
+        auto first = makeFrame();
+        EXPECT_TRUE(enqueue(first));
+        return std::weak_ptr<CachedFrame>(first);
+    }();
+    const auto second = makeFrame();
+    EXPECT_TRUE(enqueue(second));
+    EXPECT_TRUE(old.expired());
+    EXPECT_EQ(pm->queuedPresentStats().superseded, 1u);
+    EXPECT_EQ(pm->queuedPresentStats().handoffs, 0u);
+    QApplication::processEvents();
+    EXPECT_EQ(pm->queuedPresentStats().handoffs, 1u);
+    EXPECT_EQ(pm->lastDisplayedFrame(), second);
+
+    auto failed = makeFrame();
+    failed->pixels.clear();
+    EXPECT_TRUE(enqueue(failed));
+    QApplication::processEvents();
+    EXPECT_EQ(pm->queuedPresentStats().failed, 1u);
+    EXPECT_EQ(pm->lastDisplayedFrame(), second);
+    EXPECT_TRUE(enqueue(makeFrame()));
+    pm->stopPolling();
+    QApplication::processEvents();
+    const auto stats = pm->queuedPresentStats();
+    EXPECT_EQ(stats.cancelled, 1u);
+    EXPECT_EQ(stats.handoffs, 1u);
+    EXPECT_EQ(stats.requests, stats.cancelled + stats.failed + stats.handoffs + stats.superseded);
+    EXPECT_TRUE(enqueue(makeFrame()));
+    pm->stopPlaybackPipeline();
+    EXPECT_EQ(pm->queuedPresentStats().cancelled, 2u);
+    EXPECT_FALSE(enqueue(makeFrame()));
+    pm.reset();
+    QApplication::processEvents();
+}
+
 // Explicit refresh() FORCES a re-render even at an unchanged tick (it
 // resets m_lastRenderedTick — that is its purpose after edits).  The
 // same-tick dedup only applies to passive poll cycles.
@@ -3160,6 +3495,68 @@ TEST_F(ProgramMonitorTest, RefreshForcesRerenderAtSameTick)
     pm->refresh();
     ASSERT_TRUE(pollUntil([&] { return callCount.load() > afterFirst; }))
         << "explicit refresh at the same tick did not force a re-render";
+}
+
+// The safety re-renders after an edit or a scrub are a handful spread over
+// the settle window. One per 16 ms poll kept the GPU busy for a second after
+// every scrub on a heavy frame (Optical Flow).
+TEST_F(ProgramMonitorTest, SettlingDoesNotRenderTheSameFrameOverAndOver)
+{
+    PlaybackController ctrl;
+    pm->setController(&ctrl);
+    std::atomic<int> calls{0};
+    const auto monitorGuard = destroyMonitorOnExit();
+    pm->setCompositeCallback([&](int64_t, uint32_t, uint32_t, bool, bool)
+                                 -> std::shared_ptr<CachedFrame> {
+        calls.fetch_add(1);
+        auto frame = std::make_shared<CachedFrame>();
+        frame->width = 64;
+        frame->height = 36;
+        frame->stride = 64 * 4;
+        frame->pixels.resize(64 * 36 * 4, 128);
+        return frame;
+    });
+
+    pm->startPolling();
+    pm->requestRefresh();
+    ASSERT_TRUE(pollUntil([&] { return calls.load() >= 2; }));
+    QTest::qWait(1500);
+    EXPECT_GE(calls.load(), 3) << "no safety re-render";
+    EXPECT_LE(calls.load(), 8);
+    const int settled = calls.load();
+    QTest::qWait(300);
+    EXPECT_EQ(calls.load(), settled) << "still rendering an unchanged paused frame";
+}
+
+TEST_F(ProgramMonitorTest, StoppingPlaybackRendersTheExactFrame)
+{
+    PlaybackController ctrl;
+    Timeline timeline;
+    ctrl.setTimeline(&timeline);
+    pm->setController(&ctrl);
+    std::atomic<int> playbackCalls{0};
+    std::atomic<int> stillCalls{0};
+    std::atomic<int64_t> stillTick{-1};
+    const auto monitorGuard = destroyMonitorOnExit();
+    pm->setCompositeCallback([&](int64_t tick, uint32_t, uint32_t, bool scrub, bool still)
+                                 -> std::shared_ptr<CachedFrame> {
+        if (still && !scrub) {
+            stillTick.store(tick);
+            stillCalls.fetch_add(1);
+        } else if (!still) {
+            playbackCalls.fetch_add(1);
+        }
+        return nullptr;
+    });
+
+    pm->startPolling();
+    ctrl.play();
+    ASSERT_TRUE(pollUntil([&] { return playbackCalls.load() >= 3; }));
+    stillCalls.store(0);
+    ctrl.pause();
+    ASSERT_TRUE(pollUntil([&] { return stillCalls.load() >= 1; }))
+        << "pausing left the last playback picture on screen";
+    EXPECT_EQ(stillTick.load(), ctrl.currentTick());
 }
 
 TEST_F(ProgramMonitorTest, SizeHint)
@@ -3363,4 +3760,52 @@ TEST(ClipRenderers, PngPuppetPrewarmsOtherFacesOnFirstRender)
     EXPECT_TRUE(rt::isPngPuppetFaceCached(closed));
     EXPECT_TRUE(rt::isPngPuppetFaceCached(open));
     EXPECT_TRUE(rt::isPngPuppetFaceCached(blink));
+}
+
+
+#include "panels/monitors/SourceAudioData.h"
+#include "PathUtils.h"
+#include <QDataStream>
+
+TEST(SourceSamples, MappedAndHeapAuditionsMatchIncludingChannelsAndCleanup)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QFile wave(dir.filePath("stereo.wav"));
+    ASSERT_TRUE(wave.open(QIODevice::WriteOnly));
+    QDataStream stream(&wave);
+    stream.setByteOrder(QDataStream::LittleEndian);
+    constexpr int frames = 16384;
+    stream.writeRawData("RIFF", 4);
+    stream << quint32(36 + frames * 4);
+    stream.writeRawData("WAVEfmt ", 8);
+    stream << quint32(16) << quint16(1) << quint16(2) << quint32(44100)
+           << quint32(44100 * 4) << quint16(4) << quint16(16);
+    stream.writeRawData("data", 4);
+    stream << quint32(frames * 4);
+    for (int i = 0; i < frames; ++i) stream << qint16(i) << qint16(-i);
+    wave.close();
+    const auto path = rt::utf8ToPath(wave.fileName().toStdString());
+    rt::SourceAudioResult heap;
+    ASSERT_TRUE(rt::loadSourceAudioSamples(path, heap, {}));
+    ASSERT_EQ(heap.channels, 2u);
+    ASSERT_FALSE(heap.samples.isMapped());
+    QString scratch;
+    {
+        rt::SourceAudioResult mapped;
+        ASSERT_TRUE(rt::loadSourceAudioSamples(path, mapped, {}, 8192));
+        ASSERT_TRUE(mapped.samples.isMapped());
+        ASSERT_TRUE(mapped.scratch);
+        scratch = mapped.scratch->path();
+        EXPECT_TRUE(QDir(scratch).exists());
+        EXPECT_EQ(heap.channels, mapped.channels);
+        ASSERT_EQ(heap.samples.size(), mapped.samples.size());
+        EXPECT_TRUE(std::equal(heap.samples.begin(), heap.samples.end(), mapped.samples.begin()));
+    }
+    EXPECT_FALSE(QDir(scratch).exists());
+    std::stop_source cancel;
+    cancel.request_stop();
+    rt::SourceAudioResult canceled;
+    EXPECT_FALSE(rt::loadSourceAudioSamples(path, canceled, cancel.get_token(), 16));
+    EXPECT_FALSE(canceled.scratch);
 }

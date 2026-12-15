@@ -19,8 +19,11 @@
 #include "decode/VideoDecoder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 #ifdef ROUNDTABLE_HAS_FFMPEG
 extern "C" {
@@ -69,6 +72,7 @@ bool writeIndexedVideo(const std::string& path)
     auto drain = [&](AVFrame* in) {
         if (avcodec_send_frame(enc, in) < 0) return false;
         while (avcodec_receive_packet(enc, pkt) == 0) {
+            if (pkt->duration <= 0) pkt->duration = 1;   // else the fps reads wrong
             av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
             pkt->stream_index = st->index;
             if (av_interleaved_write_frame(fmt, pkt) < 0) return false;
@@ -99,6 +103,26 @@ bool writeIndexedVideo(const std::string& path)
     return ok;
 }
 #endif
+
+/// Frame numbers of the keyframes, from every packet's presentation time.
+std::vector<int64_t> shownKeyframes(const std::string& path)
+{
+    std::vector<int64_t> frames;
+#ifdef ROUNDTABLE_HAS_FFMPEG
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return frames;
+    AVPacket* pkt = av_packet_alloc();
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->flags & AV_PKT_FLAG_KEY)
+            frames.push_back(std::llround(
+                pkt->pts * av_q2d(fmt->streams[pkt->stream_index]->time_base) * kFps));
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    avformat_close_input(&fmt);
+#endif
+    return frames;
+}
 
 /// Frame index read from the luma stripes (-1 if unreadable).
 int frameIndexOf(const DecodedFrame& frame)
@@ -199,6 +223,41 @@ TEST_P(VideoDecoderSeekTest, AdvanceToSkipsForwardWithoutSeeking)
     ASSERT_TRUE(m_decoder.seek((90 + 0.25) / kFps, SeekMode::Precise));
     EXPECT_EQ(advance(90), 90);
     EXPECT_EQ(advance(100), 100);
+}
+
+TEST_P(VideoDecoderSeekTest, KeyframeIndexIsNeverAheadOfTheKeyframe)
+{
+    // The container lists decode times; B-frames shown before a keyframe are
+    // stored after it, which puts its time further ahead of its picture. A
+    // number below the real one sends a forward jump to a picture from before
+    // the keyframe; one or two above only decodes a picture or two more.
+    ASSERT_NE(m_decoder.info().keyframes, nullptr);
+    const auto& listed = m_decoder.info().keyframes->frames;
+    const auto shown = shownKeyframes(m_path);
+    ASSERT_EQ(listed.size(), shown.size());
+    EXPECT_EQ(listed[0], 0);
+    for (size_t i = 0; i < shown.size(); ++i) {
+        EXPECT_GE(listed[i], shown[i]);
+        EXPECT_LE(listed[i], shown[i] + 2);
+    }
+    EXPECT_EQ(next(), 0);   // building the index left the decoder at the start
+}
+
+TEST_P(VideoDecoderSeekTest, ForwardToKeyframeNeverUsesPicturesFromBeforeTheJump)
+{
+    // Regression: the jump keeps the decoder's reference pictures. 44 and 88
+    // are stored after the keyframes at 45 and 90, so the demuxer lands on
+    // those, and 88 was predicted from the picture decoded before the jump:
+    // a sped-up clip exported frame 72 or 24 in place of 88.
+    const auto forward = [&](int from, int to) {
+        EXPECT_EQ(preciseSeek(from), from);
+        if (!m_decoder.seek((to + 0.25) / kFps, SeekMode::ForwardToKeyframe)) return -2;
+        return next();
+    };
+    for (const auto& [from, to] : {std::pair{12, 43}, {12, 44}, {72, 88}, {24, 88},
+                                   {72, 89}, {12, 45}, {12, 46}, {60, 90}, {20, 100}})
+        EXPECT_EQ(forward(from, to), to) << "from " << from;
+    EXPECT_EQ(next(), 101);
 }
 
 INSTANTIATE_TEST_SUITE_P(Threads, VideoDecoderSeekTest, ::testing::Values(1, 4));

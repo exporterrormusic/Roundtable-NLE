@@ -17,8 +17,115 @@
 #include "timeline/AdjustmentClip.h"
 #include "timeline/TimelineObserver.h"
 #include "project/Project.h"
+#include "AtomicFile.h"
+#include "SrtIO.h"
+#include "timeline/CaptionClip.h"
+
+#include <chrono>
+#include <fstream>
 
 using namespace rt;
+
+namespace {
+
+class SrtIOTest : public testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto candidate = std::filesystem::temp_directory_path() /
+            ("rt_srt_" + std::to_string(stamp));
+        ASSERT_TRUE(std::filesystem::create_directory(candidate));
+        directory = candidate;
+        path = directory / std::filesystem::path(u8"字幕.srt");
+    }
+    void TearDown() override
+    {
+        std::error_code ec;
+        if (!directory.empty()) std::filesystem::remove_all(directory, ec);
+    }
+    std::filesystem::path directory;
+    std::filesystem::path path;
+};
+
+TEST_F(SrtIOTest, BomMultilineDotAndCommaTimestampsRoundTripWithoutSpeaker)
+{
+    std::ofstream(path, std::ios::binary)
+        << "\xEF\xBB\xBF" "1\r\n00:00:01,001 --> 00:00:02.002\r\n"
+           "Héllo 世界\r\nSecond line\r\n\r\n"
+           "2\r\n600:00:00.001 --> 600:00:01,005\r\nLast cue";
+    const auto cues = parseSrt(path);
+    ASSERT_EQ(cues.size(), 2u);
+    EXPECT_EQ(cues[0].startTick, 1001 * 48);
+    EXPECT_EQ(cues[0].endTick, 2002 * 48);
+    EXPECT_EQ(cues[0].text, "Héllo 世界\nSecond line");
+    EXPECT_EQ(cues[1].startTick, (600LL * 3600000 + 1) * 48);
+    Timeline timeline;
+    ASSERT_EQ(importSrt(timeline, cues), 2);
+    auto* caption = dynamic_cast<CaptionClip*>(timeline.captionTrack()->clip(0));
+    ASSERT_NE(caption, nullptr);
+    caption->setSpeaker("Alice");
+    ASSERT_EQ(exportSrt(timeline, path), 2);
+    const auto readBack = parseSrt(path);
+    ASSERT_EQ(readBack.size(), cues.size());
+    for (size_t i = 0; i < cues.size(); ++i) {
+        EXPECT_EQ(readBack[i].text, cues[i].text);
+        EXPECT_EQ(readBack[i].startTick, cues[i].startTick);
+        EXPECT_EQ(readBack[i].endTick, cues[i].endTick);
+    }
+}
+
+TEST_F(SrtIOTest, RejectsMalformedRangesAndRecoversAtFollowingCue)
+{
+    std::ofstream(path, std::ios::binary)
+        << "1\nbad --> 00:00:01,000\nnot zero\n\n"
+           "2\n00:00:01,000 --> 00:00:01,000\nempty interval\n\n"
+           "3\n00:00:10,000 --> 00:00:05,000\nreversed\n\n"
+           "4\n00:60:00,000 --> 01:00:01,000\nbad minute\n\n"
+           "5\n00:00:00,000 --> 99999999999999999999:00:00,999\noverflow\n\n"
+           "6\n00:00:01,123 --> 00:00:02,1234\nbad fraction\n\n"
+           "7\n00:00:01,000 --> 00:00:02,000junk\nbad suffix\n\n"
+           "8xyz\n00:00:00,000 --> 00:00:02,000\nbad index\n\n"
+           "9\nmissing time\n\n"
+           "10\n00:00:03,003 --> 00:00:04,004\nvalid";
+    const auto cues = parseSrt(path);
+    ASSERT_EQ(cues.size(), 1u);
+    EXPECT_EQ(cues.front().index, 10);
+    EXPECT_EQ(cues.front().text, "valid");
+    Timeline timeline;
+    EXPECT_EQ(importSrt(timeline, {{1, -1, 5, "negative"}, {2, 10, 5, "reversed"}}), 0);
+    EXPECT_EQ(timeline.captionTrack(), nullptr);
+    ASSERT_EQ(importSrt(timeline, cues), 1);
+    timeline.captionTrack()->setLocked(true);
+    EXPECT_EQ(importSrt(timeline, cues), 0);
+    EXPECT_EQ(timeline.captionTrack()->clipCount(), 1u);
+}
+
+TEST_F(SrtIOTest, ExistingWritableStageAndDestinationSurviveFailedExport)
+{
+    auto stage = path;
+    stage += ".tmp";
+    std::ofstream(path) << "original";
+    std::ofstream(stage) << "other writer";
+    Timeline timeline;
+    ASSERT_EQ(importSrt(timeline, {{1, 0, 48000, "subtitle"}}), 1);
+    EXPECT_EQ(exportSrt(timeline, path), 0);
+    std::string line;
+    std::getline(std::ifstream(path), line);
+    EXPECT_EQ(line, "original");
+    std::getline(std::ifstream(stage), line);
+    EXPECT_EQ(line, "other writer");
+    ASSERT_TRUE(std::filesystem::remove(stage));
+    ASSERT_TRUE(std::filesystem::create_directory(stage));
+    EXPECT_FALSE(writeFileAtomically(path, "blocked"));
+    EXPECT_TRUE(std::filesystem::is_directory(stage));
+    ASSERT_TRUE(std::filesystem::remove(stage));
+    EXPECT_EQ(exportSrt(timeline, path), 1);
+    EXPECT_FALSE(std::filesystem::exists(stage));
+}
+
+} // namespace
 
 // ── Test observer to capture callbacks ──────────────────────────────────────
 

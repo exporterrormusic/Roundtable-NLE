@@ -29,6 +29,12 @@ public:
     StagingRing(const StagingRing&) = delete;
     StagingRing& operator=(const StagingRing&) = delete;
 
+    /// Size of each upload ring: GpuContext's primary ring and the
+    /// GpuUploadManager's per-slot rings. 64 MB overflowed ("ring full") on
+    /// the first composite of a project: several full-res stills plus a
+    /// 1824x3072 puppet in one frame.
+    static constexpr VkDeviceSize kUploadCapacity = 128u * 1024u * 1024u;
+
     /// Create the buffer.  capacity should be large enough for all layers
     /// in a single frame (e.g. 64 MB for 8 layers × 1920×1080×4).
     bool init(VmaAllocator allocator, VkDeviceSize capacity);

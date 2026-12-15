@@ -136,7 +136,6 @@ void ProgramMonitor::stopPlaybackPipeline()
 void ProgramMonitor::refresh()
 {
     m_lastRenderedTick = -1; // Force re-render
-    m_lastRenderedFrame = -1;
     updateDisplay();
 }
 
@@ -144,7 +143,6 @@ void ProgramMonitor::requestRefresh()
 {
     if (m_beforeRefresh) m_beforeRefresh();
     m_lastRenderedTick = -1; // Force re-render
-    m_lastRenderedFrame = -1;
     m_lastDirectFrame.reset(); // Clear stale playback frame
 
     // Kick a multi-cycle settle window so that cold decode misses
@@ -182,7 +180,6 @@ void ProgramMonitor::resetViewState()
 
     // 1. Reset render tracking so next poll produces a fresh frame.
     m_lastRenderedTick = -1;
-    m_lastRenderedFrame = -1;
     m_lastDirectFrame.reset();
     m_scrubPending = false;
     m_isScrubbing = false;
@@ -302,32 +299,6 @@ void ProgramMonitor::setPlaybackTierCallback(PlaybackTierCallback cb)
     // default until the user touches the dropdown).
     if (m_playbackTierCallback)
         m_playbackTierCallback(m_playbackResDivisor);
-}
-
-void ProgramMonitor::setGpuDisplayEnabled(bool enabled)
-{
-    if (enabled && (!m_vulkanViewport || !m_vulkanViewport->isGpuActive())) {
-        spdlog::warn("ProgramMonitor::setGpuDisplayEnabled(true) but VulkanViewport not available; using CPU viewport fallback");
-        enabled = false;
-    }
-
-    m_gpuDisplay = enabled && m_vulkanViewport && m_vulkanViewport->isGpuActive();
-
-    if (m_viewStack) {
-        if (m_gpuDisplay && m_vulkanViewport)
-            m_viewStack->setCurrentIndex(1);
-        else
-            m_viewStack->setCurrentIndex(0);
-    }
-
-    if (!m_gpuDisplay && m_transformOverlay)
-        m_transformOverlay->hide();
-
-    // The async pipeline runs in all display modes now.  FrameProducer is the
-    // sole compositor — the UI thread never calls compositeFrame() directly.
-    // This eliminates the try_to_lock contention that returned stale frames.
-    if (m_pipeline && !m_pipeline->isRunning())
-        m_pipeline->start();
 }
 
 // Device loss is fatal: GpuContext fires the recovery callback and the app
@@ -913,7 +884,6 @@ void ProgramMonitor::updateDisplay()
     // ── Not playing: restore fast poll rate for responsive scrubbing ──
     if (m_pollTimer->interval() != 16)
         m_pollTimer->setInterval(16);
-    m_lastRenderedFrame = -1;
 
     // Handle scrub debounce
     if (m_scrubPending) {

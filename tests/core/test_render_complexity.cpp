@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include <random>
+
 #include "timeline/RenderComplexity.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
@@ -66,6 +68,49 @@ TEST(RenderComplexity, EmptyTimelineYieldsNoSegments)
     Timeline tl;
     tl.addVideoTrack("V1");
     EXPECT_TRUE(analyzeRenderComplexity(tl).empty());
+}
+
+TEST(RenderComplexity, SweepMatchesPerTickClassificationAcrossCoincidentEdges)
+{
+    std::mt19937 rng(912873u);
+    Timeline tl;
+    for (int ti = 0; ti < 8; ++ti) {
+        auto* tr = tl.addVideoTrack("Layer");
+        for (int64_t tick = 0; tick < 1024; tick += 32) {
+            if (rng() % 4 == 0) continue;
+            const int64_t length = 8 * (1 + rng() % 4);
+            if (rng() % 19 == 0)
+                addNestedClip(tr, tick, length);
+            else
+                addVisualClip(tr, tick, length, rng() % 13 == 0);
+            if (rng() % 9 == 0) addDissolve(tr, tick, 16);
+        }
+    }
+    const auto segments = analyzeRenderComplexity(tl);
+    ASSERT_FALSE(segments.empty());
+    ASSERT_EQ(segments.front().startTick, 0);
+    for (size_t i = 1; i < segments.size(); ++i) {
+        EXPECT_EQ(segments[i - 1].endTick, segments[i].startTick);
+        EXPECT_NE(segments[i - 1].complexity, segments[i].complexity);
+    }
+    for (int64_t tick = 0; tick < 1050; ++tick) {
+        int layers = 0;
+        bool heavy = false, transition = false;
+        for (size_t ti = 0; ti < tl.trackCount(); ++ti) {
+            const auto* tr = tl.track(ti);
+            for (size_t ci = 0; ci < tr->clipCount(); ++ci) {
+                const auto* c = tr->clip(ci);
+                if (tick < c->timelineIn() || tick >= c->timelineOut()) continue;
+                ++layers;
+                heavy |= c->clipType() == ClipType::Sequence || c->effects().hasActiveEffects();
+            }
+            for (const auto& t : tr->transitions()) transition |= t.progress(tick) >= 0;
+        }
+        const auto expected = !layers ? RenderComplexity::Empty
+            : (heavy || layers >= 6 || (transition && layers >= 3))
+                ? RenderComplexity::NeedsRender : RenderComplexity::RealTime;
+        ASSERT_EQ(complexityAt(segments, tick), expected) << tick;
+    }
 }
 
 TEST(RenderComplexity, PlainClipIsRealTime)

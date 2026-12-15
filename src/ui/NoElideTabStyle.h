@@ -56,8 +56,7 @@ public:
                     textRect.setLeft(iconRect.right() + 4);
                 }
 
-                QColor textColor = tab->palette.color(
-                    (tab->state & QStyle::State_Selected) ? QPalette::WindowText : QPalette::WindowText);
+                QColor textColor = tab->palette.color(QPalette::WindowText);
                 if (!(tab->state & QStyle::State_Enabled))
                     textColor = tab->palette.color(QPalette::Disabled, QPalette::WindowText);
                 painter->setPen(textColor);

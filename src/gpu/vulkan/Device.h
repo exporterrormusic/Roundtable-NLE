@@ -100,18 +100,8 @@ public:
     // ── GPU Info ─────────────────────────────────────────────────────────
     [[nodiscard]] const GPUInfo& gpuInfo() const noexcept { return m_gpuInfo; }
 
-    /// Get physical device memory properties (for VMA or manual allocation).
-    [[nodiscard]] const VkPhysicalDeviceMemoryProperties& memoryProperties() const noexcept
-    {
-        return m_memoryProperties;
-    }
-
     /// Wait for the device to be idle (drain all queues).
     void waitIdle() const;
-
-    /// Find a memory type matching requirements.
-    [[nodiscard]] uint32_t findMemoryType(uint32_t typeFilter,
-                                          VkMemoryPropertyFlags properties) const;
 
     /// Find a supported format from candidates.
     [[nodiscard]] VkFormat findSupportedFormat(const std::vector<VkFormat>& candidates,

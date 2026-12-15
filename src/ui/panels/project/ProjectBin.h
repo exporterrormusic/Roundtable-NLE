@@ -450,7 +450,6 @@ private:
     void openBinTab(const QStringList& binPath, const QString& name);
 
     // Widgets
-    QComboBox*     m_filterCombo{nullptr};
     QLineEdit*     m_searchField{nullptr};
     QToolButton*   m_importBtn{nullptr};
     QToolButton*   m_btnCreateSequence{nullptr};

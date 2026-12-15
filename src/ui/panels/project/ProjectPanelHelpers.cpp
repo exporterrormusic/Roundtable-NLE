@@ -45,33 +45,26 @@ QString formatDate(const QDateTime& dt)
 
 /// Create a project thumbnail widget for a table cell.
 /// Shows actual screenshot if available (projectDir/thumbs/<name>.png or .jpg),
-/// otherwise renders a gradient preview with aspect-ratio badge.
+/// otherwise renders a placeholder with aspect-ratio badge.
 /// Includes a small camera button to set a custom thumbnail.
 QWidget* createProjectThumb(const ProjectInfo& info, QWidget* parent,
-                             ProjectPanel* panel)
+                             ProjectPanel* panel, QSize size)
 {
-    const auto& c = Theme::colors();
-    const auto& m = Theme::metrics();
-
     auto* container = new QWidget(parent);
     container->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
     auto* lay = new QHBoxLayout(container);
     lay->setContentsMargins(6, 6, 6, 6);
-    lay->setAlignment(Qt::AlignCenter);
+    const int thumbW = size.width();
+    const int thumbH = size.height();
 
-    double aspect = static_cast<double>(info.resW)
-                  / std::max(1u, info.resH);
-    int thumbH = 160;
-    int thumbW = static_cast<int>(thumbH * aspect);
-    thumbW = qBound(60, thumbW, 260);
-
-    auto* thumbFrame = new QWidget(container);
-    thumbFrame->setFixedSize(thumbW, thumbH);
-    thumbFrame->setStyleSheet("background: transparent;");
-
-    auto* thumb = new QLabel(thumbFrame);
-    thumb->setGeometry(0, 0, thumbW, thumbH);
+    // Let a narrowed preview cell crop the image centrally while the camera
+    // stays anchored to the visible corner, even at the minimum column width.
+    auto* thumb = new QLabel(container);
+    thumb->setFixedHeight(thumbH);
+    thumb->setMaximumWidth(thumbW);
+    thumb->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    lay->addWidget(thumb);
 
     // Load via QImage to bypass QPixmap's filename cache.  QPixmap(QString)
     // keys QPixmapCache on path + mtime(SECONDS) + size, so two captures
@@ -86,47 +79,34 @@ QWidget* createProjectThumb(const ProjectInfo& info, QWidget* parent,
                                      Qt::KeepAspectRatio,
                                      Qt::SmoothTransformation));
         thumb->setAlignment(Qt::AlignCenter);
-        thumb->setStyleSheet(QStringLiteral(
-            "border-radius: %1px; border: 1px solid %2; background: %3;")
-            .arg(m.radiusSm)
-            .arg(Theme::rgb(c.border))
-            .arg(Theme::rgb(c.surface2)));
     } else {
-        QColor bg = info.isCurrent ? c.accentDim : c.surface3;
         QString tag = (info.resH > info.resW) ? "9:16"
                     : (info.resW >= 3840)     ? "4K"
                     :                           "16:9";
         thumb->setText(tag);
-        thumb->setStyleSheet(QStringLiteral(
-            "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-            "stop:0 %1, stop:1 %2);"
-            " border-radius: %3px; border: 1px solid %4;"
-            " color: %5; font-size: 22px; font-weight: 700;")
-            .arg(Theme::rgb(bg))
-            .arg(Theme::rgb(info.isCurrent ? c.accent : c.surface2))
-            .arg(m.radiusSm)
-            .arg(Theme::rgb(c.border))
-            .arg(Theme::rgb(info.isCurrent ? c.textPrimary : c.textTertiary)));
         thumb->setAlignment(Qt::AlignCenter);
     }
+    thumb->setStyleSheet(QStringLiteral("background:#2e343e;font:600 %1px 'Segoe UI';color:#adb6c5;")
+                            .arg(thumbH / 6));
 
-    auto* camBtn = new QPushButton(QStringLiteral("\U0001F4F7"), thumbFrame);
-    camBtn->setFixedSize(30, 30);
-    camBtn->move(thumbW - 34, thumbH - 34);
+    auto* camBtn = new QPushButton(QString(QChar(0xe722)), thumb);
+    const int buttonSize = qMin(44, thumbH / 3);
+    camBtn->setFixedSize(buttonSize, buttonSize);
+    auto* overlay = new QHBoxLayout(thumb);
+    overlay->setContentsMargins(4, 4, 4, 4);
+    overlay->addWidget(camBtn, 0, Qt::AlignRight | Qt::AlignBottom);
     camBtn->setCursor(Qt::PointingHandCursor);
     camBtn->setToolTip("Set thumbnail image...");
     camBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: rgba(0,0,0,160); border: none;"
-        "  border-radius: 6px; font-size: %1px; color: white; padding: 0; }"
-        "QPushButton:hover { background: rgba(0,0,0,220); }")
-        .arg(Theme::typography().sizeBody));
+        "QPushButton{background:rgba(0,0,0,160);border:none;border-radius:5px;"
+        "font:%1px 'Segoe MDL2 Assets';color:#d9dfe8;padding:0;}"
+        "QPushButton:hover{background:rgba(0,0,0,220);}").arg(buttonSize * 3 / 5));
 
     QObject::connect(camBtn, &QPushButton::clicked, panel,
                      [panel, name = info.name, path = info.filePath]() {
                          panel->setThumbnailForProject(name, path);
                      });
 
-    lay->addWidget(thumbFrame);
     return container;
 }
 

@@ -100,9 +100,6 @@ public:
     void setProject(Project* project) noexcept;
     [[nodiscard]] Project* project() const noexcept { return m_project; }
 
-    /// Set a custom serializer. If not set, a default one is used.
-    void setSerializer(ProjectSerializer* serializer) noexcept;
-
     /// Set a callback invoked after each auto-save attempt (success or failure).
     using StatusCallback = std::function<void(AutoSaveStatus, const std::string& message)>;
     void setStatusCallback(StatusCallback cb);

@@ -19,7 +19,6 @@
 #include "timeline/PngPuppetClip.h"
 #include "panels/characters/PuppetLibrary.h"
 #include "Theme.h"
-#include "command/CommandStack.h"
 #include "command/LambdaCommand.h"
 
 #include <spdlog/spdlog.h>

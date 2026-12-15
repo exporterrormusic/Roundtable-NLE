@@ -494,25 +494,6 @@ void Device::queryGPUInfo(VkPhysicalDevice device)
     m_gpuInfo.supportsSynchronization2   = features13.synchronization2 == VK_TRUE;
 }
 
-// ── findMemoryType ──────────────────────────────────────────────────────────
-
-uint32_t Device::findMemoryType(uint32_t typeFilter,
-                                 VkMemoryPropertyFlags properties) const
-{
-    for (uint32_t i = 0; i < m_memoryProperties.memoryTypeCount; ++i)
-    {
-        if ((typeFilter & (1 << i)) &&
-            (m_memoryProperties.memoryTypes[i].propertyFlags & properties) == properties)
-        {
-            return i;
-        }
-    }
-
-    spdlog::error("Failed to find suitable memory type (filter: {:#x}, props: {:#x})",
-                  typeFilter, static_cast<uint32_t>(properties));
-    return 0;
-}
-
 // ── findSupportedFormat ─────────────────────────────────────────────────────
 
 VkFormat Device::findSupportedFormat(const std::vector<VkFormat>& candidates,

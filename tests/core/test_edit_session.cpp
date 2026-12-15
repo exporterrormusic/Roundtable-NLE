@@ -22,6 +22,8 @@
 #include "edit/ModelDelta.h"
 #include "effects/Effect.h"
 #include "project/RenderStateHash.h"
+#include "project/Project.h"
+#include "timeline/SequenceClip.h"
 #include "timeline/AudioClip.h"
 #include "timeline/EditOperations.h"
 #include "timeline/GraphicClip.h"
@@ -281,6 +283,51 @@ TEST(EditSession, CancelRestoresAndRecordsNothing)
     EXPECT_EQ(f.hash(), before);
     EXPECT_EQ(f.clip(f.videoId), video) << "cancel keeps the live object";
     EXPECT_EQ(f.stack.undoCount(), 0u);
+}
+
+TEST(EditSession, NestedDeltaAndSnapshotResolveTheChildAfterSiblingChanges)
+{
+    Project project;
+    auto* parent = project.timeline();
+    project.addSequence("B");
+    auto* child = project.addSequence("C");
+    project.addSequence("D");
+    auto* track = parent->addVideoTrack("V1");
+    auto reference = std::make_unique<SequenceClip>();
+    reference->setSequenceReference(2, child->id());
+    reference->setDuration(kSec);
+    auto* link = static_cast<SequenceClip*>(track->addClip(std::move(reference)));
+    ASSERT_TRUE(link);
+    const auto original = parent->cloneForSnapshot();
+    EXPECT_FALSE(original->owningProject());
+    CommandStack commands;
+    EditSession edits(commands);
+    edits.setSequenceResolver([parent](uint64_t id) {
+        return id == parent->id() ? parent : nullptr;
+    });
+    ASSERT_TRUE(edits.edit("Trim nested clip", *parent, [&] { link->setDuration(kSec / 2); }));
+    for (int pass = 0; pass < 3; ++pass) {
+        auto earlier = project.extractSequence(1);
+        ASSERT_TRUE(earlier);
+        ASSERT_TRUE(commands.undo());
+        EXPECT_EQ(track->clip(0), link);
+        EXPECT_EQ(link->duration(), kSec);
+        EXPECT_EQ(link->sequenceIndex(), 1u);
+        EXPECT_EQ(project.sequence(link->sequenceIndex()), child);
+        ASSERT_TRUE(project.insertSequence(1, std::move(earlier)));
+        ASSERT_TRUE(commands.redo());
+        EXPECT_EQ(track->clip(0), link);
+        EXPECT_EQ(link->duration(), kSec / 2);
+        EXPECT_EQ(link->sequenceIndex(), 2u);
+        EXPECT_EQ(link->sequenceId(), child->id());
+    }
+    ASSERT_TRUE(project.removeSequence(1));
+    parent->restoreFrom(*original);
+    const auto* restored = dynamic_cast<const SequenceClip*>(parent->track(0)->clip(0));
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->sequenceIndex(), 1u);
+    EXPECT_EQ(restored->sequenceId(), child->id());
+    EXPECT_EQ(restored->duration(), kSec);
 }
 
 TEST(EditSession, NestedGesturesJoinAndEmptyRecordsNothing)

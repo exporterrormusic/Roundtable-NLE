@@ -26,7 +26,7 @@ Framebuffer::~Framebuffer()
 // ── Move constructor ────────────────────────────────────────────────────────
 
 Framebuffer::Framebuffer(Framebuffer&& other) noexcept
-    : m_config(other.m_config)
+    : m_config(std::move(other.m_config))
     , m_allocator(other.m_allocator)
     , m_device(other.m_device)
     , m_colorImage(other.m_colorImage)
@@ -55,7 +55,7 @@ Framebuffer& Framebuffer::operator=(Framebuffer&& other) noexcept
     if (this != &other)
     {
         destroy();
-        m_config          = other.m_config;
+        m_config          = std::move(other.m_config);
         m_allocator       = other.m_allocator;
         m_device          = other.m_device;
         m_colorImage      = other.m_colorImage;

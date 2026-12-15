@@ -158,6 +158,7 @@ struct RenderPlan
     int64_t     firstFrame{0};   ///< inclusive source frame index
     int64_t     lastFrame{0};    ///< inclusive
     int64_t     tickShift{0};    ///< framesToTicks(firstFrame): source time before the render's frame 0
+    int64_t     originFrames{0}; ///< VideoStreamInfo::originFrames: frames before the first picture in the file's own time
     int         sourceWidth{0};
     int         sourceHeight{0};
     Rect        keyRect;         ///< part of the frame that is keyed (the rest stays transparent)

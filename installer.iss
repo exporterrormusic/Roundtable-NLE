@@ -96,6 +96,8 @@ Source: "build\shaders\*"; DestDir: "{app}\shaders"; Flags: ignoreversion recurs
 ; Note: assets/presets/shots/ is excluded entirely — fresh install has no shots.
 Source: "assets\presets\effects\*"; DestDir: "{app}\assets\presets\effects"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist
 Source: "assets\lib\*"; DestDir: "{app}\assets\lib"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist
+; RIFE optical-flow weights (Optical Flow time interpolation; see THIRD_PARTY_LICENSES)
+Source: "assets\models\rife\rife49.bin"; DestDir: "{app}\assets\models\rife"; Flags: ignoreversion
 Source: "assets\character_metadata.json"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "assets\default_layout.bin"; DestDir: "{app}\assets"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "icon.png"; DestDir: "{app}"; Flags: ignoreversion

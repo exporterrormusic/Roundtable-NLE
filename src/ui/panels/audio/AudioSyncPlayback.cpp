@@ -158,9 +158,6 @@ void AudioSync::playClip(size_t clipIdx)
                 wf->setPlayheadVisible(true);
             }
             requestTakePreviewFrame(static_cast<size_t>(m_playingClipIdx), currentTime);
-
-            // Update transport bar display
-            updateTransportBar();
         });
     }
     m_playheadTimer->start();
@@ -195,29 +192,29 @@ bool AudioSync::loadPreviewAudioForTake(int clipId, double rangeStart, double ra
         for (uint32_t ch = 0; ch < info.channels; ++ch) mono[i] += interleaved[i * info.channels + ch];
         mono[i] /= info.channels;
     }
-    AudioSampleData data;
-    data.sampleRate = info.sampleRate;
-    data.samples = SampleBuffer(std::move(mono));
-    return loadPreviewAudio(previewKey, data, rangeStart, rangeEnd, static_cast<double>(first) / info.sampleRate);
+    AudioSampleData previewData;
+    previewData.sampleRate = info.sampleRate;
+    previewData.samples = SampleBuffer(std::move(mono));
+    return loadPreviewAudio(previewKey, previewData, rangeStart, rangeEnd, static_cast<double>(first) / info.sampleRate);
 }
 
 bool AudioSync::loadPreviewAudioForMedia(const std::string& path)
 {
-    const AudioSampleData* data = m_player.mediaAudio(path);
-    if (!data) return false;
-    return loadPreviewAudio(path + "|media", *data, 0.0,
-                            static_cast<double>(data->samples.size()) / std::max(1u, data->sampleRate));
+    const AudioSampleData* media = m_player.mediaAudio(path);
+    if (!media) return false;
+    return loadPreviewAudio(path + "|media", *media, 0.0,
+                            static_cast<double>(media->samples.size()) / std::max(1u, media->sampleRate));
 }
 
-bool AudioSync::loadPreviewAudio(const std::string& key, const AudioSampleData& data,
+bool AudioSync::loadPreviewAudio(const std::string& key, const AudioSampleData& audio,
                                  double rangeStart, double rangeEnd, double dataStart)
 {
-    if (!m_audioEngine || data.samples.empty() || data.sampleRate == 0) return false;
+    if (!m_audioEngine || audio.samples.empty() || audio.sampleRate == 0) return false;
     if (m_player.hasPreview(key)) return true;   // already loaded
     stopTakeAudio();
     stopPlayback();
     stopFilePlayback();
-    return m_player.loadPreview(key, data, rangeStart, rangeEnd, dataStart);
+    return m_player.loadPreview(key, audio, rangeStart, rangeEnd, dataStart);
 }
 
 bool AudioSync::playPreviewAudio(double fromSec, double speed)
@@ -256,7 +253,6 @@ void AudioSync::stopPlayback()
 
     // Keep playhead visible at last position (don't hide it)
     m_playingClipIdx = -1;
-    updateTransportBar();
 }
 
 void AudioSync::togglePlayClip(size_t clipIdx)

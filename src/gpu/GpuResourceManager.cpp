@@ -58,24 +58,6 @@ GpuWaitOutcome GpuResourceManager::waitForFence(
     return GpuWaitOutcome::Error;
 }
 
-GpuWaitOutcome GpuResourceManager::pollFence(VkDevice device, VkFence fence) noexcept
-{
-    if (device == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) {
-        return GpuWaitOutcome::InvalidHandle;
-    }
-
-    const VkResult result = vkGetFenceStatus(device, fence);
-    if (result == VK_SUCCESS) {
-        return GpuWaitOutcome::Signaled;
-    }
-    if (result == VK_NOT_READY) {
-        return GpuWaitOutcome::Timeout;
-    }
-
-    ++m_stats.fenceErrors;
-    return GpuWaitOutcome::Error;
-}
-
 bool GpuResourceManager::requiresPresentationDrain(VkQueue computeQueue, VkQueue graphicsQueue) const noexcept
 {
     return computeQueue != VK_NULL_HANDLE &&

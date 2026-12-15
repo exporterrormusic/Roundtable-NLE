@@ -10,11 +10,8 @@ namespace rt {
 
 // ── AddTransitionCommand ────────────────────────────────────────────────────
 
-AddTransitionCommand::AddTransitionCommand(Track* track, size_t clipIndexA, size_t clipIndexB,
-                                           Transition transition)
+AddTransitionCommand::AddTransitionCommand(Track* track, Transition transition)
     : m_track(track)
-    , m_clipIndexA(clipIndexA)
-    , m_clipIndexB(clipIndexB)
     , m_transition(transition)
     , m_authorized(track && !track->isLocked())
 {

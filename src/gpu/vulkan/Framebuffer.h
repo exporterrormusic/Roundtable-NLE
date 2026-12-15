@@ -74,9 +74,6 @@ public:
     // ── Accessors ───────────────────────────────────────────────────────
 
     [[nodiscard]] VkImage       colorImage()     const noexcept { return m_colorImage; }
-    [[nodiscard]] VkImageView   colorImageView() const noexcept { return m_colorView; }
-    [[nodiscard]] VkImage       depthImage()     const noexcept { return m_depthImage; }
-    [[nodiscard]] VkImageView   depthImageView() const noexcept { return m_depthView; }
     [[nodiscard]] uint32_t      width()          const noexcept { return m_config.width; }
     [[nodiscard]] uint32_t      height()         const noexcept { return m_config.height; }
     [[nodiscard]] VkFormat      colorFormat()    const noexcept { return m_config.colorFormat; }

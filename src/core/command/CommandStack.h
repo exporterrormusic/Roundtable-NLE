@@ -136,7 +136,6 @@ public:
 
     /// Maximum undo depth
     [[nodiscard]] size_t maxDepth() const noexcept { return m_maxDepth; }
-    void setMaxDepth(size_t depth) noexcept { m_maxDepth = depth; }
 
     /// Begin a macro — subsequent execute() / pushWithoutExecute() calls are
     /// buffered into a single undo group until endMacro() is called.

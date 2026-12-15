@@ -240,13 +240,6 @@ void GpuTextureCache::unpin(uint64_t mediaId, int64_t frameNumber, uint8_t tier)
     }
 }
 
-void GpuTextureCache::unpinAll()
-{
-    std::lock_guard lk(m_mtx);
-    for (auto& [key, entry] : m_map)
-        entry.pinCount = 0;
-}
-
 // ── Statistics ──────────────────────────────────────────────────────────────
 //
 // These lock so that callers see consistent values during concurrent put /

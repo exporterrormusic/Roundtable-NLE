@@ -30,15 +30,6 @@ public:
     /// A track property changed (lock, mute, solo, name, height)
     virtual void onTrackPropertyChanged(size_t /*trackIndex*/) {}
 
-    /// A clip was added to a track
-    virtual void onClipAdded(size_t /*trackIndex*/, size_t /*clipIndex*/) {}
-
-    /// A clip was removed from a track
-    virtual void onClipRemoved(size_t /*trackIndex*/, size_t /*clipIndex*/) {}
-
-    /// A clip was modified (position, duration, properties)
-    virtual void onClipChanged(size_t /*trackIndex*/, size_t /*clipIndex*/) {}
-
     /// A transition was added/removed/modified
     virtual void onTransitionChanged(size_t /*trackIndex*/, size_t /*transitionIndex*/) {}
 

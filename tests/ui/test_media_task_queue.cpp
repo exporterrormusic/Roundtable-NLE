@@ -205,3 +205,44 @@ TEST(MediaTaskQueueTest, RunsInteractiveWorkBeforeBackgroundWork)
     EXPECT_EQ(order[1], "interactive");
     EXPECT_EQ(order[2], "background");
 }
+
+TEST(MediaTaskQueueTest, LargeImportCancelsOnlyItsOwnerAndRetainsPromotionOrder)
+{
+    using Queue = rt::MediaTaskQueue;
+    std::promise<void> started, release, done;
+    auto gate = release.get_future().share();
+    auto ready = started.get_future();
+    auto finished = done.get_future();
+    std::vector<int> order;
+    Queue queue(1);
+    const auto keep = queue.createOwner();
+    const auto drop = queue.createOwner();
+    ASSERT_TRUE(queue.submit<int>(keep, "block", Queue::Priority::Visible,
+        [&](std::stop_token) {
+            started.set_value();
+            gate.wait_for(std::chrono::seconds(15));
+            return Queue::Result<int>::success(0);
+        }, [](auto) {}));
+    expectReady(ready);
+    for (int i = 0; i < 10000; ++i) {
+        const auto owner = i % 2 ? drop : keep;
+        EXPECT_TRUE(queue.submit<int>(owner, std::to_string(i), Queue::Priority::Background,
+            [i](std::stop_token) { return Queue::Result<int>::success(i); },
+            [&](auto r) {
+                order.push_back(*r.value);
+                if (order.size() == 5000) done.set_value();
+            }));
+    }
+    queue.promote("9000", Queue::Priority::Interactive);
+    queue.promote("8000", Queue::Priority::Interactive);
+    queue.cancelOwner(drop);
+    EXPECT_EQ(queue.statistics().queued, 5000u);
+    release.set_value();
+    EXPECT_EQ(finished.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    queue.shutdown();
+    ASSERT_EQ(order.size(), 5000u);
+    EXPECT_EQ(order[0], 8000);
+    EXPECT_EQ(order[1], 9000);
+    EXPECT_EQ(order[2], 0);
+    for (int i : order) EXPECT_EQ(i % 2, 0);
+}

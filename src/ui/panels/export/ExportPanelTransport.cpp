@@ -47,7 +47,6 @@
 
 #include <spdlog/spdlog.h>
 
-#include <QApplication>
 #include <QMetaObject>
 
 
@@ -387,11 +386,8 @@ void ExportPanel::updateFileEstimate()
         bitrateKbps = (pixelsPerFrame / (1920.0 * 1080.0)) * 3500 * qualityFactor;
         break;
     case EncoderCodec::ProRes:
-        // ProRes 422 HQ: ~220 Mbps for 1080p30
-        bitrateKbps = (pixelsPerFrame / (1920.0 * 1080.0)) * (fps / 30.0) * 220000;
-        break;
     case EncoderCodec::DNxHR:
-        // DNxHR HQ: ~220 Mbps for 1080p30
+        // ProRes 422 HQ and DNxHR HQ: ~220 Mbps for 1080p30
         bitrateKbps = (pixelsPerFrame / (1920.0 * 1080.0)) * (fps / 30.0) * 220000;
         break;
     case EncoderCodec::ImageSequence:

@@ -70,7 +70,6 @@ public:
     /// whose effect masks should be shown/edited (Premiere: clicking a
     /// mask under an effect activates it in the monitor).
     void setActiveMaskContext(uint64_t effectId);
-    [[nodiscard]] uint64_t activeMaskEffectId() const noexcept { return m_activeMaskEffectId; }
 
 private:
     /// Program-monitor editing is read-only while the selected clip's track

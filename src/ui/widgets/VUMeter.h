@@ -94,9 +94,6 @@ public:
     void setBackgroundColor(const QColor& color);
     [[nodiscard]] QColor backgroundColor() const noexcept { return m_bgColor; }
 
-    /// Set gradient zone colors.
-    void setGradientColors(const QColor& low, const QColor& mid, const QColor& high);
-
     /// Set the clip indicator color.
     void setClipColor(const QColor& color);
     [[nodiscard]] QColor clipColor() const noexcept { return m_clipColor; }

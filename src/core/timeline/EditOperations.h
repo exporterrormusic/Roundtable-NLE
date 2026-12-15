@@ -146,9 +146,6 @@ public:
                       double frameRate,
                       const std::vector<uint64_t>& excludeClipIds = {});
 
-    /// Clear all targets.
-    void clearTargets();
-
     /// Add a custom target (e.g. from ruler grid).
     void addTarget(const SnapTarget& target);
 
@@ -543,7 +540,6 @@ public:
         const Clip* rightClip{nullptr};
         int64_t     editTime{0};
     };
-    [[nodiscard]] static EditPoint findEditPoint(const Track& track, int64_t nearTime);
 
 private:
     /// For a cloned right piece that starts `localIn` into the original:

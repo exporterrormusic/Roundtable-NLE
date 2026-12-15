@@ -664,51 +664,6 @@ double EffectControlsPanel::coverFitForCurrentClip() const noexcept
     return std::max(sx, sy);
 }
 
-
-EffectControlsPanel::TransformState EffectControlsPanel::captureTransformState() const
-{
-    if (!m_clip) return {};
-    int64_t t = clipRelativeTick();
-    auto evalOr = [](KeyframeTrack<float>* trk, int64_t time, float fallback) {
-        return trk ? trk->evaluate(time) : fallback;
-    };
-    TransformState s{
-        evalOr(const_cast<EffectControlsPanel*>(this)->effPosX(),     t, 0.0f),
-        evalOr(const_cast<EffectControlsPanel*>(this)->effPosY(),     t, 0.0f),
-        evalOr(const_cast<EffectControlsPanel*>(this)->effScaleX(),   t, 1.0f),
-        evalOr(const_cast<EffectControlsPanel*>(this)->effScaleY(),   t, 1.0f),
-        evalOr(const_cast<EffectControlsPanel*>(this)->effRotation(), t, 0.0f),
-        evalOr(const_cast<EffectControlsPanel*>(this)->effOpacity(),  t, 1.0f),
-        m_clip->speed()
-    };
-    if (auto* ac = dynamic_cast<AudioClip*>(m_clip)) {
-        s.pan    = ac->pan().evaluate(t);
-        s.volume = ac->volume().evaluate(t);
-    }
-    return s;
-}
-
-void EffectControlsPanel::restoreTransformState(const TransformState& s)
-{
-    if (!m_clip) return;
-    int64_t t = clipRelativeTick();
-    auto writeIf = [t](KeyframeTrack<float>* trk, float val) {
-        if (trk) trk->writeValue(t, val);
-    };
-    writeIf(effPosX(),     s.posX);
-    writeIf(effPosY(),     s.posY);
-    writeIf(effScaleX(),   s.scaleX);
-    writeIf(effScaleY(),   s.scaleY);
-    writeIf(effRotation(), s.rotation);
-    writeIf(effOpacity(),  s.opacity);
-    m_clip->setSpeed(s.speed);
-    if (auto* ac = dynamic_cast<AudioClip*>(m_clip)) {
-        ac->pan().writeValue(t, s.pan);
-        ac->volume().writeValue(t, s.volume);
-    }
-}
-
-
 void EffectControlsPanel::applyTransformLive()
 {
     // Called during scrub drag — update ONLY the property being scrubbed.

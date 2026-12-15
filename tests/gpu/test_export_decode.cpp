@@ -93,6 +93,33 @@ TEST_F(ExportDecodeTest, InOrderWithRepeatsAndSkips)
     }
 }
 
+TEST_F(ExportDecodeTest, NeighbouringFramePairsDecodeEachPictureOnce)
+{
+    // Optical Flow and Frame Blending ask for source frames N and N+1 on
+    // every output frame, several times over when the clip is slowed down;
+    // a dissolve between two such clips asks one frame apart. Stepping back
+    // to N must not seek: the file may have a single keyframe.
+    std::shared_ptr<CachedFrame> lower, upper, next;
+    for (int source = 50; source < 60; ++source) {
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            auto a = exact(source), b = exact(source + 1), c = exact(source + 2);
+            ASSERT_TRUE(a && b && c) << "frame " << source;
+            EXPECT_EQ(frameIndexOf(a.get()), source);
+            EXPECT_EQ(frameIndexOf(b.get()), source + 1);
+            EXPECT_EQ(frameIndexOf(c.get()), source + 2);
+            if (repeat > 0) {
+                EXPECT_EQ(a, lower) << "frame " << source << " decoded again";
+                EXPECT_EQ(b, upper) << "frame " << source + 1 << " decoded again";
+                EXPECT_EQ(c, next) << "frame " << source + 2 << " decoded again";
+            } else if (next) {
+                EXPECT_EQ(a, upper) << "frame " << source << " decoded again";
+                EXPECT_EQ(b, next) << "frame " << source + 1 << " decoded again";
+            }
+            lower = a; upper = b; next = c;
+        }
+    }
+}
+
 TEST_F(ExportDecodeTest, BackwardJumpsLandExactly)
 {
     // A clip re-used later in the edit, then a reversed run — well past the

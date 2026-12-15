@@ -112,11 +112,6 @@ void PlaybackScheduler::setAdaptiveTierCallback(AdaptiveTierCallback cb)
     m_producer.setAdaptiveTierCallback(std::move(cb));
 }
 
-int PlaybackScheduler::currentResDivisor() const noexcept
-{
-    return m_producer.currentDivisor();
-}
-
 void PlaybackScheduler::setExternallySuspended(bool suspended) noexcept
 {
     const bool prev = m_externallySuspended.exchange(
@@ -124,11 +119,6 @@ void PlaybackScheduler::setExternallySuspended(bool suspended) noexcept
     if (prev == suspended) return;
     spdlog::info("[PlaybackScheduler] external suspend {}",
                  suspended ? "ON" : "OFF");
-}
-
-bool PlaybackScheduler::isExternallySuspended() const noexcept
-{
-    return m_externallySuspended.load(std::memory_order_acquire);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -205,12 +195,6 @@ int PlaybackScheduler::droppedFrames() const noexcept
          + static_cast<int>(m_backpressureSkippedFrames.load(std::memory_order_relaxed));
 }
 
-void PlaybackScheduler::resetDroppedFrames() noexcept
-{
-    m_clock.resetDroppedFrames();
-    m_backpressureSkippedFrames.store(0, std::memory_order_relaxed);
-}
-
 // ═════════════════════════════════════════════════════════════════════════════
 //  Scheduling
 // ═════════════════════════════════════════════════════════════════════════════
@@ -241,9 +225,6 @@ ScheduledFrameRequest PlaybackScheduler::schedulePlaybackFrame(
         return scheduled;
     }
 
-    if (m_lastPlaybackTick >= 0) {
-        m_playbackDirection = (tick > m_lastPlaybackTick) ? 1 : -1;
-    }
     m_lastPlaybackTick = tick;
     scheduled.action = ScheduledFrameAction::Render;
     return scheduled;
@@ -327,7 +308,6 @@ void PlaybackScheduler::reset() noexcept
     m_nextRequestId = 0;
     m_generation = 0;
     m_lastPlaybackTick = -1;
-    m_playbackDirection = 0;
     m_latestScrubRequestId = 0;
     m_stats = {};
 }

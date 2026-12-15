@@ -12,6 +12,9 @@
 #include "cache/FrameCache.h"   // CachedFrame, ResolutionTier
 
 #include <filesystem>
+#include <fstream>
+#include <thread>
+#include "cache/DiskFrameCache.h"
 #include <memory>
 #include <system_error>
 
@@ -218,6 +221,82 @@ TEST(SegmentRenderCache, NoDiskMeansNoPersistence)
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST(SegmentRenderCache, RejectsBadGeometryAndTruncationBeforeAllocating)
+{
+    const auto dir = makeTempDir("bad_layout");
+    for (int bad : {0, 1, 2}) {
+        {
+            SegmentRenderCache writer;
+            writer.enableDiskCache(dir, 4096);
+            for (int i = 0; i < 100; ++i)
+                writer.put(10, ResolutionTier::Full, 42, makeFrameWH(8, 4, 3));
+        }
+        const auto path = std::filesystem::directory_iterator(dir)->path();
+        ASSERT_EQ(path.extension(), ".rtsc");
+        ASSERT_EQ(std::filesystem::file_size(path), 46u + 8 * 4 * 4);
+        if (bad == 0) {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            file.seekp(33); // row stride
+            const uint32_t stride = 4;
+            file.write(reinterpret_cast<const char*>(&stride), sizeof stride);
+        } else {
+            std::filesystem::resize_file(path, bad == 1 ? 48 : 512);
+        }
+        SegmentRenderCache reader;
+        reader.enableDiskCache(dir, 4096);
+        EXPECT_FALSE(reader.get(10, ResolutionTier::Full, 42));
+        EXPECT_FALSE(reader.hasCandidate(10, ResolutionTier::Full));
+        std::filesystem::remove(path);
+    }
+}
+
+TEST(DiskFrameStorage, ValidatesTierBudgetsAndOwnedFiles)
+{
+    using namespace std::chrono_literals;
+    const auto dir = makeTempDir("disk_checked");
+    const auto source = dir / "input.txt";
+    std::ofstream(source) << "first";
+    DiskFrameCache cache(dir, 4096);
+    cache.registerMedia(5, source);
+    auto put = [&] {
+        auto frame = makeFrameWH(8, 4, 2);
+        frame->mediaId = 5;
+        frame->frameNumber = 10;
+        for (int n = 0; n != 100; ++n) cache.putAsync(frame);
+        for (int n = 0; n != 500 && !cache.entryCount(); ++n)
+            std::this_thread::sleep_for(5ms);
+    };
+    put();
+    ASSERT_EQ(cache.entryCount(), 1u);
+    EXPECT_EQ(cache.diskUsed(), 38u + 128u);
+    const auto folder = std::filesystem::directory_iterator(dir / "frames")->path();
+    const auto file = folder / "10_0.bin";
+    {
+        std::fstream bad(file, std::ios::binary | std::ios::in | std::ios::out);
+        bad.seekp(20);
+        bad.put(1);
+    }
+    EXPECT_FALSE(cache.get(5, 10));
+    EXPECT_FALSE(cache.contains(5, 10, ResolutionTier::Full));
+    put();
+    ASSERT_TRUE(cache.get(5, 10));
+    const auto note = folder / "personal.txt";
+    std::ofstream(note) << "unrelated";
+    cache.setCacheDirectory(dir);
+    EXPECT_EQ(cache.entryCount(), 1u);
+    cache.setBudget(64);
+    EXPECT_EQ(cache.diskUsed(), 0u);
+    EXPECT_TRUE(std::filesystem::exists(note));
+    cache.setBudget(4096);
+    put();
+    cache.evictMedia(5, true);
+    EXPECT_FALSE(cache.get(5, 10));
+    EXPECT_EQ(cache.diskUsed(), 0u);
+    EXPECT_TRUE(std::filesystem::exists(note));
+    cache.setCacheDirectory(dir / "empty");
+    EXPECT_EQ(cache.entryCount(), 0u);
 }
 
 } // namespace

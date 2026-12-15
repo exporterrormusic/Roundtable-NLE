@@ -14,6 +14,9 @@
 #include "command/CommandStack.h"
 #include "edit/EditSession.h"
 #include "panels/timeline/TimelinePanel.h"
+#include "widgets/TimelineTrackWidget.h"
+#include "widgets/TimelineRuler.h"
+#include "widgets/NLEScrollBar.h"
 #include "project/RenderStateHash.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
@@ -21,15 +24,38 @@
 #include "timeline/VideoClip.h"
 #include "timeline/AudioClip.h"
 #include "Constants.h"
+#include "MediaTaskQueue.h"
 
 #include <QApplication>
+#include <QCursor>
+#include <QImage>
+#include <QPixmap>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QPaintEvent>
+#include <QScopeGuard>
+#include <QTemporaryDir>
 #include <QWheelEvent>
 
+#include <algorithm>
 #include <memory>
+#include <random>
+#include <vector>
 
 using namespace rt;
+
+namespace rt {
+struct TimelineMediaTestAccess {
+    static const auto& subscribers(const TimelinePanel& panel) { return panel.m_waveformSubscribers; }
+    static const auto& views(const TimelinePanel& panel) { return panel.m_waveformPeaks; }
+    static uint64_t generation(const TimelinePanel& panel) { return panel.m_waveformLoadGeneration; }
+    static void deliver(TimelinePanel& panel, const std::string& key, uint64_t generation,
+                        TimelinePeaks source)
+    {
+        panel.applyWaveformPeaks(generation, key, std::move(source));
+    }
+};
+} // namespace rt
 
 namespace {
 
@@ -43,6 +69,70 @@ void ensureApp()
     static const char* argv[] = {"test_timeline_drags"};
     if (!QApplication::instance())
         new QApplication(argc, const_cast<char**>(argv));
+}
+
+TEST(TimelineMedia, PyramidMatchesLinearScan)
+{
+    std::mt19937 rng(17262u);
+    std::vector<float> values(8297);
+    for (auto& item : values) item = float(rng() % 10000) / 10000.0f;
+    const TimelineWaveform pyramid(values);
+    for (int i = 0; i < 2000; ++i) {
+        size_t a = rng() % values.size(), b = rng() % values.size();
+        if (b < a) std::swap(a, b);
+        EXPECT_EQ(pyramid.maximum(a, b + 1),
+                  *std::max_element(values.begin() + a, values.begin() + b + 1));
+    }
+    EXPECT_EQ(pyramid.maximum(13, 13), 0.0f);
+    EXPECT_EQ(pyramid.maximum(0, values.size() + 10),
+              *std::max_element(values.begin(), values.end()));
+}
+
+TEST(TimelineMedia, SplitsShareOneSourcePerStreamAndSkipUnusedVideoDecode)
+{
+    using Access = TimelineMediaTestAccess;
+    ensureApp();
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto file = dir.filePath("missing.mov");
+    Timeline timeline;
+    auto* video = timeline.addVideoTrack("V1");
+    auto picture = std::make_unique<VideoClip>(file.toStdString());
+    picture->setDuration(kSecond);
+    video->addClip(std::move(picture));
+    auto* audio = timeline.addAudioTrack("A1");
+    for (int i = 0; i <= 1000; ++i) {
+        auto clip = std::make_unique<AudioClip>(file.toStdString());
+        clip->setTimelineIn(i * kSecond);
+        clip->setDuration(kSecond);
+        clip->setAudioStreamIndex(i == 1000 ? 1 : 0);
+        audio->addClip(std::move(clip));
+    }
+    TimelinePanel panel;
+    const auto submitted = MediaTaskQueue::instance().statistics().submitted;
+    panel.setTimeline(&timeline);
+    EXPECT_EQ(MediaTaskQueue::instance().statistics().submitted - submitted, 2u);
+    ASSERT_EQ(Access::subscribers(panel).size(), 2u);
+    const auto group = std::find_if(Access::subscribers(panel).begin(),
+                                    Access::subscribers(panel).end(),
+                                    [](const auto& pair) { return pair.second.size() == 1000; });
+    ASSERT_NE(group, Access::subscribers(panel).end());
+    const auto key = group->first;
+    const auto generation = Access::generation(panel);
+    auto peaks = std::make_shared<TimelineWaveform>(std::vector<float>(360000, 0.25f));
+    Access::deliver(panel, key, generation, peaks);
+    ASSERT_EQ(Access::views(panel).size(), 1000u);
+    for (const auto& entry : Access::views(panel)) EXPECT_EQ(entry.second, peaks);
+    auto* first = static_cast<AudioClip*>(audio->clip(0));
+    first->setAudioStreamIndex(1);
+    panel.invalidateClipWaveform(first->id());
+    EXPECT_FALSE(Access::views(panel).contains(first->id()));
+    EXPECT_EQ(Access::views(panel).size(), 999u);
+    panel.refreshMediaWaveform(std::filesystem::path(file.toStdWString()));
+    Access::deliver(panel, key, generation, peaks);
+    EXPECT_TRUE(Access::views(panel).empty());
+    panel.setTimeline(nullptr);
+    EXPECT_TRUE(Access::subscribers(panel).empty());
 }
 
 /// A timeline, an undo stack recording through an EditSession, and a shown
@@ -184,6 +274,271 @@ const Clip* clipById(const Timeline& timeline, uint64_t id, size_t* trackOut = n
 }
 
 } // namespace
+
+// ─── Tool cursors ────────────────────────────────────────────────────────────
+
+TEST(TimelineDrags, ToolCursorsAreDistinctAndPreserveTheApplicationOverride)
+{
+    DragRig rig;
+    rig.videoTrack("V1");
+    rig.show();
+    ASSERT_EQ(QApplication::overrideCursor(), nullptr);
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const auto cleanup = qScopeGuard([] {
+        // The stack was empty on entry. Clean up even if a tool pushed
+        // another override and an assertion below failed.
+        while (QApplication::overrideCursor()) QApplication::restoreOverrideCursor();
+    });
+
+    std::vector<QImage> icons;
+    for (const auto tool : {EditTool::Selection, EditTool::Razor, EditTool::Rolling,
+                            EditTool::Ripple, EditTool::Slip, EditTool::Slide,
+                            EditTool::Text, EditTool::Zoom, EditTool::Eyedropper,
+                            EditTool::PenMask, EditTool::EllipseMask, EditTool::RectangleMask}) {
+        SCOPED_TRACE(static_cast<int>(tool));
+        rig.panel->setActiveTool(tool);
+        ASSERT_NE(QApplication::overrideCursor(), nullptr);
+        EXPECT_EQ(QApplication::overrideCursor()->shape(), Qt::WaitCursor);
+        const auto cursor = rig.panel->cursor();
+        if (tool == EditTool::Selection || tool == EditTool::Text) {
+            EXPECT_EQ(cursor.shape(), tool == EditTool::Selection ? Qt::ArrowCursor : Qt::IBeamCursor);
+            continue;
+        }
+        ASSERT_EQ(cursor.shape(), Qt::BitmapCursor);
+        const auto image = cursor.pixmap().toImage();
+        ASSERT_FALSE(image.isNull());
+        // Compare artwork, not pixmap cache keys or native resource IDs.
+        EXPECT_EQ(std::find(icons.begin(), icons.end(), image), icons.end());
+        icons.push_back(image);
+    }
+}
+
+TEST(TimelineDrags, ZoomCursorTracksAltLocally)
+{
+    DragRig rig;
+    auto* track = rig.videoTrack("V1");
+    rig.show();
+    ASSERT_EQ(QApplication::overrideCursor(), nullptr);
+    const auto cleanup = qScopeGuard([] {
+        while (QApplication::overrideCursor()) QApplication::restoreOverrideCursor();
+    });
+    rig.panel->setActiveTool(EditTool::Zoom);
+    const auto point = rig.pointAt(kSecond, rig.indexOf(track));
+    auto zoomCursor = [&](Qt::KeyboardModifiers mods) {
+        rig.mouse(QEvent::MouseMove, point, Qt::NoButton, mods);
+        EXPECT_EQ(QApplication::overrideCursor(), nullptr);
+        EXPECT_EQ(rig.panel->cursor().shape(), Qt::BitmapCursor);
+        return rig.panel->cursor().pixmap().toImage();
+    };
+    const auto zoomIn = zoomCursor(Qt::NoModifier);
+    const auto zoomOut = zoomCursor(Qt::AltModifier);
+    ASSERT_FALSE(zoomIn.isNull());
+    ASSERT_FALSE(zoomOut.isNull());
+    EXPECT_NE(zoomOut, zoomIn);
+    EXPECT_EQ(zoomCursor(Qt::NoModifier), zoomIn);
+
+    // Modifier-only changes must work without requiring another mouse move.
+    QKeyEvent down(QEvent::KeyPress, Qt::Key_Alt, Qt::AltModifier);
+    QApplication::sendEvent(rig.panel.get(), &down);
+    EXPECT_EQ(rig.panel->cursor().pixmap().toImage(), zoomOut);
+    QKeyEvent up(QEvent::KeyRelease, Qt::Key_Alt, Qt::NoModifier);
+    QApplication::sendEvent(rig.panel.get(), &up);
+    EXPECT_EQ(rig.panel->cursor().pixmap().toImage(), zoomIn);
+}
+
+TEST(TimelineDrags, CopyIndicatorOnlyAppearsDuringAnAltMove)
+{
+    DragRig rig;
+    auto* track = rig.videoTrack("V1");
+    rig.addClip(track, kSecond, 2 * kSecond);
+    rig.show();
+    const auto start = rig.pointAt(2 * kSecond, rig.indexOf(track));
+    rig.drag(start, start + QPointF(70, 0), Qt::AltModifier, false);
+    ASSERT_TRUE(rig.panel->isDragInProgress());
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::BitmapCursor);
+    rig.mouse(QEvent::MouseMove, start + QPointF(75, 0), Qt::LeftButton);
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::ArrowCursor);
+    rig.escape();
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::ArrowCursor);
+    EXPECT_EQ(track->clipCount(), 1u);
+}
+
+TEST(TimelineDrags, TrimCursorsDistinguishEdgeAndRippleAndRespectShift)
+{
+    DragRig rig;
+    auto* track = rig.videoTrack("V1");
+    rig.addClip(track, kSecond, kSecond);
+    rig.show();
+    const auto row = rig.indexOf(track);
+    const auto head = rig.pointAt(kSecond + kFrame / 4, row);
+    const auto tail = rig.pointAt(2 * kSecond - kFrame / 4, row);
+    auto edgeCursor = [&](QPointF pos) {
+        rig.mouse(QEvent::MouseMove, pos, Qt::NoButton);
+        EXPECT_EQ(rig.panel->cursor().shape(), Qt::BitmapCursor);
+        return rig.panel->cursor().pixmap().toImage();
+    };
+
+    rig.panel->setActiveTool(EditTool::Selection);
+    const auto trimHead = edgeCursor(head);
+    const auto trimTail = edgeCursor(tail);
+    EXPECT_NE(trimHead, trimTail);
+    rig.mouse(QEvent::MouseMove, tail, Qt::NoButton, Qt::ShiftModifier);
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::ArrowCursor);
+    EXPECT_EQ(edgeCursor(tail), trimTail);
+
+    rig.panel->setActiveTool(EditTool::Ripple);
+    const auto rippleHead = edgeCursor(head);
+    const auto rippleTail = edgeCursor(tail);
+    EXPECT_NE(rippleHead, rippleTail);
+    EXPECT_NE(rippleHead, trimHead);
+    EXPECT_NE(rippleTail, trimTail);
+}
+
+TEST(TimelineDrags, SlipCursorSurvivesReleaseAndEscape)
+{
+    DragRig rig;
+    auto* track = rig.videoTrack("V1");
+    rig.addClip(track, kSecond, kSecond, 2 * kSecond);
+    rig.show();
+    const auto row = rig.indexOf(track);
+    const auto from = rig.pointAt(kSecond + kSecond / 2, row);
+    const auto to = rig.pointAt(kSecond + kSecond / 2 + 5 * kFrame, row);
+    rig.panel->setActiveTool(EditTool::Slip);
+    const auto slip = rig.panel->cursor().pixmap().toImage();
+    ASSERT_FALSE(slip.isNull());
+    rig.drag(from, to);
+    EXPECT_EQ(rig.panel->cursor().pixmap().toImage(), slip);
+    rig.drag(from, to, Qt::NoModifier, /*releaseAtEnd=*/false);
+    ASSERT_TRUE(rig.panel->isDragInProgress());
+    rig.escape();
+    EXPECT_EQ(rig.panel->cursor().pixmap().toImage(), slip);
+}
+
+TEST(TimelineDrags, RazorCursorFollowsTheCutAndSurvivesGapDrags)
+{
+    DragRig rig;
+    auto* track = rig.videoTrack("V1");
+    rig.addClip(track, kSecond, 2 * kSecond);
+    rig.show();
+    const auto row = rig.indexOf(track);
+    auto* view = rig.panel->findChild<TimelineTrackWidget*>();
+    ASSERT_NE(view, nullptr);
+
+    rig.panel->setActiveTool(EditTool::Razor);
+    const auto cut = rig.pointAt(2 * kSecond, row);
+    rig.mouse(QEvent::MouseMove, cut, Qt::NoButton);
+    const QCursor blade = view->cursor();
+    ASSERT_EQ(blade.shape(), Qt::BitmapCursor);
+    ASSERT_FALSE(blade.pixmap().isNull());
+    EXPECT_EQ(blade.hotSpot(), QPoint(4, 16));
+    EXPECT_EQ(QApplication::overrideCursor(), nullptr);
+
+    rig.click(cut);
+    ASSERT_EQ(track->clipCount(), 2u);
+    EXPECT_EQ(track->clip(0)->timelineOut(), 2 * kSecond);
+    EXPECT_EQ(track->clip(1)->timelineIn(), 2 * kSecond);
+    EXPECT_EQ(rig.panel->cursor(), blade);
+
+    rig.drag(rig.pointAt(0, row), rig.pointAt(kSecond / 2, row));
+    EXPECT_EQ(rig.panel->cursor(), blade);
+    EXPECT_EQ(rig.stack.undoCount(), 1u);
+
+    rig.panel->setActiveTool(EditTool::Selection);
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::ArrowCursor);
+}
+
+TEST(TimelineDrags, RazorMotionRepaintsOnlyThePreviousAndCurrentGuides)
+{
+    DragRig rig;
+    auto* track = rig.videoTrack("V1");
+    for (int i = 0; i < 140; ++i)
+        rig.addClip(track, i * kFrame, kFrame);
+    rig.show();
+    auto* view = rig.panel->findChild<TimelineTrackWidget*>();
+    ASSERT_NE(view, nullptr);
+    rig.panel->setActiveTool(EditTool::Razor);
+    QApplication::processEvents();
+
+    struct PaintProbe : QObject {
+        QRegion painted;
+        bool eventFilter(QObject*, QEvent* event) override
+        {
+            if (event->type() == QEvent::Paint)
+                painted += static_cast<QPaintEvent*>(event)->region();
+            return false;
+        }
+    } probe;
+    view->installEventFilter(&probe);
+    const int y = view->height() / 2;
+    auto move = [&](int x) {
+        probe.painted = {};
+        const QPointF pos(x, y);
+        QMouseEvent event(QEvent::MouseMove, pos, view->mapToGlobal(pos),
+                          Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(view, &event);
+        QApplication::processEvents();
+    };
+    move(5);
+    ASSERT_TRUE(probe.painted.contains(QPoint(5, y)));
+    int previous = 5;
+    int widest = 0;
+    for (int i = 1; i <= 100; ++i) {
+        // Alternate ends of a dense track, including the very first clip.
+        const int x = i % 2 ? 1200 - i * 5 : i * 5 + 5;
+        move(x);
+        EXPECT_TRUE(probe.painted.contains(QPoint(previous, y)));
+        EXPECT_TRUE(probe.painted.contains(QPoint(x, y)));
+        int columns = 0;
+        for (const auto& rect : probe.painted) columns += rect.width();
+        widest = std::max(widest, columns);
+        previous = x;
+    }
+    EXPECT_LE(widest, 32);
+    move(previous);
+    EXPECT_TRUE(probe.painted.isEmpty());
+    move(0); // A clip boundary clears the last guide.
+    EXPECT_TRUE(probe.painted.contains(QPoint(previous, y)));
+    EXPECT_FALSE(probe.painted.contains(QPoint(0, y)));
+}
+
+TEST(TimelineDrags, RazorStripsRestoreTheWaveformAndAdjacentSelection)
+{
+    DragRig rig;
+    auto* track = rig.timeline.addAudioTrack("A1");
+    rig.addAudioClip(track, 0, kSecond);
+    auto* clip = rig.addAudioClip(track, kSecond, 3 * kSecond);
+    TimelineWaveformCache peaks;
+    peaks[clip->id()] = std::make_shared<TimelineWaveform>(std::vector<float>(300, 0.8f));
+    TimelineLayoutEngine layout;
+    layout.setPixelsPerSecond(kPxPerSecond);
+    TimelineTrackWidget view;
+    view.resize(1280, 80);
+    view.setTrack(track, 0);
+    view.setLayoutEngine(&layout);
+    view.setWaveformCache(&peaks);
+    view.setSelectedClips({0});
+
+    // Replay a fast jump with the left strip just touching the selection
+    // glow. Both the original and destination must match a full repaint.
+    QImage buffer(view.size(), QImage::Format_ARGB32_Premultiplied);
+    view.setRazorTick(layout.pixelXToTime(309));
+    view.render(&buffer);
+    const QRegion damage = QRegion(303, 0, 13, view.height()) + QRect(894, 0, 13, view.height());
+    view.setRazorTick(layout.pixelXToTime(900));
+    view.render(&buffer, damage.boundingRect().topLeft(), damage);
+    QImage expected(buffer.size(), buffer.format());
+    view.render(&expected);
+    if (buffer != expected) {
+        QRect differences;
+        for (int y = 0; y < buffer.height(); ++y)
+            for (int x = 0; x < buffer.width(); ++x)
+                if (buffer.pixel(x, y) != expected.pixel(x, y))
+                    differences |= QRect(x, y, 1, 1);
+        FAIL() << "Partial redraw left differences at " << differences.x() << ", "
+               << differences.y() << " over " << differences.width() << " by "
+               << differences.height() << " pixels";
+    }
+}
 
 // ─── Click ───────────────────────────────────────────────────────────────────
 
@@ -1141,6 +1496,56 @@ QPointF tailHandle(DragRig& rig, int64_t tail, size_t track)
 }
 } // namespace
 
+TEST(TimelineDrags, ToolCursorStopsAtRulerHeaderAndScrollBar)
+{
+    DragRig rig;
+    auto* track = rig.videoTrack("V1");
+    rig.addClip(track, kSecond, 12 * kSecond);
+    rig.show();
+    auto* ruler = rig.panel->findChild<TimelineRuler*>();
+    auto* header = rig.panel->findChild<TrackHeader*>();
+    auto* scroll = rig.panel->findChild<NLEScrollBar*>();
+    ASSERT_TRUE(ruler && header && scroll);
+    rig.panel->setActiveTool(EditTool::Razor);
+    EXPECT_EQ(ruler->cursor().shape(), Qt::PointingHandCursor);
+    EXPECT_NE(header->cursor().shape(), Qt::BitmapCursor);
+    EXPECT_NE(scroll->cursor().shape(), Qt::BitmapCursor);
+    auto send = [](QWidget* widget, QEvent::Type type, Qt::MouseButtons buttons) {
+        const QPointF pos = widget->rect().center();
+        QMouseEvent event(type, pos, widget->mapToGlobal(pos), Qt::LeftButton, buttons, Qt::NoModifier);
+        QApplication::sendEvent(widget, &event);
+    };
+    send(ruler, QEvent::MouseButtonPress, Qt::LeftButton);
+    EXPECT_EQ(ruler->cursor().shape(), Qt::SizeHorCursor);
+    send(ruler, QEvent::MouseButtonRelease, Qt::NoButton);
+    EXPECT_EQ(ruler->cursor().shape(), Qt::PointingHandCursor);
+    send(scroll, QEvent::MouseButtonPress, Qt::LeftButton);
+    EXPECT_EQ(scroll->cursor().shape(), Qt::ClosedHandCursor);
+    send(scroll, QEvent::MouseButtonRelease, Qt::NoButton);
+    EXPECT_NE(scroll->cursor().shape(), Qt::ClosedHandCursor);
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::BitmapCursor);
+}
+
+TEST(TimelineDrags, TransitionHandleCursorYieldsToModifiersAndLockedTracks)
+{
+    DragRig rig;
+    auto* track = rig.videoTrack("V1");
+    rig.addClip(track, kSecond, kSecond);
+    rig.show();
+    const auto pos = tailHandle(rig, 2 * kSecond, rig.indexOf(track));
+    rig.mouse(QEvent::MouseMove, pos, Qt::NoButton);
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::PointingHandCursor);
+    for (auto mod : {Qt::AltModifier, Qt::ControlModifier}) {
+        rig.mouse(QEvent::MouseMove, pos, Qt::NoButton, mod);
+        EXPECT_EQ(rig.panel->cursor().shape(), Qt::BitmapCursor);
+    }
+    rig.mouse(QEvent::MouseMove, pos, Qt::NoButton, Qt::ShiftModifier);
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::ArrowCursor);
+    track->setLocked(true);
+    rig.mouse(QEvent::MouseMove, pos, Qt::NoButton);
+    EXPECT_EQ(rig.panel->cursor().shape(), Qt::ArrowCursor);
+}
+
 TEST(TimelineDrags, ClickOnATransitionHandleAddsNothing)
 {
     DragRig rig;
@@ -1411,6 +1816,60 @@ TEST(TimelineWheel, ScrollMovesByTheFractionOfANotchTurned)
     EXPECT_DOUBLE_EQ(rig.panel->layoutEngine().scrollX(), 950.0);
     sendWheel(rig, at, -30, Qt::NoModifier);   // a quarter notch down (smooth wheel)
     EXPECT_DOUBLE_EQ(rig.panel->layoutEngine().scrollX(), 962.5);
+}
+
+TEST(TimelineDrags, RazorGuideStaysUnderThePointerAcrossTracksScrollAndSplit)
+{
+    DragRig rig;
+    auto* video = rig.videoTrack("V1");
+    auto* audio = rig.timeline.addAudioTrack("A1");
+    rig.addClip(video, 0, 10 * kSecond);
+    rig.addAudioClip(audio, 0, 10 * kSecond);
+    rig.show();
+    auto row = [&](Track* track) -> TimelineTrackWidget* {
+        for (auto* view : rig.panel->findChildren<TimelineTrackWidget*>())
+            if (view->trackIndex() == rig.indexOf(track)) return view;
+        return nullptr;
+    };
+    auto* v = row(video);
+    auto* a = row(audio);
+    ASSERT_NE(v, nullptr);
+    ASSERT_NE(a, nullptr);
+    const auto pos = rig.pointAt(2 * kSecond, rig.indexOf(video));
+    const auto sound = rig.pointAt(2 * kSecond, rig.indexOf(audio));
+    const auto picture = v->grab().toImage();
+    const auto waveform = a->grab().toImage();
+    rig.panel->setActiveTool(EditTool::Razor);
+    rig.mouse(QEvent::MouseMove, pos, Qt::NoButton);
+    EXPECT_NE(v->grab().toImage(), picture);
+    rig.mouse(QEvent::MouseMove, sound, Qt::NoButton);
+    EXPECT_EQ(v->grab().toImage(), picture);
+    EXPECT_NE(a->grab().toImage(), waveform);
+    audio->setLocked(true);
+    rig.mouse(QEvent::MouseMove, sound + QPointF(5, 0), Qt::NoButton);
+    const auto locked = a->grab().toImage();
+    rig.mouse(QEvent::MouseMove, pos, Qt::NoButton);
+    EXPECT_EQ(a->grab().toImage(), locked);
+
+    // The media moves 50 pixels left. The blade stays at x=600.
+    sendWheel(rig, pos, -120, Qt::NoModifier);
+    const auto guide = v->grab().toImage();
+    rig.panel->setActiveTool(EditTool::Slip);
+    const auto clean = v->grab().toImage();
+    auto strip = [&](const QImage& image, int x) {
+        const auto scale = image.devicePixelRatio();
+        return image.copy(qRound((x - 6) * scale), 0, qRound(13 * scale), image.height());
+    };
+    EXPECT_EQ(strip(guide, 550), strip(clean, 550));
+    EXPECT_NE(strip(guide, 600), strip(clean, 600));
+    rig.panel->setActiveTool(EditTool::Razor);
+    EXPECT_EQ(v->grab().toImage(), guide);
+    rig.click(pos);
+    ASSERT_EQ(video->clipCount(), 2u);
+    EXPECT_EQ(video->clip(1)->timelineIn(), 2 * kSecond + 5 * kFrame);
+    const auto split = v->grab().toImage();
+    rig.panel->setActiveTool(EditTool::Slip);
+    EXPECT_EQ(v->grab().toImage(), split);
 }
 
 TEST(TimelineWheel, ShiftWheelTrackHeightMovesByTheFractionOfANotchTurned)

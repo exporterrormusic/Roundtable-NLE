@@ -76,23 +76,6 @@ enum class ResourceAccess : uint8_t
     return 0;
 }
 
-/// Map ResourceAccess → VkPipelineStageFlags
-[[nodiscard]] inline VkPipelineStageFlags toVkStageFlags(ResourceAccess access) noexcept
-{
-    switch (access) {
-    case ResourceAccess::Undefined:             return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-    case ResourceAccess::TransferWrite:         return VK_PIPELINE_STAGE_TRANSFER_BIT;
-    case ResourceAccess::TransferRead:          return VK_PIPELINE_STAGE_TRANSFER_BIT;
-    case ResourceAccess::ShaderWrite:           return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    case ResourceAccess::ShaderRead:            return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    case ResourceAccess::ShaderReadWrite:       return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    case ResourceAccess::Present:               return VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    case ResourceAccess::ColorAttachment:       return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    case ResourceAccess::DepthStencilAttachment: return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    }
-    return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-}
-
 /// Map ResourceAccess → VkImageLayout
 [[nodiscard]] inline VkImageLayout toVkImageLayout(ResourceAccess access) noexcept
 {

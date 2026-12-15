@@ -50,8 +50,8 @@ AutoSyncResult matchWithSpeakers(const SyncSource& source,std::vector<SyncClip>&
 
     // ── Word-level forced alignment (preferred) ─────────────────────────────
     // When transcription word timestamps exist, align each file's words to the
-    // script lines so clip RANGES follow LINE boundaries (see AudioSyncAlign
-    // .cpp) — far more accurate than the fuzzy merge/resegment/match heuristics
+    // script lines so clip RANGES follow LINE boundaries (see
+    // AutoSyncAlign.cpp) — far more accurate than the fuzzy merge/resegment/match heuristics
     // below.  Skipped for a scoped (single-character) sync, which stays
     // surgical and uses the heuristic path.  Returns false → fall through.
     spdlog::warn("[ALIGN] runAutoSync entered (hasCharFilter={}, clips={})",

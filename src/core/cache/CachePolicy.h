@@ -92,10 +92,6 @@ public:
     /// Register the disk-backed DiskFrameCache.
     void setDiskCache(DiskFrameCache* cache);
 
-    /// Bind the GPU texture cache for the access-policy side (eviction +
-    /// hit-rate stats).  May be null until GPU init; never owned.
-    void setGpuTexCache(GpuTextureCache* c) noexcept { m_gpuTexCache = c; }
-
     /// Re-apply the CPU FrameCache + disk budgets from the current
     /// recommended* values.  Call after the active PerformanceProfile is
     /// installed when that happens AFTER setFrameCache/setDiskCache (the
@@ -159,9 +155,6 @@ public:
     /// Stores VRAM size for budget queries.
     void onGpuAvailable(size_t deviceVramBytes);
 
-    /// Called when GPU is lost — resets VRAM tracking.
-    void onGpuLost();
-
     /// Log all current budgets and usage to spdlog.
     void logBudgets() const;
 
@@ -203,9 +196,6 @@ public:
     /// usage, not just insertion order.
     void markAccess(const Key& key) noexcept;
 
-    /// Returns the most recent access generation, or 0 if never accessed.
-    [[nodiscard]] uint64_t lastAccess(const Key& key) const noexcept;
-
     // ── Playhead window ────────────────────────────────────────────────
 
     /// Declare the active playback window for a media source.  Frames
@@ -221,10 +211,6 @@ public:
                            int aheadCount,
                            int behindCount,
                            ResolutionTier tier);
-
-    /// Returns true if the given key is inside any registered playback
-    /// window — i.e. should NOT be evicted by background pressure.
-    [[nodiscard]] bool isInWindow(const Key& key) const noexcept;
 
     // ── Eviction coordination ──────────────────────────────────────────
 
@@ -273,7 +259,6 @@ private:
     SetGpuBudgetFn   m_setGpuBudgetFn;
 
     size_t m_totalRam{0};
-    size_t m_totalVram{0};
     size_t m_vramBudget{0};
 
     // CPU-pressure response state: when active, the GPU budget has been

@@ -181,7 +181,7 @@ class BatchTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 b.job_dir(key)
 
-    def test_sweep_removes_leftovers_but_not_the_running_batch_or_kept_shots(self):
+    def test_legacy_sweep_cannot_release_another_clients_shots(self):
         old, running = "a" * 32, "b" * 32
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.object(b.folder_paths, "get_output_directory", return_value=temporary):
@@ -193,7 +193,10 @@ class BatchTest(unittest.TestCase):
             checkpoint.mkdir(parents=True)
             self.assertTrue(b.mark_keep(old + "_1"))          # finished video, raw frames not archived
             self.assertFalse(b.mark_keep("c" * 32 + "_0"))    # nothing there to keep
-            self.assertEqual(b.sweep(running), [old + "_0"])
+            self.assertEqual(b.sweep(running), [])
+            self.assertTrue((base / (old + "_0") / "frames.pt").is_file())
+            self.assertFalse(b.release_files(old + "_1"))
+            self.assertTrue(b.release_files(old + "_0"))
             self.assertFalse((base / (old + "_0")).exists())
             self.assertFalse(checkpoint.exists())
             for name in (old + "_1", running + "_0", "references", "text"):

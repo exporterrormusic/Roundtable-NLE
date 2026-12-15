@@ -12,6 +12,8 @@
 #include "../gpu/IndexedVideoFixture.h"
 
 #include "cache/FrameCache.h"
+#include "cache/DiskFrameCache.h"
+#include <QTemporaryDir>
 #include "panels/timeline/MediaWarmupController.h"
 #include "playback/MediaPool.h"
 #include "timeline/Timeline.h"
@@ -141,6 +143,62 @@ TEST_F(MediaWarmupTest, AnEmptyTimelineStartsNothing)
     EXPECT_FALSE(warmup.isActive());
     QApplication::processEvents();
     EXPECT_EQ(m_finished, 0);
+}
+
+TEST_F(MediaWarmupTest, BoundaryPrefetchStartsAtZero)
+{
+    using namespace std::chrono_literals;
+    const auto handle = m_pool->open(m_path);
+    ASSERT_NE(handle, rt::InvalidMedia);
+    m_pool->schedulePrefetch(handle, -1, 2, true, rt::ResolutionTier::Full);
+    for (int i = 0; i < 1000 && !m_cache->contains(handle, 0, rt::ResolutionTier::Full); ++i)
+        std::this_thread::sleep_for(5ms);
+    EXPECT_TRUE(m_cache->contains(handle, 0, rt::ResolutionTier::Full));
+    EXPECT_FALSE(m_cache->contains(handle, -1, rt::ResolutionTier::Full));
+}
+
+TEST_F(MediaWarmupTest, LiveReloadRebindsDiskAndMetadataEvenWithSameMtime)
+{
+    using namespace std::chrono_literals;
+    QTemporaryDir scratch;
+    ASSERT_TRUE(scratch.isValid());
+    auto disk = std::make_shared<rt::DiskFrameCache>(scratch.path().toStdWString());
+    m_pool->setDiskCache(disk);
+    const auto handle = m_pool->open(m_path);
+    const auto before = m_pool->getInfo(handle);
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(m_pool->getFrame(handle, 0, rt::ResolutionTier::Full, true));
+    ASSERT_EQ(m_pool->invalidatePath(m_path, false), handle);
+    EXPECT_FALSE(m_cache->contains(handle, 0, rt::ResolutionTier::Full));
+    auto next = m_pool->getFrame(handle, 0, rt::ResolutionTier::Full, true);
+    ASSERT_TRUE(next);
+    const auto after = m_pool->getInfo(handle);
+    ASSERT_TRUE(after);
+    EXPECT_NE(before.get(), after.get());
+    EXPECT_EQ(before->width, after->width);
+    for (int i = 0; i < 500 && !disk->contains(handle, 0, rt::ResolutionTier::Full); ++i)
+        std::this_thread::sleep_for(5ms);
+    const auto cached = disk->get(handle, 0);
+    ASSERT_TRUE(cached);
+    EXPECT_EQ(next->pixels, cached->pixels);
+    m_pool->closeAll();
+    m_pool->setDiskCache(nullptr);
+}
+
+TEST_F(MediaWarmupTest, StreamMetadataSurvivesPoolCloseAndNewRevision)
+{
+    const auto handle = m_pool->open(m_path);
+    const auto held = m_pool->getInfo(handle);
+    ASSERT_TRUE(held);
+    const auto width = held->width;
+    ASSERT_GT(width, 0u);
+    m_pool->closeAll();
+    EXPECT_FALSE(m_pool->getInfo(handle));
+    const auto reopened = m_pool->getInfo(m_pool->open(m_path));
+    ASSERT_TRUE(reopened);
+    EXPECT_NE(held.get(), reopened.get());
+    EXPECT_EQ(held->width, width);
+    EXPECT_EQ(reopened->width, width);
 }
 
 } // namespace

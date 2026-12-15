@@ -144,7 +144,6 @@ public:
     /// Show or hide the expandable velocity graph below the value graph,
     /// matching Premiere Pro's "Show Speed Graph" toggle.
     void setShowVelocityGraph(bool on) noexcept;
-    [[nodiscard]] bool showVelocityGraph() const noexcept { return m_showVelocityGraph; }
 
     // ── Accessors for test introspection ────────────────────────────────
     [[nodiscard]] bool isDragging()  const noexcept { return m_dragging; }

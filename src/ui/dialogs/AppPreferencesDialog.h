@@ -38,9 +38,6 @@ public:
     /// Returns the selected audio output device index (-1 = system default).
     int audioDeviceIndex() const;
 
-    /// Returns the selected hardware decode mode (0 = auto/prefer HW, 1 = software only).
-    int hardwareDecodeMode() const;
-
 private:
     void loadSettings();
     void saveSettings();

@@ -15,12 +15,18 @@
 
 #include "cache/FrameCache.h"
 #include "project/Project.h"
+#include "project/ProjectSerializer.h"
+#include <cstdlib>
+#include <iostream>
 #include "playback/SnapshotPublisher.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/AudioClip.h"
+#include "timeline/CaptionClip.h"
+#include "PacketDemuxer.h"
 #include "timeline/VideoClip.h"
 #include "Constants.h"
+#include "FrameTime.h"
 #include "audiofx/ParametricEQ.h"
 #include "audiofx/FxChain.h"
 #include "audio/AudioFile.h"
@@ -1207,6 +1213,309 @@ std::shared_ptr<CachedFrame> makeIntegrityFrame(uint32_t width,
     return frame;
 }
 
+TEST(ExportProject, OptionalProjectAudioRange)
+{
+    const char* source = std::getenv("ROUNDTABLE_EXPORT_PROFILE_PROJECT");
+    if (!source || !*source) GTEST_SKIP() << "ROUNDTABLE_EXPORT_PROFILE_PROJECT not set";
+    ProjectSerializer serializer;
+    auto project = serializer.load(std::string(source));
+    ASSERT_TRUE(project && project->timeline());
+    const char* start = std::getenv("ROUNDTABLE_EXPORT_PROFILE_SECONDS");
+    const double startSeconds = start && *start ? std::stod(start) : 0.0;
+    ASSERT_GE(startSeconds, 0);
+    ASSERT_GE(ticksToSeconds(project->timeline()->duration()), startSeconds + 4.0);
+    ExportJobConfig config;
+    config.audioOnly = true;
+    config.audioConfig.codec = AudioCodec::PCM_S16LE;
+    config.audioConfig.startTime = startSeconds;
+    config.audioConfig.endTime = startSeconds + 4.0;
+    config.outputPath = uniqueExportTestPath("_project_audio.wav");
+    struct Cleanup {
+        std::filesystem::path temp;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(temp, ec); }
+    } cleanup{config.outputPath};
+    RenderQueue queue;
+    const auto id = queue.addJob(config, project.get(), project->timeline());
+    queue.start(nullptr, id);
+    queue.waitForAll();
+    ASSERT_EQ(queue.job(id)->status.load(), JobStatus::Completed) << queue.job(id)->error;
+    AudioFile decoded;
+    ASSERT_TRUE(decoded.open(config.outputPath));
+    const auto samples = decoded.readAll();
+    ASSERT_EQ(samples.size(), 4u * 48000u * 2u);
+    float peak = 0;
+    for (float sample : samples) {
+        ASSERT_TRUE(std::isfinite(sample));
+        peak = std::max(peak, std::abs(sample));
+    }
+    std::cout << "EXPORT_AUDIO_PROFILE start=" << startSeconds << " frames="
+              << samples.size() / 2 << " peak=" << peak << std::endl;
+    // A silent selection is legitimate. Never treat it as evidence of audible output.
+}
+
+TEST(ExportRenderQueue, ReversedRangeNeverFallsBackToWholeSequence)
+{
+    const auto output = uniqueExportTestPath("_backwards");
+    auto config = proResIntegrityJob(output);
+    config.encoderConfig.codec = EncoderCodec::ImageSequence;
+    config.startFrame = 10;
+    config.endFrame = 4;
+    RenderQueue queue;
+    queue.setFrameRenderCallback([](auto...) {
+        ADD_FAILURE() << "An invalid range must not render";
+        return makeIntegrityFrame(128, 128);
+    });
+    const auto id = queue.addJob(config);
+    queue.start(nullptr);
+    queue.waitForAll();
+    EXPECT_EQ(queue.job(id)->status.load(), JobStatus::Failed);
+    EXPECT_NE(queue.job(id)->error.find("range"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(output));
+}
+
+#ifdef ROUNDTABLE_HAS_FFMPEG
+void expectPngPixel(const std::filesystem::path& path, int red, int green, int blue, int alpha)
+{
+    const auto bytes = readTestFile(path);
+    ASSERT_FALSE(bytes.empty());
+    const auto* codec = avcodec_find_decoder(AV_CODEC_ID_PNG);
+    struct Decode {
+        AVCodecContext* ctx;
+        AVPacket* pkt = av_packet_alloc();
+        AVFrame* frame = av_frame_alloc();
+        ~Decode() { av_frame_free(&frame); av_packet_free(&pkt); avcodec_free_context(&ctx); }
+    } decode{avcodec_alloc_context3(codec)};
+    ASSERT_TRUE(codec && decode.ctx && decode.pkt && decode.frame);
+    ASSERT_GE(avcodec_open2(decode.ctx, codec, nullptr), 0);
+    ASSERT_GE(av_new_packet(decode.pkt, static_cast<int>(bytes.size())), 0);
+    std::memcpy(decode.pkt->data, bytes.data(), bytes.size());
+    ASSERT_GE(avcodec_send_packet(decode.ctx, decode.pkt), 0);
+    ASSERT_GE(avcodec_receive_frame(decode.ctx, decode.frame), 0);
+    ASSERT_EQ(decode.frame->format, AV_PIX_FMT_RGBA);
+    ASSERT_EQ(decode.frame->width, 128);
+    ASSERT_EQ(decode.frame->height, 128);
+    const auto* pixel = decode.frame->data[0] + 127 * decode.frame->linesize[0];
+    EXPECT_EQ(pixel[0], red);
+    EXPECT_EQ(pixel[1], green);
+    EXPECT_EQ(pixel[2], blue);
+    EXPECT_EQ(pixel[3], alpha);
+}
+
+TEST(ExportIntegrity, ImageSequencePreservesColorAlphaAndRangeWithoutStartingAudioJob)
+{
+    auto output = uniqueExportTestPath("_frames");
+    output += std::filesystem::path(u"_\u65e5\u672c\u8a9e");
+    Timeline timeline;
+    RenderQueue queue;
+    ExportJobConfig queued;
+    queued.audioOnly = true;
+    queued.outputPath = uniqueExportTestPath("_unselected.wav");
+    const auto unselected = queue.addJob(queued, &timeline);
+    auto config = proResIntegrityJob(output);
+    config.encoderConfig.codec = EncoderCodec::ImageSequence;
+    config.preserveAlpha = true;
+    config.startFrame = 7;
+    config.endFrame = 10;
+    config.encoderConfig.fpsNum = 30000;
+    config.encoderConfig.fpsDen = 1001;
+    config.includeAudio = true;
+    std::vector<int64_t> ticks;
+    queue.setFrameRenderCallback([&](int64_t tick, int64_t, uint32_t, uint32_t, bool) {
+        ticks.push_back(tick);
+        auto frame = makeIntegrityFrame(128, 128, 8);
+        frame->premultipliedAlpha = true;
+        for (unsigned y = 0; y < frame->height; ++y) {
+            auto* p = frame->pixels.data() + y * frame->stride;
+            p[0] = ticks.size() == 2 ? 128 : 0;
+            p[1] = 0;
+            p[2] = ticks.size() == 1 ? 255 : 0;
+            p[3] = ticks.size() == 1 ? 255 : ticks.size() == 2 ? 128 : 0;
+        }
+        return frame;
+    });
+    const auto id = queue.addJob(config, &timeline);
+    queue.start(nullptr, id);
+    queue.waitForAll();
+    ASSERT_EQ(queue.job(id)->status.load(), JobStatus::Completed) << queue.job(id)->error;
+    EXPECT_EQ(queue.job(unselected)->status.load(), JobStatus::Queued);
+    EXPECT_FALSE(std::filesystem::exists(queued.outputPath));
+    ASSERT_EQ(ticks.size(), 3u);
+    for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(ticks[i], frameIndexToTick(7 + i, 30000, 1001));
+    expectPngPixel(output / "frame_000000.png", 255, 0, 0, 255);
+    expectPngPixel(output / "frame_000001.png", 0, 0, 255, 128);
+    expectPngPixel(output / "frame_000002.png", 0, 0, 0, 0);
+    EXPECT_FALSE(std::filesystem::exists(output / "frame_000003.png"));
+    const auto manifest = readTestFile(output / "manifest.json");
+    EXPECT_NE(manifest.find("\"sourceFirstFrame\": 7"), std::string::npos);
+    EXPECT_NE(manifest.find("\"frames\": 3"), std::string::npos);
+    EXPECT_NE(manifest.find("\"audio\": \"audio.wav\""), std::string::npos);
+    const auto audio = validateExportFile(output / "audio.wav", 0, 0, 0, 0, 0, {}, {4805, 48000, 2});
+    EXPECT_TRUE(audio.ok) << audio.error;
+    const auto repeat = queue.addJob(config, &timeline);
+    queue.start(nullptr, repeat);
+    queue.waitForAll();
+    EXPECT_EQ(queue.job(repeat)->status.load(), JobStatus::Failed);
+    EXPECT_EQ(ticks.size(), 3u);
+    EXPECT_EQ(readTestFile(output / "manifest.json"), manifest);
+    std::filesystem::remove_all(output);
+}
+
+TEST(ExportIntegrity, OpaqueSequenceFlattensStraightPixelsAgainstBlackExactlyOnce)
+{
+    const auto output = uniqueExportTestPath("_flattened");
+    auto config = proResIntegrityJob(output);
+    config.encoderConfig.codec = EncoderCodec::ImageSequence;
+    config.endFrame = 3;
+    RenderQueue queue;
+    unsigned index = 0;
+    queue.setFrameRenderCallback([&](auto...) {
+        auto frame = makeIntegrityFrame(128, 128);
+        frame->premultipliedAlpha = index == 1;
+        for (unsigned y = 0; y < frame->height; ++y) {
+            auto* p = frame->pixels.data() + y * frame->stride;
+            p[0] = p[1] = 0;
+            p[2] = frame->premultipliedAlpha ? 128 : 255;
+            p[3] = index == 2 ? 0 : 128;
+        }
+        ++index;
+        return frame;
+    });
+    const auto id = queue.addJob(config);
+    queue.start(nullptr);
+    queue.waitForAll();
+    ASSERT_EQ(queue.job(id)->status.load(), JobStatus::Completed) << queue.job(id)->error;
+    expectPngPixel(output / "frame_000000.png", 128, 0, 0, 255);
+    expectPngPixel(output / "frame_000001.png", 128, 0, 0, 255);
+    expectPngPixel(output / "frame_000002.png", 0, 0, 0, 255);
+    std::filesystem::remove_all(output);
+}
+
+TEST(ExportIntegrity, CancelImageSequenceRemovesPrivateStagingOnly)
+{
+    const auto root = uniqueExportTestPath("_sequence_cancel");
+    ASSERT_TRUE(std::filesystem::create_directory(root));
+    const auto destination = root / "frames";
+    auto config = proResIntegrityJob(destination);
+    config.encoderConfig.codec = EncoderCodec::ImageSequence;
+    config.endFrame = 3;
+    RenderQueue queue;
+    queue.setFrameRenderCallback([](auto...) { return makeIntegrityFrame(128, 128); });
+    queue.setProgressCallback([&](uint32_t id, const JobProgress& progress) {
+        if (progress.percent > 0) queue.cancelJob(id);
+    });
+    const auto id = queue.addJob(config);
+    queue.start(nullptr);
+    queue.waitForAll();
+    EXPECT_EQ(queue.job(id)->status.load(), JobStatus::Cancelled) << queue.job(id)->error;
+    EXPECT_TRUE(std::filesystem::is_empty(root));
+    std::filesystem::remove_all(root);
+}
+
+TEST(ExportIntegrity, WebMDecodesAv1AndOpusWithNonIntegralMillisecondFrames)
+{
+    if (!avcodec_find_encoder_by_name("libsvtav1") || !avcodec_find_encoder_by_name("libopus"))
+        GTEST_SKIP() << "Requires SVT-AV1 and libopus";
+    const auto output = uniqueExportTestPath(".webm");
+    auto config = proResIntegrityJob(output);
+    config.encoderConfig.codec = EncoderCodec::AV1;
+    config.containerFormat = static_cast<uint8_t>(ContainerFormat::WebM);
+    config.includeAudio = true;
+    config.startFrame = 12;
+    config.endFrame = 23;
+    config.audioConfig.sampleRate = 44100;
+    // Silence before the selected range catches a wrong start even when
+    // the encoded duration is right. The source itself needs resampling.
+    const auto wav = uniqueExportTestPath("_webm_tone.wav");
+    MixdownResult tone;
+    tone.sampleRate = 44100;
+    tone.channels = 2;
+    tone.totalFrames = 44100;
+    tone.duration = 1.0;
+    tone.samples.resize(88200);
+    for (size_t i = 17640; i < 44100; ++i)
+        tone.samples[i * 2] = tone.samples[i * 2 + 1] =
+            0.45f * static_cast<float>(std::sin(6.283185307 * 330.0 * i / 44100.0));
+    ASSERT_TRUE(AudioMixdown::writeWav(tone, wav));
+    Timeline timeline;
+    auto clip = std::make_unique<AudioClip>();
+    clip->setMediaPath(wav.string());
+    clip->setSampleRate(44100);
+    clip->setChannels(2);
+    clip->setDuration(secondsToTicks(1.0));
+    clip->setSourceDuration(secondsToTicks(1.0));
+    timeline.addAudioTrack("Tone")->addClip(std::move(clip));
+    RenderQueue queue;
+    queue.setFrameRenderCallback([](auto...) { return makeIntegrityFrame(128, 128); });
+    const auto id = queue.addJob(config, &timeline);
+    queue.start(nullptr);
+    queue.waitForAll();
+    ASSERT_EQ(queue.job(id)->status.load(), JobStatus::Completed) << queue.job(id)->error;
+    const auto valid = validateExportFile(output, 11, 128, 128, 30, 1, {}, {17600, 48000, 2});
+    EXPECT_TRUE(valid.ok) << valid.error;
+    const auto bytes = readTestFile(output);
+    EXPECT_NE(bytes.find("V_AV1"), std::string::npos);
+    EXPECT_NE(bytes.find("A_OPUS"), std::string::npos);
+    {
+        AudioFile exported;
+        ASSERT_TRUE(exported.open(output));
+        const auto samples = exported.readAll();
+        ASSERT_GE(samples.size(), 4800u);
+        EXPECT_GT(*std::max_element(samples.begin(), samples.begin() + 4800), 0.25f);
+    }
+    std::filesystem::remove(output);
+    std::filesystem::remove(wav);
+}
+#endif
+
+TEST(ExportRenderQueue, ImmediateAudioJobLeavesUnselectedVideoQueued)
+{
+    const auto output = uniqueExportTestPath("_single.wav");
+    Timeline timeline;
+    RenderQueue queue;
+    auto queued = proResIntegrityJob(uniqueExportTestPath("_unselected.mov"));
+    const auto first = queue.addJob(queued, &timeline);
+    ExportJobConfig config;
+    config.audioOnly = true;
+    config.audioConfig.codec = AudioCodec::PCM_S16LE;
+    config.audioConfig.endTime = 0.25;
+    config.outputPath = output;
+    const auto second = queue.addJob(config, &timeline);
+    queue.start(nullptr, second);
+    queue.waitForAll();
+    EXPECT_EQ(queue.job(first)->status.load(), JobStatus::Queued);
+    EXPECT_FALSE(queue.job(first)->cancelRequested.load());
+    EXPECT_EQ(queue.job(second)->status.load(), JobStatus::Completed) << queue.job(second)->error;
+    EXPECT_EQ(queue.pendingCount(), 1u);
+    EXPECT_TRUE(std::filesystem::exists(output));
+    std::filesystem::remove(output);
+}
+
+TEST(ExportRenderQueue, CancelAtAudioFinalizationPreservesPreviousDestinationAndOtherRows)
+{
+    const auto output = uniqueExportTestPath("_cancel.wav");
+    std::ofstream(output, std::ios::binary) << "original";
+    Timeline timeline;
+    RenderQueue queue;
+    ExportJobConfig config;
+    config.audioOnly = true;
+    config.audioConfig.codec = AudioCodec::PCM_S16LE;
+    config.audioConfig.endTime = 0.125;
+    config.outputPath = output;
+    const auto first = queue.addJob(config, &timeline);
+    const auto second = queue.addJob(config, &timeline);
+    queue.setProgressCallback([&](uint32_t id, const auto&) {
+        if (queue.jobStatusText(id) == "Writing audio file...") queue.cancelAll();
+    });
+    queue.start(nullptr, second);
+    queue.waitForAll();
+    EXPECT_EQ(queue.job(second)->status.load(), JobStatus::Cancelled);
+    EXPECT_EQ(queue.job(first)->status.load(), JobStatus::Queued);
+    EXPECT_FALSE(queue.job(first)->cancelRequested.load());
+    EXPECT_EQ(readTestFile(output), "original");
+    std::filesystem::remove(output);
+}
+
 TEST(ExportPreflight, TerminalDependencyFailurePreventsFrameRenderAndPublication)
 {
     const auto output = uniqueExportTestPath("_preflight.mov");
@@ -1411,6 +1720,23 @@ TEST(ExportIntegrity, ExportWithAudioMuxesTheMixAlongsideTheVideo)
 
     const auto valid = validateExportFile(destination, 60, 128, 128, 30, 1);
     EXPECT_TRUE(valid.ok) << valid.error;
+    {
+        PacketDemuxer packets;
+        ASSERT_TRUE(packets.open(destination.string()));
+        EncodedPacket packet{};
+        ASSERT_TRUE(packets.readFrame(0, packet));
+        const auto firstPts = packet.pts;
+        ASSERT_TRUE(packets.readFrame(1, packet));
+        EXPECT_GT(packet.pts, firstPts);
+        ASSERT_TRUE(packets.readFrame(40, packet));
+        ASSERT_TRUE(packets.readFrame(0, packet));
+        EXPECT_EQ(packet.pts, firstPts);
+        EXPECT_FALSE(packets.readFrame(60, packet));
+    }
+    EXPECT_FALSE(validateExportFile(destination, 60, 128, 128, 30, 1, {},
+                                    {96000, 48000, 1}).ok);
+    EXPECT_FALSE(validateExportFile(destination, 60, 128, 128, 30, 1, {},
+                                    {96000, 48000, 2}, [] { return true; }).ok);
 
     // The same mix written straight to AAC (the muxer's encoder settings).
     AudioMixdown mixdown;
@@ -1514,7 +1840,7 @@ TEST(ExportIntegrity, PersistentCompositeFailureRetriesAndPreservesPriorOutput)
             return std::shared_ptr<CachedFrame>{};
         });
     const uint32_t id = queue.addJob(proResIntegrityJob(destination));
-    queue.start(nullptr, nullptr);
+    queue.start(nullptr);
 
     ASSERT_TRUE(waitForRenderQueue(queue));
     const auto job = queue.job(id);
@@ -1553,7 +1879,7 @@ TEST(ExportIntegrity, ExplicitCompositeFailureDoesNotRetry)
             return result;
         });
     const uint32_t id = queue.addJob(proResIntegrityJob(destination));
-    queue.start(nullptr, nullptr);
+    queue.start(nullptr);
 
     ASSERT_TRUE(waitForRenderQueue(queue));
     const auto job = queue.job(id);
@@ -1617,7 +1943,7 @@ TEST(ExportIntegrity, Nv12FramesEncodeAndBgraFramesStillFallBack)
         if (latest) preview = std::move(latest);
     });
     const uint32_t id = queue.addJob(config);
-    queue.start(nullptr, nullptr);
+    queue.start(nullptr);
 
     ASSERT_TRUE(waitForRenderQueue(queue));
     const auto job = queue.job(id);
@@ -1664,7 +1990,7 @@ TEST(ExportIntegrity, RetrySuccessPublishesOnlyExactDecodableTimeline)
             return makeIntegrityFrame(128, 128, 16); // valid padded BGRA
         });
     const uint32_t id = queue.addJob(proResIntegrityJob(destination));
-    queue.start(nullptr, nullptr);
+    queue.start(nullptr);
 
     ASSERT_TRUE(waitForRenderQueue(queue));
     const auto job = queue.job(id);
@@ -1678,6 +2004,8 @@ TEST(ExportIntegrity, RetrySuccessPublishesOnlyExactDecodableTimeline)
     EXPECT_EQ(valid.decodedFrames, 1);
 
     const auto wrongCount = validateExportFile(destination, 2, 128, 128, 30, 1);
+    EXPECT_FALSE(validateExportFile(destination, 1, 128, 128, 30, 1, {},
+                                    {1600, 48000, 2}).ok);
     EXPECT_FALSE(wrongCount.ok);
 
     const auto truncated = uniqueExportTestPath("_truncated.mov");
@@ -1699,11 +2027,8 @@ TEST(ExportIntegrity, RetrySuccessPublishesOnlyExactDecodableTimeline)
 // =============================================================================
 // SmartRenderAnalyzer — passthrough planning (cleanup audit section 5.3)
 //
-// NOTE: the passthrough EXECUTION path in RenderQueue is currently disabled
-// (kEnableSmartRenderPassthrough = false; see the SPS/PPS extradata rationale
-// in RenderQueue.cpp).  The ANALYZER below is the live planning brain that
-// will drive it once the bitstream-filter work re-enables passthrough, so its
-// eligibility rules and source-frame mapping are locked down here.
+// The production queue accepts only complete, compact, single-source plans
+// for intra codecs. Detailed per-frame plans are useful for eligibility tests.
 // =============================================================================
 
 #include "SmartRenderAnalyzer.h"
@@ -1748,6 +2073,45 @@ TEST(SmartRenderAnalyzer, IdentityClipAllPassthrough)
     ASSERT_TRUE(plan.passthroughFrames.count(89));
     EXPECT_EQ(plan.passthroughFrames.at(89).sourceFrame, 89);
     EXPECT_EQ(plan.passthroughFrames.at(0).mediaPath, "C:/test/source.mp4");
+}
+
+TEST(SmartRenderAnalyzer, CompactPlanTracksCutsAndRejectsMultipleSources)
+{
+    Timeline timeline;
+    auto* track = timeline.addVideoTrack("V1");
+    track->addClip(makeIdentityVideoClip(0, 30));
+    auto second = makeIdentityVideoClip(30, 30);
+    second->setSourceIn(90 * kTpfAt30);
+    auto* raw = second.get();
+    track->addClip(std::move(second));
+    auto plan = analyzeSmartRender(timeline, {}, 1920, 1080, 0, 60, true);
+    EXPECT_EQ(plan.passthroughCount, 60);
+    EXPECT_TRUE(plan.passthroughFrames.empty());
+    ASSERT_EQ(plan.runs.size(), 2u);
+    EXPECT_EQ(plan.runs[1].firstOutput, 30);
+    EXPECT_EQ(plan.runs[1].firstSource, 90);
+    raw->setMediaPath("other.mp4");
+    plan = analyzeSmartRender(timeline, {}, 1920, 1080, 0, 60, true);
+    EXPECT_EQ(plan.reEncodeCount, 60);
+    EXPECT_TRUE(plan.runs.empty());
+}
+
+TEST(SmartRenderAnalyzer, CaptionOverlayDisqualifiesTheCompletePacketCopy)
+{
+    Timeline timeline;
+    timeline.addVideoTrack("V1")->addClip(makeIdentityVideoClip(0, 30));
+    auto* overlay = timeline.addVideoTrack("Captions");
+    overlay->setCaptionTrack(true);
+    auto caption = std::make_unique<CaptionClip>();
+    caption->setTimelineIn(3 * kTpfAt30);
+    caption->setDuration(10 * kTpfAt30);
+    overlay->addClip(std::move(caption));
+    auto plan = analyzeSmartRender(timeline, {}, 1920, 1080, 0, 30, true);
+    EXPECT_EQ(plan.reEncodeCount, 30);
+    EXPECT_TRUE(plan.runs.empty());
+    plan = analyzeSmartRender(timeline, {}, 1920, 1080, 0, 30);
+    EXPECT_EQ(plan.reEncodeCount, 10);
+    EXPECT_EQ(plan.passthroughCount, 20);
 }
 
 TEST(SmartRenderAnalyzer, SourceInOffsetMapsSourceFrames)

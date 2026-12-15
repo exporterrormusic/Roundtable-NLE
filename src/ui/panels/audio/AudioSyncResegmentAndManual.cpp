@@ -70,10 +70,10 @@ void AudioSync::openManualMatch(int lineNumber)
     // Build audio data map using same type as ManualMatchDialog expects
     std::unordered_map<std::string, ManualMatchDialog::AudioData> audioDataMap;
     for (const auto& [path, sampleData] : session().audioSamples) {
-        ManualMatchDialog::AudioData data;
-        data.sampleRate = sampleData.sampleRate;
-        data.pcm = sampleData.samples;   // shared, not copied
-        audioDataMap[path] = data;
+        ManualMatchDialog::AudioData entry;
+        entry.sampleRate = sampleData.sampleRate;
+        entry.pcm = sampleData.samples;   // shared, not copied
+        audioDataMap[path] = entry;
     }
 
     // Pre-select audio file: user-assigned file takes priority,
@@ -100,7 +100,6 @@ void AudioSync::openManualMatch(int lineNumber)
     ManualMatchDialog dlg(
         character, dialogue, lineNumber,
         session().audioPaths, audioDataMap,
-        {}, {},  // global regions not used — per-file via m_confirmedByFile
         preselectedFile,
         m_audioEngine,
         this);
@@ -250,7 +249,7 @@ void AudioSync::openTakePlayer(size_t clipIdx)
     audioDataMap[clip.sourceFile] = takeData;
 
     ManualMatchDialog dlg(character, dialogue, clip.scriptLineNumber,
-                          {clip.sourceFile}, audioDataMap, {}, {},
+                          {clip.sourceFile}, audioDataMap,
                           clip.sourceFile, m_audioEngine, this);
     dlg.m_confirmedByFile = confirmedByFile;
     dlg.m_tentativeByFile = tentativeByFile;

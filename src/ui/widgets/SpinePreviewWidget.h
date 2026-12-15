@@ -99,11 +99,9 @@ public:
     // ── Multi-layer API (for ShotComposer) ──────────────────────────────
 
     void setCharacterLayers(std::vector<PreviewCharLayer> layers);
-    void clearCharacterLayers();
 
     void startAnimation();
     void stopAnimation();
-    [[nodiscard]] bool isAnimating() const noexcept { return m_timer.isActive(); }
 
     /// Set the selected layer index (for transform overlay highlight).
     void setSelectedLayer(int layerIndex);
@@ -128,7 +126,6 @@ public:
     // ── Appearance ──────────────────────────────────────────────────────
 
     void setBackgroundColor(const QColor& color);
-    void setBackgroundImage(const QImage& image);
     void clearBackgroundImage();
 
     /// Toggle safe area guides (action-safe 90% + title-safe 80%).
@@ -220,7 +217,6 @@ private:
     bool    m_scaling{false};
     bool    m_panning{false};
     bool    m_cropping{false};           ///< Ctrl+drag crop from edge
-    QString m_scaleHandle;               ///< "tl","tr","bl","br"
     QString m_cropEdge;                  ///< "left","right","top","bottom"
     int     m_dragLayerIdx{-1};          ///< index into m_layers
     QPoint  m_dragStartPos;

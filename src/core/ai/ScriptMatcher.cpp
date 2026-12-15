@@ -502,62 +502,165 @@ Script Script::fromShotTable(const std::string& html)
     return script;
 }
 
+// ─── JSON scripts ──────────────────────────────────────────────────────────
+// Just enough JSON for {"lines": [{"character": "X", "dialogue": "Y",
+// "segment": "S", "timecode": 12.5}, ...]}, but string-aware: escaped quotes,
+// unicode escapes and brackets inside dialogue are text, not structure.
+
+namespace {
+
+constexpr auto kNpos = std::string::npos;
+
+/// Index just past the JSON string opening at s[pos]; npos if it never closes.
+size_t jsonStringEnd(const std::string& s, size_t pos)
+{
+    for (size_t i = pos + 1; i < s.size(); ++i) {
+        if (s[i] == '\\') ++i;
+        else if (s[i] == '"') return i + 1;
+    }
+    return kNpos;
+}
+
+/// Index just past the value starting at s[pos]: a string, an object or array,
+/// or a bare literal such as a number. npos if it never closes.
+size_t jsonValueEnd(const std::string& s, size_t pos)
+{
+    if (s[pos] == '"') return jsonStringEnd(s, pos);
+    if (s[pos] != '{' && s[pos] != '[') {
+        const size_t end = s.find_first_of(",}]", pos);
+        return end == kNpos ? s.size() : end;
+    }
+    int depth = 0;
+    for (size_t i = pos; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '"') {
+            i = jsonStringEnd(s, i);
+            if (i == kNpos) return kNpos;
+            --i;   // the loop steps past the closing quote
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if ((c == '}' || c == ']') && --depth == 0) {
+            return i + 1;
+        }
+    }
+    return kNpos;
+}
+
+/// Four hex digits at s[at], or -1.
+int jsonHex4(const std::string& s, size_t at, size_t limit)
+{
+    if (at + 4 > limit) return -1;
+    int value = 0;
+    for (size_t k = at; k < at + 4; ++k) {
+        const char h = s[k];
+        value <<= 4;
+        if (h >= '0' && h <= '9')      value |= h - '0';
+        else if (h >= 'a' && h <= 'f') value |= h - 'a' + 10;
+        else if (h >= 'A' && h <= 'F') value |= h - 'A' + 10;
+        else return -1;
+    }
+    return value;
+}
+
+/// The text of a scalar value: a string with its escapes decoded, or a bare
+/// literal such as a number. Empty for null, objects and arrays.
+std::string jsonScalar(const std::string& raw)
+{
+    if (raw.empty() || raw[0] == '{' || raw[0] == '[') return {};
+    if (raw[0] != '"') {
+        std::string literal = trim(raw);
+        return literal == "null" ? std::string() : literal;
+    }
+    std::string out;
+    const size_t last = raw.size() - 1;   // the closing quote
+    for (size_t i = 1; i < last; ++i) {
+        if (raw[i] != '\\' || i + 1 >= last) { out += raw[i]; continue; }
+        const char e = raw[++i];
+        switch (e) {
+            case 'n': out += '\n'; break;
+            case 't': out += '\t'; break;
+            case 'r': out += '\r'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'u': {
+                int cp = jsonHex4(raw, i + 1, last);
+                if (cp < 0) { out += "\\u"; break; }
+                i += 4;
+                // A surrogate pair carries a codepoint above U+FFFF.
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 2 < last
+                    && raw[i + 1] == '\\' && raw[i + 2] == 'u') {
+                    const int low = jsonHex4(raw, i + 3, last);
+                    if (low >= 0xDC00 && low <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                        i += 6;
+                    }
+                }
+                encodeUtf8(cp, out);
+                break;
+            }
+            default: out += e; break;   // \" \\ \/
+        }
+    }
+    return out;
+}
+
+/// Start of the value of the first member named `key` in s[begin, end), at
+/// any depth; npos if there is none.
+size_t jsonFindMember(const std::string& s, size_t begin, size_t end, const std::string& key)
+{
+    for (size_t i = begin; i < end; ++i) {
+        if (s[i] != '"') continue;
+        const size_t stringEnd = jsonStringEnd(s, i);
+        if (stringEnd == kNpos || stringEnd > end) return kNpos;
+        const size_t next = s.find_first_not_of(" \t\r\n", stringEnd);
+        if (next != kNpos && next < end && s[next] == ':'
+            && jsonScalar(s.substr(i, stringEnd - i)) == key) {
+            const size_t value = s.find_first_not_of(" \t\r\n", next + 1);
+            return value < end ? value : kNpos;
+        }
+        i = stringEnd - 1;
+    }
+    return kNpos;
+}
+
+/// The scalar text of member `key` of the object s[begin, end); empty if absent.
+std::string jsonField(const std::string& s, size_t begin, size_t end, const std::string& key)
+{
+    const size_t value = jsonFindMember(s, begin, end, key);
+    if (value == kNpos) return {};
+    const size_t valueEnd = jsonValueEnd(s, value);
+    if (valueEnd == kNpos || valueEnd > end) return {};
+    return jsonScalar(s.substr(value, valueEnd - value));
+}
+
+} // namespace
+
 Script Script::fromJson(const std::string& jsonStr)
 {
-    // Simple JSON parser for our script format.
-    // Expected: {"lines": [{"character": "X", "dialogue": "Y", ...}], "segments": [...]}
-    // For robustness we use a simple state-machine approach.
+    // Line numbers count the "lines" objects from 1, including any skipped
+    // for missing text.
     Script script;
 
-    // Find "lines" array and parse entries
-    // This is intentionally simplified — production code would use nlohmann/json
-    auto extractString = [](const std::string& s, const std::string& key) -> std::string {
-        std::string search = "\"" + key + "\"";
-        auto pos = s.find(search);
-        if (pos == std::string::npos) return "";
-        pos = s.find(':', pos + search.size());
-        if (pos == std::string::npos) return "";
-        pos = s.find('"', pos + 1);
-        if (pos == std::string::npos) return "";
-        auto end = s.find('"', pos + 1);
-        if (end == std::string::npos) return "";
-        return s.substr(pos + 1, end - pos - 1);
-    };
-
-    // Find each {...} object within the "lines" array
-    auto linesStart = jsonStr.find("\"lines\"");
-    if (linesStart == std::string::npos) {
-        spdlog::warn("ScriptMatcher: No 'lines' key found in JSON");
+    const size_t arrayStart = jsonFindMember(jsonStr, 0, jsonStr.size(), "lines");
+    if (arrayStart == kNpos || jsonStr[arrayStart] != '[') {
+        spdlog::warn("ScriptMatcher: No 'lines' array found in JSON");
         return script;
     }
+    const size_t arrayEnd = jsonValueEnd(jsonStr, arrayStart);
+    if (arrayEnd == kNpos) return script;
 
-    auto arrStart = jsonStr.find('[', linesStart);
-    if (arrStart == std::string::npos) return script;
-
-    // Find matching ]
-    int depth = 0;
-    size_t arrEnd = arrStart;
-    for (size_t i = arrStart; i < jsonStr.size(); ++i) {
-        if (jsonStr[i] == '[') ++depth;
-        if (jsonStr[i] == ']') { --depth; if (depth == 0) { arrEnd = i; break; } }
-    }
-
-    // Parse each object
     int lineNum = 0;
-    size_t pos = arrStart;
     std::unordered_set<std::string> seenSegments;
-    while (pos < arrEnd) {
-        auto objStart = jsonStr.find('{', pos);
-        if (objStart == std::string::npos || objStart > arrEnd) break;
-        auto objEnd = jsonStr.find('}', objStart);
-        if (objEnd == std::string::npos) break;
-
-        std::string obj = jsonStr.substr(objStart, objEnd - objStart + 1);
+    for (size_t pos = arrayStart + 1;;) {
+        pos = jsonStr.find_first_not_of(" \t\r\n,", pos);
+        if (pos == kNpos || pos >= arrayEnd || jsonStr[pos] != '{') break;
+        const size_t objEnd = jsonValueEnd(jsonStr, pos);
+        if (objEnd == kNpos || objEnd > arrayEnd) break;
         ++lineNum;
 
-        std::string character = titleCase(trim(extractString(obj, "character")));
-        std::string dialogue  = trim(extractString(obj, "dialogue"));
-        std::string segment   = extractString(obj, "segment");
+        std::string character = titleCase(trim(jsonField(jsonStr, pos, objEnd, "character")));
+        std::string dialogue  = trim(jsonField(jsonStr, pos, objEnd, "dialogue"));
+        std::string segment   = jsonField(jsonStr, pos, objEnd, "segment");
         if (segment.empty()) segment = "UNTITLED";
 
         if (!character.empty() && !dialogue.empty()) {
@@ -567,8 +670,8 @@ Script Script::fromJson(const std::string& jsonStr)
             sl.lineNumber = lineNum;
             sl.segment    = segment;
 
-            // Optional timecode
-            std::string tcStr = extractString(obj, "timecode");
+            // Optional timecode, as a number or a string.
+            const std::string tcStr = jsonField(jsonStr, pos, objEnd, "timecode");
             if (!tcStr.empty()) {
                 try { sl.timecode = std::stod(tcStr); } catch (...) {}
             }
@@ -580,7 +683,7 @@ Script Script::fromJson(const std::string& jsonStr)
             }
         }
 
-        pos = objEnd + 1;
+        pos = objEnd;
     }
 
     finalizeScript(script);

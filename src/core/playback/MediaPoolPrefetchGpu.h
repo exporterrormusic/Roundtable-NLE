@@ -41,14 +41,9 @@ struct CachedFrame;
 ///
 /// cmdPool: spec-correct per-worker VkCommandPool, addresses the May
 ///   driver teardown crash.
-/// signalSem: the compositor-bound
-///   inter-queue signal.  Created here so the lifecycle is wired up,
-///   not used until PR-5 lands and the flag flips.
-/// device: stored solely so the destructor can call vkDestroySemaphore;
-///   the cmdPool already remembers its own VkDevice.
+/// device: the device the pending fences belong to (set with cmdPool).
 struct WorkerGpuState {
     rt::CommandPool cmdPool;
-    VkSemaphore     signalSem{VK_NULL_HANDLE};
     VkDevice        device{VK_NULL_HANDLE};
 
     /// Per-worker Nv12Converter (per-worker
@@ -65,23 +60,6 @@ struct WorkerGpuState {
     // different converter instead of resizing textures/descriptors in place.
     GpuGenerationCache<Nv12Converter> nv12Converters{
         {6, 256ull * 1024ull * 1024ull}};
-
-    // ── Chroma-key pass (2026-05-27) ─────────────────────────────────
-    // Inline compute dispatch for GREEN-suffixed chroma-key media.
-    // Runs after Nv12Converter produces BGRA; samples the converter
-    // output texture, writes keyed BGRA directly into the pooled
-    // destination texture.  Uses the existing chroma_key.comp shader.
-    VkPipeline              chromaKeyPipeline{VK_NULL_HANDLE};
-    VkPipelineLayout        chromaKeyLayout{VK_NULL_HANDLE};
-    VkShaderModule          chromaKeyShader{VK_NULL_HANDLE};
-    VkDescriptorSetLayout   chromaKeyDescLayout{VK_NULL_HANDLE};
-    VkDescriptorPool        chromaKeyDescPool{VK_NULL_HANDLE};
-    VkDescriptorSet         chromaKeyDescSet{VK_NULL_HANDLE};
-
-    // Stored VkDevice+Allocator for lazy-init (borrowed from GpuContext).
-    VkDevice                ckDevice{VK_NULL_HANDLE};
-    // Initialised flag
-    bool                    chromaKeyReady{false};
 
     /// Deferred-cleanup ring. Each entry holds the per-submission
     /// resources that can only be freed once the GPU has finished
@@ -124,11 +102,10 @@ struct WorkerGpuState {
     WorkerGpuState(const WorkerGpuState&) = delete;
     WorkerGpuState& operator=(const WorkerGpuState&) = delete;
 
-    /// True when both cmdPool and signalSem are valid — i.e. the worker
-    /// can take the GPU-resident decode path.
+    /// True when the command pool is valid — i.e. the worker can take
+    /// the GPU-resident decode path.
     [[nodiscard]] bool ready() const noexcept {
-        return cmdPool.handle() != VK_NULL_HANDLE
-            && signalSem != VK_NULL_HANDLE;
+        return cmdPool.handle() != VK_NULL_HANDLE;
     }
 
     /// Non-blocking sweep: free resources for any pending submission
@@ -148,11 +125,6 @@ struct WorkerGpuState {
     std::shared_ptr<Nv12Converter> ensureNv12Converter(
         uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH);
 
-    /// Lazy-create (or reuse) the chroma-key compute pass.  Called once
-    /// per worker the first time a GREEN file is encountered.  Borrows
-    /// VkDevice from GpuContext — must be called after GpuContext::init.
-    /// Returns false if the shader isn't compiled or GPU init failed.
-    bool ensureChromaKeyPass();
 };
 
 /// Dispatch helper: wraps the eligibility checks (PR-4 feature flag,

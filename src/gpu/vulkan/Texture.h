@@ -65,12 +65,6 @@ public:
                         const void* pixelData, VkDeviceSize dataSize,
                         CommandPool& cmdPool, VkQueue transferQueue);
 
-    /// Upload new pixel data to an existing texture (same dimensions required).
-    /// More efficient than destroy+createFromData when only pixels change:
-    /// reuses VkImage/VkImageView/VkSampler, only creates a staging buffer.
-    bool updateData(const void* pixelData, VkDeviceSize dataSize,
-                    CommandPool& cmdPool, VkQueue transferQueue);
-
     // ── Batched upload (no vkQueueWaitIdle) ─────────────────────────────
 
     /// Staging buffer handle for deferred cleanup after command buffer completes.

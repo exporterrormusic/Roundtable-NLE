@@ -180,13 +180,6 @@ public:
         m_pool = pool;
     }
 
-    /// Transfer ownership of an existing pool into this service.
-    void takeOwnership(std::unique_ptr<MediaPool> pool) noexcept
-    {
-        m_ownedPool = std::move(pool);
-        m_pool = m_ownedPool.get();
-    }
-
     [[nodiscard]] MediaPool* mediaPool() const noexcept
     {
         return m_pool;

@@ -65,10 +65,7 @@
 #include "playback/MediaSourceService.h"
 #include "spine/ModelManager.h"
 #include "timeline/Timeline.h"
-#include "timeline/Track.h"
 #include "timeline/AudioClip.h"
-#include "timeline/Clip.h"
-#include "timeline/SpineClip.h"
 #include "timeline/VideoClip.h"
 
 #include "project/Project.h"

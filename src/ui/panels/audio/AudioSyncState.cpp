@@ -80,15 +80,7 @@ void AudioSync::updateWorkflowState()
     }
     const bool canExport = session().syncDone || hasConfirmedMatch;
 
-    // Enable/disable setup-panel group boxes (hidden old groups still used
-    // by restoreProjectState, so keep them in sync)
-    if (m_audioGroup)      m_audioGroup->setEnabled(session().scriptLoaded);
-    if (m_transcribeGroup) m_transcribeGroup->setEnabled(session().audioImported);
-    if (m_syncGroup)       m_syncGroup->setEnabled(session().transcriptionDone && session().scriptLoaded);
-    if (m_reviewGroup)     m_reviewGroup->setEnabled(session().syncDone || session().transcriptionDone);
-    if (m_exportBtn)       m_exportBtn->setEnabled(canExport);
     if (m_confirmBtn)      m_confirmBtn->setEnabled(session().syncDone);
-    if (m_confirmAllBtn)   m_confirmAllBtn->setEnabled(session().syncDone);
 
     // Enable/disable the new action bar buttons
     if (m_syncActionBtn)       m_syncActionBtn->setEnabled(session().transcriptionDone && session().scriptLoaded);
@@ -127,10 +119,8 @@ void AudioSync::updateWorkflowState()
     // or switching scripts must not rewrite the stored workflow flags.
     if (session().syncDone || (total > 0 && confirmed >= total)) {
         if (m_confirmBtn)      m_confirmBtn->setEnabled(true);
-        if (m_confirmAllBtn)   m_confirmAllBtn->setEnabled(true);
         if (m_confirmAllActionBtn) m_confirmAllActionBtn->setEnabled(true);
         if (m_clearActionBtn)      m_clearActionBtn->setEnabled(true);
-        if (m_reviewGroup)     m_reviewGroup->setEnabled(true);
     }
 
     // The script list shows each script's clip count and progress; keep the
@@ -167,20 +157,6 @@ void AudioSync::populateClipList()
 //  Left pane — compact script list + orphans + progress
 // ═════════════════════════════════════════════════════════════════════════
 
-
-// ═════════════════════════════════════════════════════════════════════════
-//  Smart bar, disclosure panel, character tabs, scroll sync
-// ═════════════════════════════════════════════════════════════════════════
-
-void AudioSync::toggleSetupPanel()
-{
-    m_setupExpanded = !m_setupExpanded;
-    if (m_setupPanel) m_setupPanel->setVisible(m_setupExpanded);
-    if (m_disclosureBtn) {
-        m_disclosureBtn->setText(m_setupExpanded
-            ? QStringLiteral("\u25BE Setup") : QStringLiteral("\u25B8 Setup"));
-    }
-}
 
 // ═══════════════════════════════════════════════════════════════════════
 //  SIDE PANEL show / hide / toggle  (matches ProjectPanel pattern)
@@ -288,11 +264,6 @@ void AudioSync::updateSmartBar()
             .arg(confirmed).arg(total).arg(tentative).arg(total - confirmed - tentative));
         m_smartBarIcon->setStyleSheet(QString("QLabel { color: %1; font-size: %2px; border: none; }").arg(Theme::hex(Theme::colors().warning)).arg(Theme::typography().sizeSmall));
     }
-
-    // Update smart bar button visibility
-    if (m_smartAutoSyncBtn) m_smartAutoSyncBtn->setVisible(session().transcriptionDone && session().scriptLoaded);
-    if (m_smartConfirmAllBtn) m_smartConfirmAllBtn->setVisible(tentative > 0);
-    if (m_smartImportBtn) m_smartImportBtn->setVisible(session().scriptLoaded);
 }
 
 void AudioSync::populateCharacterTabs()
@@ -344,15 +315,6 @@ void AudioSync::populateCharacterTabs()
         if (!restored)
             m_charFilterList->setCurrentRow(0);
         m_charFilterList->blockSignals(false);
-    }
-
-    // Keep hidden legacy m_charTabBar in sync
-    if (m_charTabBar) {
-        while (m_charTabBar->count() > 1)
-            m_charTabBar->removeTab(1);
-        for (const auto& character : session().script->characters)
-            m_charTabBar->addTab(QString::fromStdString(character));
-        m_charTabBar->setCurrentIndex(0);
     }
 }
 

@@ -8,11 +8,17 @@
 
 #include "decode/ThumbnailGenerator.h"
 #include "widgets/ThumbnailGrid.h"
+#include <QMenu>
+#include <QTimer>
 #include "panels/project/ProjectBin.h"
 #include "widgets/MediaDragTreeWidget.h"
 #include "command/CommandStack.h"
 #include "project/Project.h"
 #include "playback/MediaPool.h"
+#include "timeline/Timeline.h"
+#include "timeline/Track.h"
+#include "timeline/Clip.h"
+#include "timeline/SequenceClip.h"
 
 #include <QApplication>
 #include <QColor>
@@ -23,6 +29,7 @@
 #include <QSlider>
 #include <QTest>
 #include <QTemporaryDir>
+#include <QTreeWidgetItemIterator>
 #include <QElapsedTimer>
 #include <fstream>
 
@@ -683,14 +690,8 @@ TEST(ProjectBin, AddAndQueryFiles)
     EXPECT_EQ(bin.allFiles().size(), 4u);
 }
 
-// Importing probed each file with FFmpeg on the UI thread (25-300 ms a
-// file, 11 s for one .mxf). The probe now runs in the background and the
-// item gets its handle (and the row its duration) when it lands.
-TEST(ProjectBin, ImportProbesMediaInTheBackground)
+static void writeSilentWav(const fs::path& wav)
 {
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-    const fs::path wav = fs::path(dir.path().toStdWString()) / "tone.wav";
     {
         // 0.5 s of 16-bit mono silence at 48 kHz.
         const uint32_t rate = 48000, frames = rate / 2, dataBytes = frames * 2;
@@ -702,8 +703,19 @@ TEST(ProjectBin, ImportProbesMediaInTheBackground)
         out.write("data", 4); u32(dataBytes);
         const std::vector<char> silence(dataBytes, 0);
         out.write(silence.data(), static_cast<std::streamsize>(silence.size()));
+        ASSERT_TRUE(out.good());
     }
+}
 
+// Importing probed each file with FFmpeg on the UI thread (25-300 ms a
+// file, 11 s for one .mxf). The probe now runs in the background and the
+// item gets its handle (and the row its duration) when it lands.
+TEST(ProjectBin, ImportProbesMediaInTheBackground)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const fs::path wav = fs::path(dir.path().toStdWString()) / "tone.wav";
+    writeSilentWav(wav);
     rt::MediaPool pool;
     rt::ProjectBin bin;
     bin.setMediaPool(&pool);
@@ -726,6 +738,62 @@ TEST(ProjectBin, ImportProbesMediaInTheBackground)
     // Importing it again is instant: already probed.
     bin.addFiles({wav});
     EXPECT_NE(bin.grid()->items().back().mediaHandle, 0u);
+}
+
+TEST(ProjectBin, PoolRebindingResetsTreeAndGridHandlesAndReprobesDuplicates)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const fs::path root(dir.path().toStdWString());
+    const auto wav = root / "tone.wav";
+    const auto other = root / "other.wav";
+    writeSilentWav(wav);
+    writeSilentWav(other);
+    rt::MediaPool a, b;
+    rt::ProjectBin bin;
+    bin.setMediaPool(&a);
+    const auto oldHandle = a.open(wav);
+    ASSERT_NE(oldHandle, 0u);
+    bin.addFiles({wav, wav});
+    auto* tree = bin.findChild<rt::MediaDragTreeWidget*>();
+    ASSERT_NE(tree, nullptr);
+    ASSERT_EQ(tree->topLevelItemCount(), 2);
+    auto* first = tree->topLevelItem(0);
+    auto* second = tree->topLevelItem(1);
+    const auto check = [&](uint64_t expected) {
+        EXPECT_EQ(first->data(0, Qt::UserRole + 1).toULongLong(), expected);
+        EXPECT_EQ(second->data(0, Qt::UserRole + 1).toULongLong(), expected);
+        for (const auto& item : bin.grid()->items()) EXPECT_EQ(item.mediaHandle, expected);
+    };
+    check(oldHandle);
+    bin.searchField()->setText("no match");
+    ASSERT_TRUE(first->isHidden());
+    // A different source owns this very same numeric handle in the new pool.
+    ASSERT_EQ(b.open(other), oldHandle);
+    const auto newHandle = b.open(wav);
+    ASSERT_NE(newHandle, oldHandle);
+    ASSERT_NE(newHandle, 0u);
+    bin.setMediaPool(nullptr);
+    check(0);
+    bin.setMediaPool(&b);
+    check(0);
+    QElapsedTimer timer;
+    timer.start();
+    while (first->data(0, Qt::UserRole + 1).toULongLong() != newHandle &&
+           timer.elapsed() < 10000)
+        QTest::qWait(5);
+    check(newHandle);
+    EXPECT_TRUE(first->isHidden());
+    bin.searchField()->clear();
+    EXPECT_FALSE(first->isHidden());
+    // A direct replacement must also retire the existing tree roles.
+    bin.setMediaPool(&a);
+    check(0);
+    timer.restart();
+    while (first->data(0, Qt::UserRole + 1).toULongLong() != oldHandle &&
+           timer.elapsed() < 10000)
+        QTest::qWait(5);
+    check(oldHandle);
 }
 
 TEST(ProjectBin, ExplicitReimportCreatesIndependentBinItems)
@@ -817,6 +885,348 @@ TEST(ProjectBin, UndoDeleteRestoresItemIdentity)
     EXPECT_EQ(bin.itemCount(), 0);
 }
 
+namespace {
+
+class ProjectBinSequenceHistory : public ::testing::Test
+{
+protected:
+    rt::Project project;
+    rt::CommandStack stack;
+    rt::ProjectBin bin;
+    rt::MediaDragTreeWidget* tree{};
+
+    void SetUp() override
+    {
+        bin.setProject(&project);
+        bin.setCommandStack(&stack);
+        tree = bin.findChild<rt::MediaDragTreeWidget*>();
+        ASSERT_NE(tree, nullptr);
+    }
+
+    bool selectSequence(size_t index)
+    {
+        bin.refreshSequences();
+        for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+            if (!(*it)->data(0, Qt::UserRole + 3).toBool() ||
+                (*it)->data(0, Qt::UserRole + 4).toULongLong() != index) continue;
+            tree->clearSelection();
+            tree->setCurrentItem(*it);
+            return true;
+        }
+        return false;
+    }
+};
+
+TEST_F(ProjectBinSequenceHistory, PasteAndDuplicateRetainTheSameObjectsAcrossHistoryJumps)
+{
+    auto* original = project.timeline();
+    ASSERT_TRUE(selectSequence(0));
+    ASSERT_TRUE(bin.copySelection());
+    ASSERT_TRUE(bin.pasteClipboard());
+    ASSERT_EQ(project.sequenceCount(), 2u);
+    auto* pasted = project.sequence(1);
+    const auto pastedId = pasted->id();
+    EXPECT_NE(pastedId, original->id());
+    ASSERT_TRUE(selectSequence(1));
+    ASSERT_TRUE(bin.duplicateSelection());
+    ASSERT_EQ(project.sequenceCount(), 3u);
+    auto* duplicate = project.sequence(2);
+    const auto duplicateId = duplicate->id();
+    EXPECT_NE(duplicateId, pastedId);
+    for (int pass = 0; pass < 3; ++pass) {
+        ASSERT_TRUE(stack.jumpToIndex(0));
+        ASSERT_EQ(project.sequenceCount(), 1u);
+        EXPECT_EQ(project.timeline(), original);
+        ASSERT_TRUE(stack.jumpToIndex(2));
+        ASSERT_EQ(project.sequenceCount(), 3u);
+        EXPECT_EQ(project.sequence(1), pasted);
+        EXPECT_EQ(project.sequence(2), duplicate);
+        EXPECT_EQ(project.sequence(1)->id(), pastedId);
+        EXPECT_EQ(project.sequence(2)->id(), duplicateId);
+    }
+}
+
+TEST_F(ProjectBinSequenceHistory, DeleteRestoresActiveSequenceAndTabsEveryTime)
+{
+    auto* selected = project.addSequence("Selected");
+    auto* next = project.addSequence("Next");
+    project.setActiveSequence(1);
+    project.setOpenSequenceIndices({0, 1, 2});
+    ASSERT_TRUE(selectSequence(1));
+    QTest::keyClick(tree, Qt::Key_Delete);
+    ASSERT_EQ(project.sequenceCount(), 2u);
+    for (int pass = 0; pass < 3; ++pass) {
+        EXPECT_EQ(project.timeline(), next);
+        EXPECT_EQ(project.openSequenceIndices(), (std::vector<size_t>{0, 1}));
+        ASSERT_TRUE(stack.undo());
+        ASSERT_EQ(project.sequenceCount(), 3u);
+        EXPECT_EQ(project.timeline(), selected);
+        EXPECT_EQ(project.openSequenceIndices(), (std::vector<size_t>{0, 1, 2}));
+        ASSERT_TRUE(stack.redo());
+        ASSERT_EQ(project.sequenceCount(), 2u);
+    }
+}
+
+TEST_F(ProjectBinSequenceHistory, LastSequenceAlternatesWithOneReplacement)
+{
+    auto* original = project.timeline();
+    const auto originalId = original->id();
+    ASSERT_TRUE(selectSequence(0));
+    QTest::keyClick(tree, Qt::Key_Backspace);
+    ASSERT_EQ(stack.undoCount(), 1u);
+    ASSERT_EQ(project.sequenceCount(), 1u);
+    auto* replacement = project.timeline();
+    const auto replacementId = replacement->id();
+    EXPECT_NE(originalId, replacementId);
+    for (int pass = 0; pass < 3; ++pass) {
+        ASSERT_TRUE(stack.undo());
+        ASSERT_EQ(project.sequenceCount(), 1u);
+        EXPECT_EQ(project.timeline(), original);
+        EXPECT_EQ(project.timeline()->id(), originalId);
+        ASSERT_TRUE(stack.redo());
+        ASSERT_EQ(project.sequenceCount(), 1u);
+        EXPECT_EQ(project.timeline(), replacement);
+        EXPECT_EQ(project.timeline()->id(), replacementId);
+        EXPECT_EQ(project.openSequenceIndices(), (std::vector<size_t>{0}));
+    }
+}
+
+TEST_F(ProjectBinSequenceHistory, ClipboardFollowsNestedChildOrRejectsItsRemoval)
+{
+    auto* track = project.timeline()->addVideoTrack("Nested");
+    project.addSequence("Sibling");
+    auto* child = project.addSequence("Child");
+    ASSERT_NE(child, nullptr);
+    auto nested = std::make_unique<rt::SequenceClip>();
+    nested->setSequenceIndex(2); // index-only reference like a newly loaded clip
+    nested->setDuration(1000);
+    auto* ref = static_cast<rt::SequenceClip*>(track->addClip(std::move(nested)));
+    ASSERT_NE(ref, nullptr);
+    ASSERT_TRUE(selectSequence(0));
+    ASSERT_TRUE(bin.copySelection());
+
+    ASSERT_TRUE(selectSequence(2));
+    QTest::keyClick(tree, Qt::Key_Delete);
+    ASSERT_EQ(project.sequenceCount(), 3u);
+    EXPECT_EQ(stack.undoCount(), 0u);
+    ASSERT_TRUE(selectSequence(1));
+    QTest::keyClick(tree, Qt::Key_Delete);
+    ASSERT_EQ(project.sequenceCount(), 2u);
+    EXPECT_EQ(ref->sequenceIndex(), 1u);
+    EXPECT_EQ(ref->sequenceId(), child->id());
+    ASSERT_TRUE(bin.pasteClipboard());
+    ASSERT_EQ(project.sequenceCount(), 3u);
+    const auto* pasted = project.sequence(2);
+    ASSERT_GT(pasted->trackCount(), 0u);
+    auto* copy = dynamic_cast<const rt::SequenceClip*>(pasted->track(pasted->trackCount() - 1)->clip(0));
+    ASSERT_NE(copy, nullptr);
+    EXPECT_EQ(copy->sequenceIndex(), 1u);
+    EXPECT_EQ(copy->sequenceId(), child->id());
+
+    ASSERT_TRUE(stack.undo()); // remove pasted parent
+    ASSERT_TRUE(selectSequence(0));
+    QTest::keyClick(tree, Qt::Key_Delete); // remove original parent
+    ASSERT_EQ(project.timeline(), child);
+    ASSERT_TRUE(selectSequence(0));
+    QTest::keyClick(tree, Qt::Key_Delete); // now deleting the child is legal
+    ASSERT_TRUE(bin.duplicateSequence(0));
+    ASSERT_TRUE(stack.undo()); // keep a redo branch for the rejected paste
+    const auto undoCount = stack.undoCount();
+    EXPECT_FALSE(bin.pasteClipboard());
+    EXPECT_EQ(project.sequenceCount(), 1u);
+    EXPECT_EQ(stack.undoCount(), undoCount);
+    EXPECT_TRUE(stack.canRedo());
+}
+
+TEST_F(ProjectBinSequenceHistory, DuplicateShortcutPreservesClipboardAndRenameHistory)
+{
+    auto* original = project.timeline();
+    const auto initial = original->name();
+    ASSERT_TRUE(bin.renameSequence(0, "Edited"));
+    ASSERT_FALSE(bin.renameSequence(0, "  "));
+    ASSERT_TRUE(selectSequence(0));
+    ASSERT_TRUE(bin.copySelection());
+    ASSERT_TRUE(bin.renameSequence(0, "New name"));
+    ASSERT_TRUE(selectSequence(0));
+    QTest::keyClick(tree, Qt::Key_D, Qt::ControlModifier);
+    ASSERT_EQ(project.sequenceCount(), 2u);
+    EXPECT_EQ(project.sequence(1)->name(), "New name Copy");
+    ASSERT_TRUE(bin.pasteClipboard());
+    ASSERT_EQ(project.sequenceCount(), 3u);
+    EXPECT_EQ(project.sequence(2)->name().find("Edited"), 0u);
+    ASSERT_TRUE(stack.jumpToIndex(0));
+    EXPECT_EQ(original->name(), initial);
+    ASSERT_TRUE(stack.jumpToIndex(4));
+    EXPECT_EQ(original->name(), "New name");
+}
+
+TEST_F(ProjectBinSequenceHistory, MultiDeleteIsOneUndoAndRestoresOriginalTabs)
+{
+    auto* first = project.timeline();
+    auto* second = project.addSequence("Second");
+    project.setActiveSequence(1);
+    project.setOpenSequenceIndices({0, 1});
+    ASSERT_TRUE(selectSequence(0));
+    tree->selectAll();
+    ASSERT_EQ(tree->selectedItems().size(), 2);
+    QTest::keyClick(tree, Qt::Key_Delete);
+    ASSERT_EQ(stack.undoCount(), 1u);
+    ASSERT_EQ(project.sequenceCount(), 1u);
+    const auto* replacement = project.timeline();
+    for (int pass = 0; pass < 3; ++pass) {
+        ASSERT_TRUE(stack.undo());
+        ASSERT_EQ(project.sequence(0), first);
+        ASSERT_EQ(project.timeline(), second);
+        EXPECT_EQ(project.openSequenceIndices(), (std::vector<size_t>{0, 1}));
+        ASSERT_TRUE(stack.redo());
+        ASSERT_EQ(project.timeline(), replacement);
+    }
+}
+
+TEST_F(ProjectBinSequenceHistory, StaleHistoryNeverExtractsAPreviousSiblingOrReplacement)
+{
+    project.addSequence("Earlier");
+    auto* target = project.addSequence("Target");
+    auto* sibling = project.addSequence("Sibling");
+    ASSERT_TRUE(selectSequence(2));
+    QTest::keyClick(tree, Qt::Key_Delete);
+    ASSERT_TRUE(stack.undo());
+    ASSERT_EQ(project.sequence(2), target);
+    ASSERT_TRUE(project.removeSequence(1)); // outside the command stack
+    ASSERT_EQ(project.sequence(2), sibling);
+    stack.redo();
+    ASSERT_EQ(project.sequenceCount(), 3u);
+    EXPECT_EQ(project.sequence(1), target);
+    EXPECT_EQ(project.sequence(2), sibling);
+
+    ASSERT_TRUE(project.removeSequence(2));
+    ASSERT_TRUE(project.removeSequence(1));
+    ASSERT_TRUE(selectSequence(0));
+    QTest::keyClick(tree, Qt::Key_Delete);
+    ASSERT_TRUE(project.removeSequence(0));
+    const auto externalId = project.timeline()->id();
+    stack.undo();
+    EXPECT_EQ(project.timeline()->id(), externalId);
+}
+
+TEST_F(ProjectBinSequenceHistory, IconMenuDuplicateAndDeleteSurviveThreeCycles)
+{
+    auto* target = project.addSequence("Cut");
+    bin.refreshSequences();
+    auto invoke = [&](uint64_t id, const QString& text) {
+        const auto& items = bin.grid()->items();
+        for (size_t index = 0; index < items.size(); ++index) {
+            if (items[index].sequenceId != id) continue;
+            bool triggered = false;
+            QTimer pick;
+            pick.setSingleShot(true);
+            QObject::connect(&pick, &QTimer::timeout, [&] {
+                for (auto* widget : QApplication::topLevelWidgets()) {
+                    auto* menu = qobject_cast<QMenu*>(widget);
+                    if (!menu || !menu->isVisible()) continue;
+                    auto actions = menu->actions();
+                    menu->close();
+                    for (auto* action : actions) {
+                        if (action->text() != text) continue;
+                        action->trigger();
+                        triggered = true;
+                        return;
+                    }
+                }
+            });
+            pick.start(0);
+            bin.grid()->itemContextMenu(static_cast<int>(index), QPoint(10, 10));
+            return triggered;
+        }
+        return false;
+    };
+    ASSERT_TRUE(invoke(target->id(), "Duplicate Sequence"));
+    ASSERT_EQ(project.sequenceCount(), 3u);
+    auto* duplicate = project.sequence(2);
+    ASSERT_TRUE(invoke(target->id(), "Delete Sequence"));
+    for (int pass = 0; pass < 3; ++pass) {
+        ASSERT_EQ(project.sequence(1), duplicate);
+        ASSERT_TRUE(stack.undo());
+        ASSERT_EQ(project.sequence(1), target);
+        ASSERT_TRUE(stack.undo());
+        EXPECT_EQ(project.sequenceCount(), 2u);
+        ASSERT_TRUE(stack.redo());
+        ASSERT_EQ(project.sequence(2), duplicate);
+        ASSERT_TRUE(stack.redo());
+    }
+}
+
+TEST_F(ProjectBinSequenceHistory, SameNamedIconsOpenTheirOwnSequences)
+{
+    project.addSequence("Duplicate");
+    auto* target = project.addSequence("Duplicate");
+    bin.refreshSequences();
+    std::vector<size_t> opens;
+    QObject::connect(&bin, &rt::ProjectBin::sequenceOpened, &bin,
+                     [&opens](size_t index) { opens.push_back(index); });
+    const auto& items = bin.grid()->items();
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].sequenceId != target->id()) continue;
+        bin.grid()->itemDoubleClicked(static_cast<int>(i), {});
+        break;
+    }
+    QApplication::processEvents();
+    EXPECT_EQ(opens, (std::vector<size_t>{2}));
+}
+
+TEST_F(ProjectBinSequenceHistory, PendingDoubleClickFollowsIdentityOrDoesNothing)
+{
+    project.addSequence("Middle");
+    auto* last = project.addSequence("Last");
+    std::vector<size_t> opens;
+    QObject::connect(&bin, &rt::ProjectBin::sequenceOpened, &bin,
+                     [&opens](size_t index) { opens.push_back(index); });
+    ASSERT_TRUE(selectSequence(2));
+    tree->itemDoubleClicked(tree->currentItem(), 0);
+    ASSERT_TRUE(selectSequence(1));
+    QTest::keyClick(tree, Qt::Key_Delete);
+    QApplication::processEvents();
+    EXPECT_EQ(opens, (std::vector<size_t>{1}));
+    ASSERT_EQ(project.sequence(1), last);
+    ASSERT_TRUE(selectSequence(0));
+    tree->itemDoubleClicked(tree->currentItem(), 0);
+    QTest::keyClick(tree, Qt::Key_Delete);
+    QApplication::processEvents();
+    EXPECT_EQ(opens, (std::vector<size_t>{1}));
+}
+
+TEST_F(ProjectBinSequenceHistory, NewSequenceFromClipRestoresTabsTemplateAndClipIdentity)
+{
+    auto* active = project.addSequence("Active");
+    project.setActiveSequence(1);
+    project.setOpenSequenceIndices({1});
+    project.defaultSettings().setResolution(1280, 720);
+    project.defaultSettings().setFrameRate(25.0);
+    bin.createSequenceFromMedia("still.png");
+    ASSERT_EQ(project.sequenceCount(), 3u);
+    auto* created = project.sequence(2);
+    ASSERT_NE(created->track(0), nullptr);
+    ASSERT_NE(created->track(0)->clip(0), nullptr);
+    const auto clipId = created->track(0)->clip(0)->id();
+    for (int pass = 0; pass < 3; ++pass) {
+        EXPECT_EQ(project.timeline(), created);
+        EXPECT_EQ(project.openSequenceIndices(), (std::vector<size_t>{1, 2}));
+        EXPECT_EQ(project.defaultSettings().resolution().width, 1920u);
+        ASSERT_TRUE(stack.undo());
+        ASSERT_EQ(project.sequenceCount(), 2u);
+        EXPECT_EQ(project.timeline(), active);
+        EXPECT_EQ(project.openSequenceIndices(), (std::vector<size_t>{1}));
+        EXPECT_EQ(project.defaultSettings().resolution().width, 1280u);
+        EXPECT_DOUBLE_EQ(project.defaultSettings().frameRate(), 25.0);
+        ASSERT_TRUE(stack.redo());
+        ASSERT_EQ(project.sequenceCount(), 3u);
+        ASSERT_EQ(project.sequence(2), created);
+        EXPECT_EQ(created->track(0)->clip(0)->id(), clipId);
+    }
+}
+
+} // namespace
+
 TEST(ProjectBin, FilesOfType)
 {
     rt::ProjectBin bin;
@@ -877,6 +1287,73 @@ TEST(ProjectBin, RelinkUpdatesAllMatchingBinReferencesOnly)
     EXPECT_EQ(std::count(files.begin(), files.end(), oldPath), 0);
     EXPECT_EQ(std::count(files.begin(), files.end(),
                          fs::path("already/online.mov")), 1);
+}
+
+TEST(ProjectBin, ListSearchKeepsRowsAndSelection)
+{
+    rt::ProjectBin bin;
+    bin.addFiles({fs::path("intro_clip.mp4"), fs::path("outro_clip.mp4"), fs::path("photo.png")});
+    auto* tree = bin.findChild<rt::MediaDragTreeWidget*>();
+    ASSERT_TRUE(bin.isListView());
+    ASSERT_NE(tree, nullptr);
+    ASSERT_EQ(tree->topLevelItemCount(), 3);
+    auto* first = tree->topLevelItem(0);
+    auto* other = tree->topLevelItem(1);
+    tree->setCurrentItem(first);
+    first->setSelected(true);
+    bin.searchField()->setText(first->text(0).toUpper());
+    ASSERT_EQ(tree->topLevelItemCount(), 3);
+    EXPECT_FALSE(first->isHidden());
+    EXPECT_TRUE(other->isHidden());
+    bin.searchField()->clear();
+    EXPECT_EQ(first, tree->topLevelItem(0));
+    EXPECT_FALSE(other->isHidden());
+    EXPECT_TRUE(first->isSelected());
+}
+
+TEST(ProjectBin, SearchCannotDeleteHiddenOrDeselectedCurrentItem)
+{
+    rt::Project project;
+    rt::CommandStack stack;
+    rt::ProjectBin bin;
+    bin.setProject(&project);
+    bin.setCommandStack(&stack);
+    bin.addFiles({fs::path("intro.mp4"), fs::path("outro.mp4")});
+    auto* tree = bin.findChild<rt::MediaDragTreeWidget*>();
+    ASSERT_NE(tree, nullptr);
+    auto* intro = tree->findItems("intro.mp4", Qt::MatchExactly).value(0);
+    auto* outro = tree->findItems("outro.mp4", Qt::MatchExactly).value(0);
+    ASSERT_NE(intro, nullptr);
+    ASSERT_NE(outro, nullptr);
+    tree->setCurrentItem(intro);
+    ASSERT_TRUE(intro->isSelected());
+    bin.searchField()->setText("outro");
+    EXPECT_TRUE(intro->isHidden());
+    EXPECT_FALSE(intro->isSelected());
+    EXPECT_NE(tree->currentItem(), intro);
+    EXPECT_FALSE(bin.copySelection());
+    QTest::keyClick(tree, Qt::Key_Delete);
+    ASSERT_EQ(bin.itemCount(), 2);
+    EXPECT_FALSE(stack.canUndo());
+
+    bin.searchField()->clear();
+    tree->setCurrentItem(intro);
+    tree->clearSelection();
+    QTest::keyClick(tree, Qt::Key_Backspace);
+    ASSERT_EQ(bin.itemCount(), 2);
+    EXPECT_FALSE(stack.canUndo());
+
+    tree->setCurrentItem(intro);
+    intro->setSelected(true);
+    outro->setSelected(true);
+    bin.searchField()->setText("outro");
+    EXPECT_FALSE(intro->isSelected());
+    ASSERT_TRUE(outro->isSelected());
+    EXPECT_EQ(tree->currentItem(), outro);
+    QTest::keyClick(tree, Qt::Key_Delete);
+    ASSERT_EQ(bin.itemCount(), 1);
+    EXPECT_EQ(bin.allFiles().front(), fs::path("intro.mp4"));
+    EXPECT_TRUE(stack.canUndo());
 }
 
 TEST(ProjectBin, SearchFieldFiltersGrid)

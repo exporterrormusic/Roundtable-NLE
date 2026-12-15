@@ -134,9 +134,6 @@ public:
     /// Add a pair of scrubby spinboxes (e.g. Position X/Y).
     void addValuePair(ScrubbySpinBox* spinA, ScrubbySpinBox* spinB);
 
-    /// Add any arbitrary widget (e.g. a checkbox or combo).
-    void addCustomWidget(QWidget* widget);
-
     /// Refresh keyframe navigation state for a given playhead time.
     void updateForTime(int64_t time);
 
@@ -715,14 +712,6 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
     // ── Apply helpers ───────────────────────────────────────────────────
-    struct TransformState {
-        float posX, posY, scaleX, scaleY, rotation, opacity;
-        double speed;
-        float pan{0.0f};
-        float volume{1.0f};
-    };
-    TransformState captureTransformState() const;
-    void restoreTransformState(const TransformState& s);
     void applyTransform();
     /// Capture exact track state before the first live write of a spin-box
     /// gesture. Compound properties snapshot every component so Undo cannot
@@ -865,7 +854,6 @@ protected:
     QWidget*        m_cropSection{nullptr};
     QWidget*        m_opacitySection{nullptr};
     QWidget*        m_timeRemapSection{nullptr};
-    QWidget*        m_effectsContainer{nullptr};
 
     // ── Effect header tracking (for selection) ──────────────────────────
     std::vector<QWidget*> m_effectHeaders;  // one per applied effect

@@ -28,6 +28,7 @@
 #include "audiofx/FxChain.h"
 #include "audiofx/ParamProcessor.h"
 #include "timeline/GraphicClip.h"
+#include "timeline/ClipVisibleRange.h"
 #include "timeline/TitleClip.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
@@ -338,6 +339,66 @@ TEST(PropertiesPanel, GraphicTextEditsUndoOneAtATimeAndFontPreviewReverts)
     EXPECT_EQ(layer->fontFamily(), "Arial");
     ASSERT_TRUE(stack.redo());
     EXPECT_EQ(layer->fontFamily(), other.toStdString());
+}
+
+TEST(PropertiesPanel, MultiSelectedTextClipsTakeEveryChangeAsOneStep)
+{
+    rt::Timeline timeline;
+    rt::Track* v1 = timeline.addVideoTrack("V1");
+    ASSERT_NE(v1, nullptr);
+    auto addText = [&](int64_t start, const char* words) {
+        auto owned = std::make_unique<rt::GraphicClip>();
+        owned->setTimelineIn(start);
+        owned->setDuration(48000);
+        auto* layer = owned->addTextLayer(words);
+        layer->setFontSize(40.0f);
+        v1->addClip(std::move(owned));
+        return layer;
+    };
+    rt::TextLayer* first = addText(0, "first");
+    rt::TextLayer* second = addText(96000, "second");
+    ASSERT_TRUE(first && second);
+    std::vector<rt::Clip*> clips{v1->clip(0), v1->clip(1)};
+
+    rt::CommandStack stack;
+    rt::PropertiesPanel panel;
+    panel.setCommandStack(&stack);
+    panel.setTimeline(&timeline);
+    panel.setMultiSelection(clips);
+
+    // The words are per clip; the styling is shared.
+    auto* text = panel.findChild<QLineEdit*>(
+        QStringLiteral("propertiesGraphicTextEdit"));
+    ASSERT_NE(text, nullptr);
+    EXPECT_FALSE(text->isEnabled());
+
+    QCheckBox* allCaps = nullptr;
+    for (auto* check : panel.findChildren<QCheckBox*>())
+        if (check->text() == QStringLiteral("All Caps")) allCaps = check;
+    ASSERT_NE(allCaps, nullptr);
+    allCaps->setChecked(true);
+    EXPECT_TRUE(first->allCaps());
+    EXPECT_TRUE(second->allCaps());
+    ASSERT_EQ(stack.undoCount(), 1u);
+
+    auto* size = panel.findChild<rt::ScrubbySpinBox*>(
+        QStringLiteral("propertiesGraphicFontSizeSpin"));
+    ASSERT_NE(size, nullptr);
+    size->setValue(72.0);
+    emit size->editingFinished();
+    EXPECT_FLOAT_EQ(first->fontSize(), 72.0f);
+    EXPECT_FLOAT_EQ(second->fontSize(), 72.0f);
+    ASSERT_EQ(stack.undoCount(), 2u);
+
+    ASSERT_TRUE(stack.undo());
+    EXPECT_FLOAT_EQ(first->fontSize(), 40.0f);
+    EXPECT_FLOAT_EQ(second->fontSize(), 40.0f);
+    ASSERT_TRUE(stack.undo());
+    EXPECT_FALSE(first->allCaps());
+    EXPECT_FALSE(second->allCaps());
+    ASSERT_TRUE(stack.redo());
+    EXPECT_TRUE(first->allCaps());
+    EXPECT_TRUE(second->allCaps());
 }
 
 TEST(PropertiesPanel, GraphicClipCanAddAndDuplicateIndependentTextObjects)
@@ -2401,6 +2462,53 @@ TEST(EffectControlsPanel, MotionGraphicLayerPositionStaysInProjectPixels)
     emit spins[0]->valueScrubbed(400.0);
     emit spins[0]->valueCommitted(320.0, 400.0);
     EXPECT_FLOAT_EQ(layer->transform().posX.defaultValue(), 400.0f);
+}
+
+TEST(EffectControlsPanel, KeyframeAreaReachesIntoCrossDissolveHandles)
+{
+    using Range = std::pair<int64_t, int64_t>;
+    rt::Timeline timeline;
+    rt::Track* v1 = timeline.addVideoTrack("V1");
+    ASSERT_NE(v1, nullptr);
+    auto addVideo = [&](int64_t start) {
+        auto owned = std::make_unique<rt::VideoClip>();
+        owned->setTimelineIn(start);
+        owned->setDuration(96000);
+        return v1->addClip(std::move(owned));
+    };
+    rt::Clip* outgoing = addVideo(0);
+    rt::Clip* incoming = addVideo(96000);
+    ASSERT_TRUE(outgoing && incoming);
+
+    rt::EffectControlsPanel panel;
+    panel.setTimeline(&timeline);
+    panel.setClip(outgoing, v1);
+    auto* area = panel.findChild<rt::KeyframeTimeline*>();
+    ASSERT_NE(area, nullptr);
+    EXPECT_EQ(area->clipRange(), Range(0, 96000));
+
+    // Add a one-second cross-dissolve AFTER the clip is shown: the outgoing
+    // clip is now seen until half a second past its cut, so its keyframe
+    // area reaches there (and the incoming one starts half a second early).
+    rt::Transition dissolve;
+    dissolve.duration = 48000;
+    dissolve.leftClipId = outgoing->id();
+    dissolve.rightClipId = incoming->id();
+    dissolve.editPointTick = 96000;
+    v1->addTransition(dissolve);
+    EXPECT_EQ(area->clipRange(), Range(0, 120000));
+    EXPECT_EQ(rt::clipVisibleLocalRange(v1, *incoming),
+              Range(-24000, 96000));
+
+    // A key set with the playhead inside the dissolve, past the cut, lands
+    // there instead of being pinned to the clip's last tick.
+    timeline.setPlayheadPosition(110000);
+    auto* positionRow = findEffectPropertyRow(panel, QStringLiteral("Position"));
+    auto* diamond = findKeyframeDiamond(positionRow);
+    ASSERT_NE(diamond, nullptr);
+    diamond->click();
+    ASSERT_EQ(outgoing->positionX().keyframeCount(), 1u);
+    EXPECT_EQ(outgoing->positionX().keyframe(0).time, 110000);
 }
 
 TEST(EffectControlsPanel, PositionDiamondUsesLivePlayheadInsteadOfPaintedTime)

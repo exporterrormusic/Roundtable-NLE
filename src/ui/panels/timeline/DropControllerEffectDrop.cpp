@@ -56,7 +56,6 @@
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Transition.h"
-#include "timeline/VideoClip.h"
 
 #include "effects/ChromaKey.h"
 #include "audiofx/AudioPresets.h"
@@ -352,21 +351,10 @@ void DropController::wireEffectDropSignals()
             auto* track = m_ws->timeline()->track(trackIdx);
             if (!track) return;
 
-            // Find clip indices
-            size_t clipIdxA = SIZE_MAX;
-            size_t clipIdxB = SIZE_MAX;
-            for (size_t ci = 0; ci < track->clipCount(); ++ci) {
-                const Clip* c = track->clip(ci);
-                if (!c) continue;
-                if (c->id() == leftClipId)  clipIdxA = ci;
-                if (c->id() == rightClipId) clipIdxB = ci;
-            }
-            // Need at least one valid clip
-            if (clipIdxA == SIZE_MAX && clipIdxB == SIZE_MAX) return;
-
-            // Use whichever index is valid as both params if one is missing
-            if (clipIdxA == SIZE_MAX) clipIdxA = clipIdxB;
-            if (clipIdxB == SIZE_MAX) clipIdxB = clipIdxA;
+            // Need at least one of the two clips on this track.
+            if (track->findClipIndexById(leftClipId) >= track->clipCount()
+                && track->findClipIndexById(rightClipId) >= track->clipCount())
+                return;
 
             Transition trans;
             trans.type = static_cast<TransitionType>(transitionType);
@@ -382,7 +370,7 @@ void DropController::wireEffectDropSignals()
 
             if (m_ws->commandStack()) {
                 m_ws->commandStack()->execute(
-                    std::make_unique<AddTransitionCommand>(track, clipIdxA, clipIdxB, trans));
+                    std::make_unique<AddTransitionCommand>(track, trans));
             } else {
                 track->addTransition(trans);
             }

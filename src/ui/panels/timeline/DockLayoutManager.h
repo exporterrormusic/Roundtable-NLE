@@ -70,9 +70,6 @@ public:
     /// stale saved data.
     void clearPendingState();
 
-    /// Names of docks the user intentionally closed.
-    [[nodiscard]] const QSet<QString>& closedDockNames() const noexcept { return m_closedDockNames; }
-
 private:
     bool eventFilter(QObject* watched, QEvent* event) override;
 

@@ -5,8 +5,9 @@
  * from transform parameters. Used by both Viewport (software QPainter)
  * and TransformOverlayWidget (transparent overlay window).
  *
- * The core algorithm mirrors blitLayerWithTransform's coordinate math
- * so the overlay box matches exactly where the clip is rendered.
+ * The core algorithm mirrors the compositor's layer transform
+ * (Compositor::buildViewportTransform) so the overlay box matches exactly
+ * where the clip is rendered.
  */
 
 #pragma once
@@ -97,7 +98,7 @@ using FrameToWidgetFn = std::function<QPointF(float x, float y)>;
 /// @param toWidget  Callback that maps canvas-space (x,y) to widget-space.
 /// @param corners   Output array of 4 QPointF: TL, TR, BR, BL.
 ///
-/// The algorithm mirrors the compositor's blitLayerWithTransform math:
+/// The algorithm mirrors the compositor's layer transform math:
 ///   - Scale positions from reference (1920×1080) to output resolution
 ///   - Apply contain/cover fit scaling based on src dimensions
 ///   - Apply per-axis scale and rotation around center

@@ -213,9 +213,6 @@ public:
     /// Get current playback position in sample frames.
     [[nodiscard]] int64_t currentFrame() const noexcept;
 
-    /// Get current playback position in seconds.
-    [[nodiscard]] double currentTimeSeconds() const noexcept;
-
     // ── Mixer sources ───────────────────────────────────────────────────
 
     /// Prepare and publish the active audio sources as one immutable mixer snapshot.

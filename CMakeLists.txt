@@ -45,8 +45,8 @@ endif()
 
 # ─── Unity (jumbo) build support ────────────────────────────────────────────
 # Groups multiple .cpp files into single TUs to reduce header re-parsing.
-# Enable with -DCMAKE_UNITY_BUILD=ON for faster full rebuilds.
-# Default OFF — incremental builds are faster without it.
+# On by default (faster full rebuilds); configure with -DCMAKE_UNITY_BUILD=OFF
+# for faster incremental builds.
 option(CMAKE_UNITY_BUILD "Enable unity (jumbo) build" ON)
 if(CMAKE_UNITY_BUILD)
     set(CMAKE_UNITY_BUILD_BATCH_SIZE 8)
@@ -369,6 +369,8 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/assets/ DESTINATION assets
     PATTERN "temp" EXCLUDE
 )
 
-if(ROUNDTABLE_PORTABLE_EDITOR AND ROUNDTABLE_BUILD_TESTS AND WIN32 AND TARGET roundtable)
-    include("${CMAKE_CURRENT_SOURCE_DIR}/ROUNDTABLE_2/editor/CMakeLists.txt")
+# PortAudio's legacy CMake policy leaves RuntimeLibrary empty, which makes
+# cl.exe pick the static CRT (LNK4098 at link). Match Qt and the rest of the app.
+if(MSVC AND TARGET portaudio_static)
+    target_compile_options(portaudio_static PRIVATE "/MD$<$<CONFIG:Debug>:d>")
 endif()

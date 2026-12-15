@@ -134,7 +134,6 @@ void ProjectPanel::resizeEvent(QResizeEvent* event)
         return;
     }
     s_inResize = true;
-    applyResponsiveLayout();
     applyNewPanelResponsiveLayout();
     QWidget::resizeEvent(event);
     s_inResize = false;

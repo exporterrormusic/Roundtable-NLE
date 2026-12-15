@@ -129,19 +129,6 @@ VkShaderModule PipelineManager::loadShader(const std::filesystem::path& spirvPat
     return shaderModule;
 }
 
-// ── destroyShader ───────────────────────────────────────────────────────────
-
-void PipelineManager::destroyShader(VkShaderModule shader)
-{
-    if (shader != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
-    {
-        vkDestroyShaderModule(m_device, shader, nullptr);
-        auto it = std::find(m_shaders.begin(), m_shaders.end(), shader);
-        if (it != m_shaders.end())
-            m_shaders.erase(it);
-    }
-}
-
 // ── createLayout ────────────────────────────────────────────────────────────
 
 VkPipelineLayout PipelineManager::createLayout(
@@ -165,19 +152,6 @@ VkPipelineLayout PipelineManager::createLayout(
 
     m_layouts.push_back(layout);
     return layout;
-}
-
-// ── destroyLayout ───────────────────────────────────────────────────────────
-
-void PipelineManager::destroyLayout(VkPipelineLayout layout)
-{
-    if (layout != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
-    {
-        vkDestroyPipelineLayout(m_device, layout, nullptr);
-        auto it = std::find(m_layouts.begin(), m_layouts.end(), layout);
-        if (it != m_layouts.end())
-            m_layouts.erase(it);
-    }
 }
 
 // ── createGraphicsPipeline ──────────────────────────────────────────────────
@@ -335,19 +309,6 @@ VkPipeline PipelineManager::createComputePipeline(const ComputePipelineConfig& c
 
     m_pipelines.push_back(pipeline);
     return pipeline;
-}
-
-// ── destroyPipeline ─────────────────────────────────────────────────────────
-
-void PipelineManager::destroyPipeline(VkPipeline pipeline)
-{
-    if (pipeline != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
-    {
-        vkDestroyPipeline(m_device, pipeline, nullptr);
-        auto it = std::find(m_pipelines.begin(), m_pipelines.end(), pipeline);
-        if (it != m_pipelines.end())
-            m_pipelines.erase(it);
-    }
 }
 
 // ── savePipelineCache ───────────────────────────────────────────────────────

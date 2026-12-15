@@ -182,8 +182,6 @@ public:
 
     [[nodiscard]] int droppedFrames() const noexcept
     { return m_droppedFrames.load(std::memory_order_relaxed); }
-    void resetDroppedFrames() noexcept
-    { m_droppedFrames.store(0, std::memory_order_relaxed); }
 
 private:
     void clockLoop();

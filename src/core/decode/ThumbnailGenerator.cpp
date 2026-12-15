@@ -240,19 +240,6 @@ void ThumbnailGenerator::evictPath(const std::filesystem::path& filePath)
     }
 }
 
-void ThumbnailGenerator::clearAllCaches()
-{
-    clearCache();
-
-    // Also clear disk cache
-    if (!m_cacheDir.empty())
-    {
-        std::error_code ec;
-        std::filesystem::remove_all(m_cacheDir, ec);
-        std::filesystem::create_directories(m_cacheDir, ec);
-    }
-}
-
 size_t ThumbnailGenerator::cacheCount() const
 {
     std::lock_guard lock(m_cacheMutex);

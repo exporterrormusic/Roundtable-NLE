@@ -22,7 +22,6 @@ InterpretFootageDialog::InterpretFootageDialog(const FootageInterpretation& curr
                                                 bool isVFR,
                                                 QWidget* parent)
     : QDialog(parent)
-    , m_nativeFps(nativeFps)
 {
     setWindowTitle(tr("Interpret Footage"));
     setMinimumWidth(380);

@@ -103,7 +103,6 @@ void TimelineTrackWidget::setTrack(const Track* track, size_t trackIndex)
 
 void TimelineTrackWidget::setSelectedClips(const std::vector<size_t>& indices)
 {
-    m_selectedClips = indices;
     m_selectedSet.clear();
     m_selectedSet.insert(indices.begin(), indices.end());
     update();
@@ -149,7 +148,6 @@ void TimelineTrackWidget::clearMediaDragPreview()
 
 void TimelineTrackWidget::setDraggedClips(const std::vector<size_t>& indices)
 {
-    m_draggedClips = indices;
     m_draggedSet.clear();
     m_draggedSet.insert(indices.begin(), indices.end());
     update();
@@ -1296,13 +1294,6 @@ void TimelineTrackWidget::setInOutPoints(int64_t inPoint, int64_t outPoint)
         m_outPoint = outPoint;
         update();
     }
-}
-
-void TimelineTrackWidget::setEffectHighlightClipId(uint64_t clipId)
-{
-    std::unordered_set<uint64_t> ids;
-    if (clipId != 0) ids.insert(clipId);
-    setEffectHighlightClipIds(std::move(ids));
 }
 
 void TimelineTrackWidget::setEffectHighlightClipIds(

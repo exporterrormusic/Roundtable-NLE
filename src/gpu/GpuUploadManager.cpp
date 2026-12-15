@@ -93,7 +93,7 @@ void GpuUploadManager::beginFrame(VkCommandBuffer cmd, int submissionSlot)
     }
 
     if (!m_activeRing->isInitialized())
-        m_activeRing->init(m_ctx.allocator().handle(), kStagingRingCapacity);
+        m_activeRing->init(m_ctx.allocator().handle(), StagingRing::kUploadCapacity);
     if (m_activeRing->isInitialized())
         m_activeRing->reset();
 }
@@ -438,7 +438,6 @@ bool GpuUploadManager::uploadMask(
     }
 
     const VkDeviceSize maskDataSize = static_cast<VkDeviceSize>(maskPixels.size());
-    bool maskUsedRing = false;
 
     if (maskTex.width() != maskW || maskTex.height() != maskH ||
         maskTex.image() == VK_NULL_HANDLE)
@@ -459,7 +458,6 @@ bool GpuUploadManager::uploadMask(
             spdlog::warn("[UPLOAD] mask texture create failed for {}x{}", maskW, maskH);
             return false;
         }
-        maskUsedRing = true;
     } else {
         if (!updateViaRingOrBatched(maskTex,
                 maskPixels.data(), maskDataSize))
@@ -467,7 +465,6 @@ bool GpuUploadManager::uploadMask(
             spdlog::warn("[UPLOAD] mask texture update failed for {}x{}", maskW, maskH);
             return false;
         }
-        maskUsedRing = true;
     }
 
     outMaskDesc = maskTex.descriptorInfo();

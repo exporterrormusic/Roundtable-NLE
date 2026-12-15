@@ -34,63 +34,6 @@ MediaFileEncoderBase::~MediaFileEncoderBase()
     releaseAll();
 }
 
-bool MediaFileEncoderBase::probeNvencH264(const char* logTag)
-{
-    const AVCodec* codec = avcodec_find_encoder_by_name("h264_nvenc");
-    if (!codec) {
-        spdlog::debug("{}: h264_nvenc codec not found", logTag);
-        return false;
-    }
-
-    // Attempt to init a CUDA hw device — fails if no NVIDIA GPU.
-    AVBufferRef* hwCtx = nullptr;
-    int ret = av_hwdevice_ctx_create(&hwCtx, AV_HWDEVICE_TYPE_CUDA,
-                                     nullptr, nullptr, 0);
-    if (ret < 0) {
-        spdlog::debug("{}: CUDA device init failed (no NVIDIA GPU?)", logTag);
-        return false;
-    }
-
-    // Open a tiny test encoder context to confirm NVENC actually works.
-    AVCodecContext* testCtx = avcodec_alloc_context3(codec);
-    if (!testCtx) {
-        av_buffer_unref(&hwCtx);
-        return false;
-    }
-
-    testCtx->width  = 64;
-    testCtx->height = 64;
-    testCtx->time_base = {1, 30};
-    testCtx->pix_fmt   = AV_PIX_FMT_CUDA;
-    testCtx->hw_device_ctx = av_buffer_ref(hwCtx);
-
-    AVBufferRef* hwFramesRef = av_hwframe_ctx_alloc(hwCtx);
-    if (hwFramesRef) {
-        auto* framesCtx = reinterpret_cast<AVHWFramesContext*>(hwFramesRef->data);
-        framesCtx->format    = AV_PIX_FMT_CUDA;
-        framesCtx->sw_format = AV_PIX_FMT_YUV420P;
-        framesCtx->width     = 64;
-        framesCtx->height    = 64;
-        framesCtx->initial_pool_size = 4;
-        av_hwframe_ctx_init(hwFramesRef);
-        testCtx->hw_frames_ctx = av_buffer_ref(hwFramesRef);
-        av_buffer_unref(&hwFramesRef);
-    }
-
-    ret = avcodec_open2(testCtx, codec, nullptr);
-    const bool available = (ret >= 0);
-
-    avcodec_free_context(&testCtx);
-    av_buffer_unref(&hwCtx);
-
-    if (available)
-        spdlog::info("{}: NVENC H.264 is AVAILABLE", logTag);
-    else
-        spdlog::info("{}: NVENC not available — using CPU fallback", logTag);
-
-    return available;
-}
-
 bool MediaFileEncoderBase::createOutputContainer(const std::filesystem::path& path,
                                                  const char* formatName)
 {
@@ -341,7 +284,7 @@ bool MediaFileEncoderBase::sendFrameWithCudaUpload()
 
     hwFrame->pts       = m_frame->pts;
     hwFrame->pict_type = AV_PICTURE_TYPE_I;
-    hwFrame->key_frame = 1;
+    hwFrame->flags    |= AV_FRAME_FLAG_KEY;
 
     ret = avcodec_send_frame(m_codecCtx, hwFrame);
     av_frame_free(&hwFrame);

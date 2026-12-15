@@ -272,12 +272,6 @@ public:
     /// Composite using an internal one-shot command buffer (synchronous).
     bool compositeSync() override;
 
-    /// Enable high-quality (Catmull-Rom bicubic) layer sampling.  Off by
-    /// default (bilinear) for fast real-time preview; the export renderer
-    /// turns it on so downscaled high-res sources (e.g. ProRes characters)
-    /// stay sharp.  See composite.comp.
-    void setHighQualitySampling(bool hq) noexcept { m_hqSampling = hq; }
-
     /// Alpha export (Phase 4.2): when true the composite output keeps its
     /// STRAIGHT-alpha result (transparent background) instead of flattening
     /// over black, so ProRes 4444 / PNG export gets a real alpha channel.
@@ -370,8 +364,7 @@ public:
                                           float rotationDeg = 0.0f);
 
     /// Build a transform that maps output UV → layer UV using "cover" fit
-    /// semantics (preserves source aspect ratio, may crop edges).  This
-    /// matches the CPU blitLayerWithTransform behaviour.
+    /// semantics (preserves source aspect ratio, may crop edges).
     /// @param srcW, srcH      Source texture pixel dimensions
     /// @param outW, outH      Output/viewport pixel dimensions
     /// @param posXPx, posYPx  Pixel offset from centre (at output resolution)
@@ -481,7 +474,6 @@ private:
     // Layer state
     std::vector<CompositorLayer> m_layers;
     uint32_t                     m_layerCount{0};
-    std::atomic<bool>            m_layersDirty{true};
 
     // Stats
     CompositorStats m_stats;

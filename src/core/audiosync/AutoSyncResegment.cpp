@@ -298,12 +298,9 @@ void resegmentByScript(const SyncSource& source, std::vector<SyncClip>& clips)
 
                     // Find best matching script line for each half
                     float bestH1 = 0.0f, bestH2 = 0.0f;
-                    size_t bestL1 = SIZE_MAX, bestL2 = SIZE_MAX;
-                    for (size_t li = 0; li < normLines.size(); ++li) {
-                        float s1 = ScriptMatcher::sequenceRatio(half1, normLines[li]);
-                        float s2 = ScriptMatcher::sequenceRatio(half2, normLines[li]);
-                        if (s1 > bestH1) { bestH1 = s1; bestL1 = li; }
-                        if (s2 > bestH2) { bestH2 = s2; bestL2 = li; }
+                    for (const auto& line : normLines) {
+                        bestH1 = std::max(bestH1, ScriptMatcher::sequenceRatio(half1, line));
+                        bestH2 = std::max(bestH2, ScriptMatcher::sequenceRatio(half2, line));
                     }
 
                     // At least the better half must match well (> 0.50)

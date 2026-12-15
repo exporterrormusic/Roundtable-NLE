@@ -1,0 +1,34 @@
+{
+  "name": "ONLY ONE (Default)",
+  "show": "CHRISTMAS 2026",
+  "cameraZoom": 1.000000,
+  "cameraX": 0.000000,
+  "cameraY": 0.000000,
+  "backgrounds": [
+  ],
+  "characters": [
+    {
+      "characterName": "Rapi (c992)",
+      "outfit": "default",
+      "stance": "default",
+      "animation": "idle",
+      "isTalking": true,
+      "posX": 0.500000,
+      "posY": 0.750000,
+      "scale": 1.000000,
+      "rotation": 0.000000,
+      "flipX": false,
+      "flipY": false,
+      "opacity": 1.000000,
+      "cropLeft": 0.000000,
+      "cropRight": 0.000000,
+      "cropTop": 0.000000,
+      "cropBottom": 0.000000,
+      "blur": 0.000000,
+      "visible": true
+    }
+  ],
+  "layerOrder": [
+    {"type": "ch", "index": 0}
+  ]
+}

@@ -50,7 +50,6 @@ public:
 
     /// Show/hide trim in/out handles and dimmed regions.
     void setTrimHandlesVisible(bool v) { m_trimHandlesVisible = v; update(); }
-    [[nodiscard]] bool trimHandlesVisible() const noexcept { return m_trimHandlesVisible; }
 
     /// Set playhead position (seconds, absolute time).
     void setPlayhead(double timeSec);

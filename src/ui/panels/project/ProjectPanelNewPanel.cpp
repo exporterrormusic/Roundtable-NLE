@@ -22,11 +22,6 @@
 
 namespace rt {
 
-// Forward declarations from ProjectPanelHelpers.cpp
-uint32_t customResWidthExternal(const ProjectPanel* panel);
-uint32_t customResHeightExternal(const ProjectPanel* panel);
-double customFpsExternal(const ProjectPanel* panel);
-
 // =============================================================================
 // Resolution grid builder
 // =============================================================================

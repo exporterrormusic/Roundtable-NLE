@@ -453,9 +453,6 @@ void TimelinePanel::sequenceDrop(QDropEvent* event, const GhostDropState& ghost)
 void TimelinePanel::mediaDrop(QDropEvent* event, const GhostDropState& ghost)
 {
     QPointF pos = event->position();
-    double px = pos.x() - headerWidth();
-    int64_t tick = m_layoutEngine.pixelXToTime(px);
-    if (tick < 0) tick = 0;
     size_t trackIdx = hitTestTrack(pos.y());
 
     // Parse all media handles (comma-separated for multi-item drag)
@@ -594,7 +591,7 @@ void TimelinePanel::mediaDrop(QDropEvent* event, const GhostDropState& ghost)
 
     // The whole group lands where the ghost showed it (one head/tail snap
     // for the group, like the ghost) — never re-snapped clip by clip.
-    tick = resolveMediaDropTick(pos, groupDur);
+    const int64_t tick = resolveMediaDropTick(pos, groupDur);
 
     // Emit mediaDropped for each handle, placing clips sequentially.
     // Wrap in a macro so Ctrl+Z undoes the whole multi-drop as one action.
@@ -748,31 +745,26 @@ void TimelinePanel::treeWidgetDrop(QDropEvent* event, const GhostDropState& ghos
     auto selected = srcTree->selectedItems();
     if (selected.isEmpty()) { event->ignore(); return; }
 
-    // Map drop position to timeline tick and track
+    // Map drop position to track
     QPointF pos = event->position();
-    double px = pos.x() - headerWidth();
-    int64_t tick = m_layoutEngine.pixelXToTime(px);
-    if (tick < 0) tick = 0;
     size_t trackIdx = hitTestTrack(pos.y());
     bool aboveTopVideo = false;
     bool belowBottomAudio = false;
     computeGhostDropZones(pos, aboveTopVideo, belowBottomAudio);
 
     // Land where the ghost showed it (head/tail snap of the whole group).
-    {
-        int64_t groupDur = 0;
-        for (auto* item : selected) {
-            if (item->data(0, Qt::UserRole + 2).toBool()) continue;   // bin
-            if (item->data(0, Qt::UserRole + 3).toBool()) {           // sequence
-                groupDur += stillDropDuration();
-                continue;
-            }
-            groupDur += mediaDropDuration(
-                item->data(0, Qt::UserRole + 1).toULongLong(),
-                item->data(0, Qt::UserRole).toString());
+    int64_t groupDur = 0;
+    for (auto* item : selected) {
+        if (item->data(0, Qt::UserRole + 2).toBool()) continue;   // bin
+        if (item->data(0, Qt::UserRole + 3).toBool()) {           // sequence
+            groupDur += stillDropDuration();
+            continue;
         }
-        tick = resolveMediaDropTick(pos, groupDur);
+        groupDur += mediaDropDuration(
+            item->data(0, Qt::UserRole + 1).toULongLong(),
+            item->data(0, Qt::UserRole).toString());
     }
+    const int64_t tick = resolveMediaDropTick(pos, groupDur);
 
     // Wrap in a macro so Ctrl+Z undoes the whole multi-drop as one action.
     if (m_commandStack && selected.size() > 1)

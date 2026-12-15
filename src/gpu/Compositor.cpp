@@ -17,11 +17,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
 #include <cmath>
-
-
-namespace fs = std::filesystem;
 
 namespace rt {
 
@@ -32,7 +28,6 @@ void Compositor::setLayers(const std::vector<CompositorLayer>& layers)
     m_layerCount = static_cast<uint32_t>(std::min(layers.size(),
                                                    static_cast<size_t>(kMaxCompositorLayers)));
     m_layers.assign(layers.begin(), layers.begin() + m_layerCount);
-    m_layersDirty = true;
 }
 
 // ── setPairs ────────────────────────────────────────────────────────────────
@@ -71,7 +66,6 @@ void Compositor::setPairs(const std::vector<ABPair>& pairs)
     }
 
     m_layerCount = static_cast<uint32_t>(m_layers.size());
-    m_layersDirty = true;
 }
 
 // ── clearLayers ─────────────────────────────────────────────────────────────
@@ -80,7 +74,6 @@ void Compositor::clearLayers()
 {
     m_layers.clear();
     m_layerCount  = 0;
-    m_layersDirty = true;
 }
 
 // ── updateSSBO ──────────────────────────────────────────────────────────────
@@ -255,7 +248,6 @@ bool Compositor::composite(VkCommandBuffer cmd)
     // may not have been used since the last setLayers()/setPairs() call.
     // This also keeps repeated composites through the public API correct.
     updateSSBO();
-    m_layersDirty = false;
 
     // Binding 0 and the SSBO binding both follow the selected ring slot, so
     // update only that slot's descriptor set.  Older in-flight sets remain
@@ -374,7 +366,6 @@ bool Compositor::resize(uint32_t width, uint32_t height)
         return false;
 
     // Re-update descriptor set with new output image
-    m_layersDirty = true;
 
     return true;
 }

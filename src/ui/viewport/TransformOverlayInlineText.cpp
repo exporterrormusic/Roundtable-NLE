@@ -686,10 +686,7 @@ void TransformOverlayWidget::beginInlineTextEdit(const QString& initial,
     m_inlineEditAnchorLeftX   = globalLeft.x();
     m_inlineEditAnchorRightX  = globalRight.x();
     m_inlineEditAnchorCenterX = globalCenter.x();
-    m_inlineEditAnchorCenterY = globalCenter.y();
     m_inlineEditAnchorTopY    = screenRect.top();
-    m_inlineEditCenter = screenRect.center();          // legacy field
-    m_inlineEditHeight = screenRect.height();
 
     m_inlineTextEdit->setGeometry(screenRect);
     m_initializingInlineText = true;

@@ -116,19 +116,6 @@ void AudioSync::runAutoSyncImpl()
 }
 
 
-// ─── Export to Timeline (ported from Python _export_timeline) ────────────────
-
-void AudioSync::createClipsFromTranscription()
-{
-    // Legacy single-file version — delegates to multi-file
-    createClipsFromAllTranscriptions();
-}
-
-void AudioSync::createClipsFromAllTranscriptions()
-{
-    editSession().clips = audiosync::clipsFromTranscriptions(syncSource());
-}
-
 audiosync::SyncSource AudioSync::syncSource() const
 {
     return syncSourceOf(session());

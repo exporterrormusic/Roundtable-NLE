@@ -36,39 +36,6 @@ extern "C" {
 
 namespace rt {
 
-namespace {
-
-constexpr int64_t kInteractivePlaybackDeferMs = 2500;
-
-int64_t steadyClockMillis()
-{
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-void extendInteractivePlaybackWindow(std::atomic<int64_t>& untilMs)
-{
-    const int64_t candidate = steadyClockMillis() + kInteractivePlaybackDeferMs;
-    int64_t current = untilMs.load(std::memory_order_relaxed);
-    while (current < candidate &&
-           !untilMs.compare_exchange_weak(current, candidate,
-                                          std::memory_order_release,
-                                          std::memory_order_relaxed)) {
-    }
-}
-
-} // namespace
-
-// ─── Packed-alpha unpack helper ─────────────────────────────────────────────
-
-/// Unpack a packed-alpha frame in-place.  Packed layout: top half = RGB
-/// (A=255), bottom half = alpha as greyscale.  After unpack, the frame
-/// Check if a codec name corresponds to ProRes.
-static bool isProResCodec(const std::string& codecName)
-{
-    return codecName.find("prores") != std::string::npos;
-}
-
 // ─── Construction ───────────────────────────────────────────────────────────
 
 MediaPool::MediaPool(std::shared_ptr<FrameCache> cache)
@@ -77,7 +44,6 @@ MediaPool::MediaPool(std::shared_ptr<FrameCache> cache)
 {
     // Configure the scheduler lookahead to match the existing prefetch window.
     m_scheduler.setMaxLookahead(perfProfile().prefetchAheadFrames);
-    m_scheduler.setMaxWorkers(perfProfile().prefetchThreadCount);
 
     // Try to allocate the GPU-resident texture pool here. In the typical App
     // startup MediaPool is constructed BEFORE

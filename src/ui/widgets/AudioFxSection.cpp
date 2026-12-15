@@ -124,11 +124,6 @@ AudioFxSection::AudioFxSection(QWidget* parent)
 
 AudioFxSection::~AudioFxSection() = default;
 
-void AudioFxSection::setTitleVisible(bool visible)
-{
-    if (m_titleLabel) m_titleLabel->setVisible(visible);
-}
-
 void AudioFxSection::showOnly(int index)
 {
     m_onlyIndex = index;

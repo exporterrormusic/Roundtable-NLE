@@ -56,12 +56,6 @@ void DockTitleBar::buildUI()
     setFixedHeight(WorkspaceTheme::headerHeight(WorkspaceTheme::enabled(this)));
 }
 
-void DockTitleBar::updateTitleLayout()
-{
-    if (!m_titleLabel) return;
-    // No-op: title alignment is set in buildUI/setTitle.
-}
-
 void DockTitleBar::resizeEvent(QResizeEvent* event)
 {
     static thread_local bool s_inResize = false;
@@ -199,7 +193,7 @@ void DockTitleBar::paintEvent(QPaintEvent* event)
         const int tabWidth = m_isAudioMeters ? width()
             : qMin(width(), m_titleLabel->sizeHint().width() + 20);
         const bool fits = width() >= tabWidth + 12;
-        if (fits && m_dock->features().testFlag(QDockWidget::DockWidgetMovable)) {
+        if (fits && m_dock && m_dock->features().testFlag(QDockWidget::DockWidgetMovable)) {
             for (int row = -1; row <= 1; ++row)
                 p.fillRect(tabWidth - 1, height() / 2 + row * 3, 8, 1, tc.textSecondary);
         }

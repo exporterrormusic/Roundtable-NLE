@@ -102,6 +102,8 @@ TEST(SampleBuffer, MapsSamplesAfterAHeader)
     EXPECT_TRUE(SampleBuffer::mapFile(path, 40, values.size() + 1).empty());
     EXPECT_TRUE(SampleBuffer::mapFile(dir.path() / "missing.pcm", 0, 1).empty());
     EXPECT_TRUE(SampleBuffer::mapFile(path, 40, 0).empty());
+    EXPECT_TRUE(SampleBuffer::mapFile(path, 40, UINT64_MAX / 4).empty());
+    EXPECT_TRUE(SampleBuffer::mapFile(path, UINT64_MAX - 3, 1).empty());
 }
 
 TEST(SampleBuffer, MappedFileCanBeDeletedWhileMapped)

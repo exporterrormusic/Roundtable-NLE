@@ -14,29 +14,6 @@
 #include <chrono>
 #include <spdlog/spdlog.h>
 
-namespace {
-
-constexpr int64_t kInteractivePlaybackDeferMs = 2500;
-
-int64_t steadyClockMillis()
-{
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-void extendInteractivePlaybackWindow(std::atomic<int64_t>& untilMs)
-{
-    const int64_t candidate = steadyClockMillis() + kInteractivePlaybackDeferMs;
-    int64_t current = untilMs.load(std::memory_order_relaxed);
-    while (current < candidate &&
-           !untilMs.compare_exchange_weak(current, candidate,
-                                          std::memory_order_release,
-                                          std::memory_order_relaxed)) {
-    }
-}
-
-} // namespace
-
 #include "GpuContext.h"
 #include "Nv12Converter.h"
 #include "cuda/CudaVulkanInterop.h"
@@ -401,7 +378,7 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
         // inline decode which blocks for 30-300ms and causes visible judder.
         m_perf.totalMisses.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> s_firstAccessLog{0};
-        if (++s_firstAccessLog <= 20 || s_firstAccessLog % 60 == 0) {
+        if (const int n = ++s_firstAccessLog; n <= 20 || n % 60 == 0) {
             spdlog::info("[PERF] getFrame: first access for handle={} frame={} "
                          "-> non-blocking miss (prefetch will fill)", handle, frameNumber);
         }

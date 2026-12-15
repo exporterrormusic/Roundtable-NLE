@@ -103,35 +103,11 @@ public:
         return m_type == ClipType::Spine || m_type == ClipType::PngPuppet;
     }
 
-    /// Program-monitor transform overlay (move/scale/rotate the clip on
-    /// the canvas).  Everything visual except Adjustment (no bounds of
-    /// its own).
-    [[nodiscard]] virtual bool supportsClipTransform() const noexcept {
-        return m_type != ClipType::Audio && m_type != ClipType::Adjustment;
-    }
-
     /// Crop L/R/T/B UI.  Spine + Video only (matches the existing
     /// EffectControls gate; Image deliberately excluded — its crop
     /// fields are not surfaced there today).
     [[nodiscard]] virtual bool supportsCrop() const noexcept {
         return m_type == ClipType::Spine || m_type == ClipType::Video;
-    }
-
-    /// Per-layer transforms (Essential Graphics layer list).
-    [[nodiscard]] virtual bool supportsLayerTransform() const noexcept {
-        return m_type == ClipType::Graphic;
-    }
-
-    /// In-place text editing in the Program Monitor (double-click).
-    [[nodiscard]] virtual bool supportsTextEdit() const noexcept {
-        return m_type == ClipType::Caption || m_type == ClipType::Title
-            || m_type == ClipType::Graphic;
-    }
-
-    /// References an external media file (mediaPath() on the subclass).
-    [[nodiscard]] virtual bool hasMediaPath() const noexcept {
-        return m_type == ClipType::Video || m_type == ClipType::Audio
-            || m_type == ClipType::Image;
     }
 
     // ── Crop accessors (percent cropped per edge) ───────────────────────
@@ -197,7 +173,6 @@ public:
 
     /// Render status: 0=yellow (needs render), 1=green (rendered), 2=red (error).
     [[nodiscard]] uint8_t renderStatus() const noexcept { return m_renderStatus; }
-    void setRenderStatus(uint8_t s) noexcept { m_renderStatus = s; }
 
     // ── Timeline position ───────────────────────────────────────────────
     /// Position on the timeline (in ticks from timeline start)

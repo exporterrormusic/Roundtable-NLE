@@ -326,7 +326,6 @@ bool AudioSync::eventFilter(QObject* watched, QEvent* event)
         QListWidgetItem* item = m_scriptSessionList->itemAt(pos);
         if (!item) return QWidget::eventFilter(watched, event);
 
-        int row = m_scriptSessionList->row(item);
         QString key = item->data(Qt::UserRole).toString();
 
         QMenu menu(m_scriptSessionList);
@@ -726,7 +725,7 @@ bool AudioSync::loadScript(const std::string& pathOrContent,
                         ? "No files imported"
                         : QString("%1 file(s)").arg(session().audioPaths.size()));
 
-                populateScriptFilter();
+                populateCharacterTabs();
                 populateScriptList();
                 if (!session().clips.empty())
                     populateClipList();
@@ -786,7 +785,7 @@ bool AudioSync::loadScript(const std::string& pathOrContent,
         }
         entry.sourceUrl = sessionKey;
 
-        populateScriptFilter();
+        populateCharacterTabs();
         if (!m_restoring) {
             populateScriptList();
             updateWorkflowState();
@@ -831,7 +830,6 @@ bool AudioSync::importAudio(const std::string& audioPath)
     editSession().audioPaths.push_back(audioPath);
     editSession().allTranscriptionResults.emplace_back();
     editSession().audioImported = true;
-    if (m_audioPathEdit) m_audioPathEdit->setText(QString::fromStdString(audioPath));
     m_audioStatus->setText(QString("%1 file(s)").arg(session().audioPaths.size()));
 
     // Load audio samples FIRST so the list item can display a waveform

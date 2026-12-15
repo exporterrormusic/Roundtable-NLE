@@ -60,9 +60,6 @@ public:
     [[nodiscard]] std::string description() const override;
     [[nodiscard]] int typeId() const override { return EffectCmdId::AddEffect; }
 
-    /// The effect ID that was added (valid after execute)
-    [[nodiscard]] uint64_t addedEffectId() const noexcept { return m_effectId; }
-
 private:
     EffectStack*             m_stack;
     EffectType               m_type;

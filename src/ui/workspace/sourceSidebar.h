@@ -116,11 +116,11 @@ class SourceSidebar final : public QScrollArea
         setObjectName("SourceSidebar");
         setWidgetResizable(true);
         setFrameShape(QFrame::NoFrame);
-        setFixedWidth(324);
-        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setMinimumWidth(280);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         auto page = new QWidget;
         page->setObjectName("SourceControls");
-        page->setStyleSheet("#SourceControls{background:#202329;border-right:3px solid #111317;}");
+        page->setStyleSheet("#SourceControls{background:#202329;}");
         auto body = new QVBoxLayout(page);
         body->setContentsMargins(12, 12, 12, 12);
         body->setSpacing(9);

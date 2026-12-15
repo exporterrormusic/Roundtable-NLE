@@ -119,8 +119,6 @@ public:
     /// Synchronous version — creates its own command buffer.
     bool processSync(const VkDescriptorImageInfo& sourceImage,
                      const std::vector<EffectStack::EffectSnapshot>& effects);
-    /// Copy current output to caller-owned Texture. Synchronous.
-    bool snapshotOutputSync(Texture& dst);
 
 
     // ── Resize ──────────────────────────────────────────────────────────

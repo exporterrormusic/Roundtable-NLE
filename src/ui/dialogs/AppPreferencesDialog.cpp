@@ -193,11 +193,6 @@ int AppPreferencesDialog::audioDeviceIndex() const
     return m_audioDeviceCombo ? m_audioDeviceCombo->currentData().toInt() : -1;
 }
 
-int AppPreferencesDialog::hardwareDecodeMode() const
-{
-    return m_hardwareDecodeCombo ? m_hardwareDecodeCombo->currentData().toInt() : 0;
-}
-
 void AppPreferencesDialog::loadSettings()
 {
     auto s = rt::appSettings();

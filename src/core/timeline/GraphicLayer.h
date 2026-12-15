@@ -443,7 +443,6 @@ public:
     [[nodiscard]] const std::vector<TextParagraphStyle>& paragraphStyles()
         const noexcept { return m_paragraphStyles; }
     void setParagraphStyles(std::vector<TextParagraphStyle> styles);
-    void clearParagraphStyles() noexcept { m_paragraphStyles.clear(); }
 
     // ── Keyframeable text properties ────────────────────────────────
     KeyframeTrack<float>& tracking()      noexcept { return m_tracking; }
