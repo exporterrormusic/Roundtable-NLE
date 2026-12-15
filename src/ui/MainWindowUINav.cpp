@@ -40,7 +40,7 @@ void MainWindow::setupPageTabs()
 
     // Top to bottom. ComfyUI sits under Script Sync (it continues that page's
     // work) but keeps id 5 so saved "activePage" values stay valid.
-    const struct { Page page; NavRail::Icon icon; QString name; QColor strip; } entries[] = {
+    const struct { Page page; NavRail::Icon icon; QString name; QColor color; } entries[] = {
         {Page::Projects,   NavRail::Icon::Projects,   tr("Projects"),    QColor(255, 200, 40)},
         {Page::Characters, NavRail::Icon::Characters, tr("Characters"),  QColor(180, 100, 255)},
         {Page::Audio,      NavRail::Icon::ScriptSync, tr("Script Sync"), QColor(80, 210, 120)},
@@ -50,7 +50,7 @@ void MainWindow::setupPageTabs()
     };
     static_assert(std::size(entries) == kPageCount);
     for (const auto& entry : entries)
-        m_navPages->addButton(m_navRail->addPage(entry.icon, entry.name, entry.strip),
+        m_navPages->addButton(m_navRail->addPage(entry.icon, entry.name, entry.color),
                               static_cast<int>(entry.page));
     connect(m_navPages, &QButtonGroup::idClicked, this,
             [this](int id) { setCurrentPage(static_cast<Page>(id)); });

@@ -2985,7 +2985,8 @@ TEST_F(MainWindowTest, SidebarCollapsesToStripsThatStillSwitchPages)
 
     EXPECT_FALSE(rail->isCollapsed());
     EXPECT_EQ(rail->width(), NavRail::kOpenWidth);
-    EXPECT_GE(pages.first()->height(), 70);
+    const int openHeight = pages.first()->height();
+    EXPECT_GE(openHeight, 70);
     checkPages();
 
     // Collapsing must not take the keyboard away from the page in use.
@@ -2995,7 +2996,7 @@ TEST_F(MainWindowTest, SidebarCollapsesToStripsThatStillSwitchPages)
     EXPECT_EQ(mw.focusWidget(), focused);
     EXPECT_TRUE(rail->isCollapsed());
     EXPECT_EQ(rail->width(), NavRail::kCollapsedWidth);
-    EXPECT_GT(pages.first()->height(), 3 * pages.first()->width());
+    EXPECT_EQ(pages.first()->height(), openHeight);
     EXPECT_EQ(mw.currentPage(), Page::Export);
     checkPages();
 

@@ -1,8 +1,8 @@
 /*
  * NavRail.h — The sidebar that switches between the main pages.
  *
- * Open, each page is an icon with its name underneath. Collapsed, each is a
- * narrow strip in the page's own colour with the name running down it.
+ * Each page has its own colour. Open, its button is an icon with the name
+ * underneath; collapsed, a narrow strip with the name running down it.
  */
 
 #pragma once
@@ -33,7 +33,7 @@ public:
 
     /// Add a page button. `slot` counts down from the top; the default adds it
     /// below the pages already there.
-    QToolButton* addPage(Icon icon, const QString& name, const QColor& strip,
+    QToolButton* addPage(Icon icon, const QString& name, const QColor& color,
                          int slot = -1);
 
     [[nodiscard]] bool isCollapsed() const noexcept { return m_collapsed; }

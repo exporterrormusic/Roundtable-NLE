@@ -10,6 +10,7 @@
 #include <QFontMetricsF>
 #include <QPainter>
 #include <QPainterPath>
+#include <QStringList>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -101,13 +102,13 @@ void drawNavName(QPainter& painter, const QRectF& area, QFont font,
     painter.restore();
 }
 
-// Keeps Qt's normal keyboard, accessibility and checked behaviour; only the
-// painting and the size differ between an open and a collapsed sidebar.
+// Keeps Qt's normal keyboard, accessibility and checked behaviour. Colour and
+// height stay the same when the sidebar collapses; only the content changes.
 class NavButton final : public QToolButton
 {
 public:
-    NavButton(NavRail* rail, NavRail::Icon icon, const QColor& strip)
-        : QToolButton(rail), m_rail(rail), m_icon(icon), m_strip(strip)
+    NavButton(NavRail* rail, NavRail::Icon icon, const QColor& color)
+        : QToolButton(rail), m_rail(rail), m_icon(icon), m_color(color)
     {
         // Maximum: a short window may squeeze the buttons, a tall one must not
         // stretch them.
@@ -116,7 +117,8 @@ public:
         setAttribute(Qt::WA_Hover);
     }
 
-    QSize sizeHint() const override { return {1, m_rail->isCollapsed() ? 109 : 76}; }
+    // Tall enough for "SHOT COMPOSER" to run down a strip with room to spare.
+    QSize sizeHint() const override { return {1, 130}; }
     QSize minimumSizeHint() const override { return {1, 60}; }
 
 protected:
@@ -134,6 +136,13 @@ protected:
     {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        QColor fill = m_color;
+        fill.setAlpha(isDown() ? 90 : isChecked() ? 80 : underMouse() ? 55 : 30);
+        painter.setPen(hasFocus() && m_outlined ? QPen(m_color, 1) : QPen(Qt::NoPen));
+        painter.setBrush(fill);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5), 3, 3);
+        if (isChecked())
+            painter.fillRect(QRectF(0, 3, 3, height() - 6), m_color);
         if (m_rail->isCollapsed())
             paintStrip(painter);
         else
@@ -143,64 +152,55 @@ protected:
 private:
     void paintIcon(QPainter& painter)
     {
-        const auto& colors = WorkspaceTheme::colors(true);
-        const QColor& accent = colors.dockTitleActive;
-        const bool lit = isChecked() || isDown();
-        painter.setPen(hasFocus() && m_outlined ? QPen(accent, 1) : QPen(Qt::NoPen));
-        painter.setBrush(lit ? colors.highlight
-                         : underMouse() ? colors.surface2 : QColor(Qt::transparent));
-        painter.drawRoundedRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5), 4, 4);
-        if (isChecked())
-            painter.fillRect(QRectF(0, 8, 3, height() - 16), accent);
-
         constexpr qreal iconSize = 36;
         constexpr qreal gap = 4;
-        constexpr qreal nameHeight = 16;
-        const qreal top = (height() - iconSize - gap - nameHeight) / 2;
-        const QColor ink = lit || underMouse() ? colors.textBright : colors.textSecondary;
-
-        painter.save();
-        painter.translate((width() - iconSize) / 2, top);
-        painter.scale(iconSize / 24, iconSize / 24);
-        painter.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter.setBrush(Qt::NoBrush);
-        drawNavIcon(painter, m_icon);
-        painter.restore();
+        constexpr qreal lineHeight = 16;
 
         QFont font = this->font();
         font.setPixelSize(12);
         font.setWeight(QFont::DemiBold);
-        painter.setPen(ink);
-        drawNavName(painter, QRectF(3, top + iconSize + gap, width() - 6, nameHeight),
-                    font, text(), 0);
+        // A name too wide for the button goes on two lines: Shot / Composer.
+        QStringList lines{text()};
+        if (QFontMetricsF(font).horizontalAdvance(text()) > width() - 16
+            && height() >= iconSize + gap + 2 * lineHeight)
+            lines = text().split(QLatin1Char(' '));
+        const qreal top = (height() - iconSize - gap - lineHeight * lines.size()) / 2;
+
+        painter.save();
+        painter.translate((width() - iconSize) / 2, top);
+        painter.scale(iconSize / 24, iconSize / 24);
+        painter.setPen(QPen(m_color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.setBrush(Qt::NoBrush);
+        drawNavIcon(painter, m_icon);
+        painter.restore();
+
+        painter.setPen(m_color);
+        QRectF line(3, top + iconSize + gap, width() - 6, lineHeight);
+        for (const QString& words : lines) {
+            drawNavName(painter, line, font, words, 0);
+            line.translate(0, lineHeight);
+        }
     }
 
+    // Reads downwards, like the spine of a book.
     void paintStrip(QPainter& painter)
     {
-        QColor fill = m_strip;
-        fill.setAlpha(isDown() ? 90 : isChecked() ? 80 : underMouse() ? 55 : 30);
-        painter.setPen(hasFocus() && m_outlined ? QPen(m_strip, 1) : QPen(Qt::NoPen));
-        painter.setBrush(fill);
-        painter.drawRoundedRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5), 3, 3);
-        if (isChecked())
-            painter.fillRect(QRectF(0, 3, 3, height() - 6), m_strip);
-
-        // Reads downwards, like the spine of a book.
         QFont font = this->font();
         font.setPixelSize(11);
         font.setWeight(QFont::ExtraBold);
         // Rounding letter widths to whole pixels leaves gaps once rotated.
         font.setHintingPreference(QFont::PreferNoHinting);
-        painter.setPen(m_strip);
+        painter.setPen(m_color);
         painter.translate(QRectF(rect()).center());
         painter.rotate(90);
-        drawNavName(painter, QRectF(-height() / 2.0 + 5, -width() / 2.0, height() - 10, width()),
+        const qreal length = height() * .85;  // keeps the name off both ends
+        drawNavName(painter, QRectF(-length / 2, -width() / 2.0, length, width()),
                     font, text().toUpper(), 1.5);
     }
 
     NavRail*      m_rail;
     NavRail::Icon m_icon;
-    QColor        m_strip;
+    QColor        m_color;
     bool          m_outlined{false};
 };
 
@@ -225,9 +225,9 @@ NavRail::NavRail(QWidget* parent)
     applyState();
 }
 
-QToolButton* NavRail::addPage(Icon icon, const QString& name, const QColor& strip, int slot)
+QToolButton* NavRail::addPage(Icon icon, const QString& name, const QColor& color, int slot)
 {
-    auto* button = new NavButton(this, icon, strip);
+    auto* button = new NavButton(this, icon, color);
     button->setCheckable(true);
     button->setText(name);
     button->setToolTip(name);
@@ -251,10 +251,6 @@ void NavRail::applyState()
     m_toggle->setToolTip(m_collapsed ? tr("Expand sidebar") : tr("Collapse sidebar"));
     m_toggle->setAccessibleName(m_toggle->toolTip());
     setFixedWidth(m_collapsed ? kCollapsedWidth : kOpenWidth);
-    for (auto* button : findChildren<QToolButton*>(Qt::FindDirectChildrenOnly)) {
-        button->updateGeometry();
-        button->update();
-    }
 }
 
 void NavRail::paintEvent(QPaintEvent*)
