@@ -5,6 +5,15 @@
 #include "panels/backgrounds/BackgroundDownloadPanel.h"
 #include "panels/library/LibraryImport.h"
 
+#ifdef ROUNDTABLE_HAS_SPINE
+#include "spine/ModelManager.h"
+#include "spine/SpineEngine.h"
+#include <QEventLoop>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QTimer>
+#endif
+
 #include <QApplication>
 #include <QBuffer>
 #include <QDir>
@@ -70,6 +79,157 @@ protected:
         return image.save(path, "PNG");
     }
 };
+
+namespace downloads = rt::character_download;
+
+TEST_F(LibraryImport, NkasCatalogKeepsLegacyOutfitKeysAndLocalNames)
+{
+    const QJsonObject nkas{{"c010_00", "Rapi"}, {"c010_01", "White Promise"},
+                           {"c010_02", "Classic Vacation"}, {"c010_03", "Next"},
+                           {"c522_00", "Bready"}, {"c522_01", "New costume"},
+                           {"dummy_00", "Dummy"}, {"../bad", "Bad"}};
+    const auto sources = downloads::catalog(nkas,
+        {"c010_02", "c522_00", "c522_00_skillcut", "EventScene_day", "../bad"},
+        {QJsonObject{{"type", "dir"}, {"name", "c010_01"}},
+         QJsonObject{{"type", "dir"}, {"name", "c8004"}}},
+        {QJsonObject{{"id", "c010_01"}, {"name", "Rapi_old"}}});
+    EXPECT_EQ(sources.nkas.value("c010"), "c010_00");
+    EXPECT_TRUE(downloads::nkasId("c010_01").isEmpty());
+    EXPECT_TRUE(downloads::nkasId("c072_02").isEmpty());
+    EXPECT_EQ(sources.nkas.value("c010_02"), "c010_01");
+    EXPECT_EQ(sources.nkas.value("c010_03"), "c010_02");
+    EXPECT_EQ(sources.nkas.value("c010_04"), "c010_03");
+    EXPECT_TRUE(sources.recent.contains("c010_03"));
+    EXPECT_TRUE(sources.recent.contains("c522"));
+    EXPECT_EQ(sources.recent.size(), 2u);
+    EXPECT_FALSE(sources.nkas.contains("c8004"));
+
+    const QJsonObject custom{{"display_name", "Custom outfit"}, {"extra", true}};
+    QJsonObject chars{{"c010", QJsonObject{{"name", "My Rapi"},
+                          {"outfits", QJsonObject{{"outfit_02", custom}}}}}};
+    EXPECT_EQ(downloads::mergeCharacters(chars, sources), 7);
+    EXPECT_EQ(chars.size(), 3);
+    EXPECT_EQ(chars.value("c010").toObject().value("name").toString(), "My Rapi");
+    const auto outfits = chars.value("c010").toObject().value("outfits").toObject();
+    EXPECT_EQ(outfits.value("outfit_02").toObject(), custom);
+    EXPECT_EQ(outfits.value("outfit_01").toObject().value("display_name").toString(), "Rapi_old");
+    EXPECT_EQ(outfits.value("outfit_03").toObject().value("display_name").toString(), "Classic Vacation");
+    EXPECT_EQ(downloads::mergeCharacters(chars, sources), 0);
+    EXPECT_EQ(downloads::catalog({}, {}, {}, {QJsonObject{{"id","c522"}, {"name","Bready"}}})
+              .names.value("c522"), "Bready");
+}
+
+TEST_F(LibraryImport, NkasOutOfOrderCallbacksPublishAllPosesAndAtlasPages)
+{
+    const QString target = "library/Bready/default";
+    ASSERT_TRUE(png("incoming/page.png", Qt::blue));
+    const auto image = read("incoming/page.png");
+    QMap<QString, downloads::Response> pending;
+    int finished = 0;
+    int count = 0;
+    downloads::fetchNkas("c522_00", "library", target,
+        [&](const QString& url, downloads::Response respond) {
+            EXPECT_FALSE(pending.contains(url));
+            pending.insert(url, std::move(respond));
+        }, [&](int done, int) { count = done; },
+        [&](bool ok) { EXPECT_TRUE(ok); ++finished; });
+    const QString base = "https://nkas-l2d.pages.dev/characters/c522_00/";
+    ASSERT_EQ(pending.size(), 3);
+    ASSERT_TRUE(pending.contains(base + "aim/c522_aim_00.atlas"));
+    ASSERT_TRUE(pending.contains(base + "cover/c522_cover_00.atlas"));
+    ASSERT_TRUE(pending.contains(base + "idle/c522_00.atlas"));
+    while (!pending.isEmpty()) {
+        EXPECT_EQ(finished, 0);
+        EXPECT_FALSE(QDir(target).exists());
+        const auto url = pending.lastKey();
+        auto respond = pending.take(url);
+        if (url.endsWith(".atlas"))
+            respond(200, "\xef\xbb\xbf" "page.png\nsize:12,12\n\nextra page.png\nsize:12,12\n");
+        else if (url.endsWith(".skel"))
+            respond(200, QByteArray(9, '\0') + "4.1.20");
+        else {
+            EXPECT_TRUE(url.endsWith("/page.png") || url.endsWith("/extra%20page.png"));
+            respond(200, image);
+        }
+    }
+    EXPECT_EQ(finished, 1);
+    EXPECT_EQ(count, 12);
+    EXPECT_TRUE(downloads::installed(target));
+    EXPECT_EQ(read(target + "/aim/extra page.png"), image);
+    EXPECT_TRUE(QFileInfo::exists(target + "/cover/c522_cover_00.skel"));
+}
+
+TEST_F(LibraryImport, NkasOnlyAcceptsMissingOptionalPosesAndNeverPublishesPartialTransfers)
+{
+    ASSERT_TRUE(png("incoming/page.png", Qt::green));
+    const auto image = read("incoming/page.png");
+    const QString target = "library/NPC/default";
+    ASSERT_TRUE(QDir().mkpath(target));
+    ASSERT_TRUE(put(target + "/c9043_00.skel", "previous"));
+    EXPECT_FALSE(downloads::installed(target));
+    for (const QString& fault : QStringList{"timeout", "page", "path", "idle", "version", "none"}) {
+        int finished = 0;
+        downloads::fetchNkas("c9043_00", "library", target,
+            [&](const QString& url, downloads::Response respond) {
+                if (!url.contains("/idle/")) return respond(fault == "timeout" ? 503 : 404, {});
+                if (fault == "idle") return respond(404, {});
+                if (url.endsWith(".atlas"))
+                    return respond(200, fault == "path" ? "../escape.png\n" : "page.png\n");
+                if (url.endsWith(".skel"))
+                    return respond(200, QByteArray(9, '\0') + (fault == "version" ? "4.2.0" : "4.1.20"));
+                EXPECT_TRUE(url.endsWith("/page.png"));
+                respond(fault == "page" ? 404 : 200, image);
+            }, {}, [&](bool ok) { ++finished; EXPECT_EQ(ok, fault == "none"); });
+        EXPECT_EQ(finished, 1);
+        if (fault != "none") {
+            EXPECT_EQ(read(target + "/c9043_00.skel"), "previous");
+            EXPECT_FALSE(QFileInfo::exists(target + "/page.png"));
+        }
+    }
+    EXPECT_TRUE(downloads::installed(target));
+    EXPECT_FALSE(QDir(target + "/aim").exists());
+}
+
+#ifdef ROUNDTABLE_HAS_SPINE
+// Explicitly opt in with --gtest_also_run_disabled_tests --gtest_filter=*NkasLive*.
+// Network traffic and model files are confined to this test's temporary library.
+TEST_F(LibraryImport, DISABLED_NkasLiveModelsLoadInSpine)
+{
+    QNetworkAccessManager network;
+    for (const auto& id : QStringList{"c522_00", "c9043_00", "c010_01"}) {
+        QEventLoop loop;
+        bool success = false;
+        downloads::fetchNkas(id, "library", "library/characters/" + id + "/default",
+            [&](const QString& url, downloads::Response respond) {
+                QNetworkRequest request{QUrl(url)};
+                request.setTransferTimeout(30000);
+                auto* reply = network.get(request);
+                QObject::connect(reply, &QNetworkReply::finished, &loop, [reply, respond] {
+                    const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    if (code != 200 && code != 404)
+                        ADD_FAILURE() << reply->url().toString().toStdString() << " "
+                                      << reply->errorString().toStdString();
+                    respond(code, reply->readAll());
+                    reply->deleteLater();
+                });
+            }, {}, [&](bool ok) { success = ok; loop.quit(); });
+        QTimer::singleShot(90000, &loop, &QEventLoop::quit);
+        loop.exec();
+        ASSERT_TRUE(success) << id.toStdString();
+    }
+    rt::ModelManager models;
+    ASSERT_EQ(models.scan("library"), 3);
+    for (const auto& model : models.entries()) {
+        ASSERT_EQ(model.outfits.size(), 1u);
+        const auto& variants = model.outfits.front().variants;
+        ASSERT_EQ(variants.size(), model.name == "c9043_00" ? 1u : 3u);
+        for (const auto& variant : variants) {
+            rt::SpineEngine engine;
+            EXPECT_TRUE(engine.loadSkeleton(variant.skelPath, variant.atlasPath)) << variant.skelPath;
+        }
+    }
+}
+#endif
 
 TEST_F(LibraryImport, OutfitRequiresAllStancePagesBeforeReplacingAnyFiles)
 {

@@ -42,7 +42,7 @@ namespace rt {
 
 namespace {
 
-bool completeOutfit(const QTemporaryDir& stage, const QStringList& files)
+bool completeOutfit(const QDir& stage, const QStringList& files)
 {
     QSet<QString> names;
     QSet<QString> skeletons, atlases;
@@ -60,7 +60,7 @@ bool completeOutfit(const QTemporaryDir& stage, const QStringList& files)
         if (relative.endsWith(".skel", Qt::CaseInsensitive)) skeletons.insert(folder);
         if (relative.endsWith(".atlas", Qt::CaseInsensitive)) atlases.insert(folder);
     }
-    if (skeletons.isEmpty() || skeletons != atlases) return false;
+    if (!skeletons.contains(QString()) || skeletons != atlases) return false;
 
     for (const auto& relative : files) {
         if (!relative.endsWith(".atlas", Qt::CaseInsensitive)) continue;
@@ -87,9 +87,23 @@ bool completeOutfit(const QTemporaryDir& stage, const QStringList& files)
 
 } // namespace
 
+bool character_download::installed(const QString& target)
+{
+    if (!QDir(target).exists() || library::isLinked(target)) return false;
+    QStringList files;
+    for (const QString& prefix : QStringList{"", "aim/", "cover/"}) {
+        const QDir dir(QDir(target).filePath(prefix));
+        if (!dir.exists()) continue;
+        if (library::isLinked(dir.absolutePath())) return false;
+        for (const auto& leaf : dir.entryList({"*.skel", "*.atlas", "*.png"}, QDir::Files))
+            files.append(prefix + leaf);
+    }
+    return completeOutfit(QDir(target), files);
+}
+
 bool character_download::activate(QTemporaryDir& stage, const QString& outfitPath, const QStringList& files)
 {
-    if (!stage.isValid() || !completeOutfit(stage, files)) return false;
+    if (!stage.isValid() || !completeOutfit(QDir(stage.path()), files)) return false;
     const QDir target(outfitPath);
     const auto character = QFileInfo(outfitPath).absolutePath();
     if (library::isLinked(outfitPath) || library::isLinked(character)
@@ -161,266 +175,79 @@ void CharacterBrowser::pumpModelRequests()
 
 void CharacterBrowser::fetchRemoteCharacterList()
 {
-    m_statusLabel->setText("Fetching character list from Nikke DB...");
+    m_statusLabel->setText(tr("Checking NKAS and Nikke-DB..."));
+    const QStringList urls{"https://nkas-l2d.pages.dev/characters.json",
+                           "https://nkas-l2d.pages.dev/new.json",
+                           NIKKE_DB_API, NIKKE_DB_L2D_JSON};
+    struct Refresh {
+        QJsonDocument documents[4];
+        int pending = 4;
+    };
+    auto state = std::make_shared<Refresh>();
+    for (int i = 0; i < urls.size(); ++i) {
+        enqueueModelRequest(urls[i], [this, state, i](QNetworkReply* reply) {
+            if (reply->error() == QNetworkReply::NoError)
+                state->documents[i] = QJsonDocument::fromJson(reply->readAll());
+            if (--state->pending) return;
 
-    QNetworkRequest request{QUrl(NIKKE_DB_API)};
-    request.setRawHeader("User-Agent", "ROUNDTABLE-NLE/2.0");
-
-    auto* reply = m_networkManager->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        reply->deleteLater();
-
-        if (reply->error() != QNetworkReply::NoError) {
-            spdlog::warn("CharacterBrowser: Failed to fetch remote list: {}",
-                         reply->errorString().toStdString());
-            m_statusLabel->setText("Failed to fetch remote list");
-            m_refreshBtn->setText(QStringLiteral("\xF0\x9F\x94\x84  Refresh"));
+            const auto& data = state->documents;
+            const auto sources = character_download::catalog(
+                data[0].object(), data[1].array(), data[2].array(), data[3].array());
+            m_refreshBtn->setText(QString::fromUtf8("\xF0\x9F\x94\x84  Refresh"));
             m_refreshBtn->setEnabled(true);
-            populateCharacterList();
-            return;
-        }
-
-        QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-        if (!doc.isArray()) {
-            spdlog::warn("CharacterBrowser: Unexpected API response format");
-            m_refreshBtn->setText(QStringLiteral("\xF0\x9F\x94\x84  Refresh"));
-            m_refreshBtn->setEnabled(true);
-            populateCharacterList();
-            return;
-        }
-
-        m_remoteCharIds.clear();
-        // Only accept directories matching character ID patterns (c###, c###_##)
-        // to exclude story CGs, event scenes, backgrounds, and other non-character assets
-        static QRegularExpression charIdRe(QStringLiteral("^c\\d+(_\\d+)?$"));
-        for (const auto& val : doc.array()) {
-            QJsonObject item = val.toObject();
-            if (item.value("type").toString() == "dir") {
-                QString name = item.value("name").toString();
-                if (charIdRe.match(name).hasMatch())
-                    m_remoteCharIds.insert(name);
-            }
-        }
-
-        spdlog::info("CharacterBrowser: Found {} remote characters", m_remoteCharIds.size());
-
-        // Also fetch l2d.json to get display names for new character IDs
-        fetchRemoteL2dNames();
-    });
-}
-
-void CharacterBrowser::fetchRemoteL2dNames()
-{
-    m_statusLabel->setText("Fetching character names from Nikke DB...");
-
-    QNetworkRequest request{QUrl(NIKKE_DB_L2D_JSON)};
-    request.setRawHeader("User-Agent", "ROUNDTABLE-NLE/2.0");
-
-    auto* reply = m_networkManager->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        reply->deleteLater();
-
-        if (reply->error() != QNetworkReply::NoError) {
-            spdlog::warn("CharacterBrowser: Failed to fetch l2d.json: {}",
-                         reply->errorString().toStdString());
-            m_statusLabel->setText("Character list updated (names unavailable)");
-            m_refreshBtn->setText(QStringLiteral("\xF0\x9F\x94\x84  Refresh"));
-            m_refreshBtn->setEnabled(true);
-            populateCharacterList();
-            return;
-        }
-
-        QJsonDocument remoteDoc = QJsonDocument::fromJson(reply->readAll());
-        if (!remoteDoc.isArray()) {
-            spdlog::warn("CharacterBrowser: l2d.json is not an array");
-            m_refreshBtn->setText(QStringLiteral("\xF0\x9F\x94\x84  Refresh"));
-            m_refreshBtn->setEnabled(true);
-            populateCharacterList();
-            return;
-        }
-
-        // Load the local metadata file
-        QJsonObject root;
-        QJsonObject chars;
-        {
-            QFile metaFile("assets/character_metadata.json");
-            metaFile.open(QIODevice::ReadOnly);
-            if (metaFile.isOpen()) {
-                QJsonDocument localDoc = QJsonDocument::fromJson(metaFile.readAll());
-                metaFile.close();
-                root = localDoc.object();
-                chars = root.value("characters").toObject();
-            }
-        }
-
-        // Merge entries from l2d.json that aren't already in the local metadata
-        int added = 0;
-        // Regex to detect outfit variant IDs: c501_01, c010_02, c9000_01, etc.
-        static QRegularExpression variantRe(QStringLiteral("^(c\\d{2,4})_(\\d{2})$"));
-
-        QJsonArray remoteArray = remoteDoc.array();
-
-        // --- First pass: process base character entries (no _XX suffix) ---
-        for (const auto& val : remoteArray) {
-            QJsonObject entry = val.toObject();
-            QString id   = entry.value("id").toString();
-            QString name = entry.value("name").toString();
-            if (id.isEmpty() || name.isEmpty()) continue;
-
-            // Skip non-character entries (story CGs, event scenes, etc.)
-            if (!id.startsWith("c")) continue;
-
-            // Skip variant IDs in this pass — handled in second pass
-            if (variantRe.match(id).hasMatch()) continue;
-
-            if (chars.contains(id)) {
-                // If existing entry has a placeholder name (raw ID), upgrade it
-                QString existingName = chars[id].toObject().value("name").toString();
-                if (existingName == id) {
-                    QJsonObject existing = chars[id].toObject();
-                    existing["name"] = name;
-                    QJsonObject outfits = existing["outfits"].toObject();
-                    if (outfits.contains("default")) {
-                        QJsonObject def = outfits["default"].toObject();
-                        def["display_name"] = name;
-                        outfits["default"] = def;
-                    }
-                    existing["outfits"] = outfits;
-                    chars[id] = existing;
-                    ++added;
-                    spdlog::info("CharacterBrowser: Upgraded placeholder name for {} -> {}",
-                                 id.toStdString(), name.toStdString());
-                }
-                continue;
+            if (sources.names.isEmpty()) {
+                populateCharacterList();
+                m_statusLabel->setText(tr("Catalogs unavailable. Showing saved characters."));
+                return;
             }
 
-            // Determine category: c9xxx = NPC, others = Character
-            QString category = QStringLiteral("Character");
-            if (id.startsWith("c9") && id.length() >= 5)
-                category = QStringLiteral("NPC");
+            m_remoteCharIds.clear();
+            for (auto it = sources.names.begin(); it != sources.names.end(); ++it)
+                m_remoteCharIds.insert(it.key());
+            m_nkasIds = sources.nkas;
+            m_nkasNames.clear();
+            const auto names = data[0].object();
+            for (auto it = m_nkasIds.begin(); it != m_nkasIds.end(); ++it)
+                if (!it.key().contains('_'))
+                    m_nkasNames.insert(it.key(), names.value(it.value()).toString().trimmed());
+            m_recentOutfits = sources.recent;
 
-            // Build the new metadata entry
-            QJsonObject outfitDefault;
-            outfitDefault["display_name"] = name;
-            outfitDefault["variants"] = QJsonArray({"default", "aim", "cover"});
-
-            QJsonObject outfits;
-            outfits["default"] = outfitDefault;
-
-            QJsonObject charEntry;
-            charEntry["name"] = name;
-            charEntry["category"] = category;
-            charEntry["has_mouth_animation"] = true;
-            charEntry["outfits"] = outfits;
-
-            chars[id] = charEntry;
-            ++added;
-        }
-
-        // --- Second pass: merge outfit variants into base character entries ---
-        for (const auto& val : remoteArray) {
-            QJsonObject entry = val.toObject();
-            QString id   = entry.value("id").toString();
-            QString name = entry.value("name").toString();
-            if (id.isEmpty() || name.isEmpty()) continue;
-
-            QRegularExpressionMatch match = variantRe.match(id);
-            if (!match.hasMatch()) continue;
-
-            QString baseId    = match.captured(1);
-            QString outfitKey = QStringLiteral("outfit_") + match.captured(2);
-
-            // Ensure base character exists in metadata
-            if (!chars.contains(baseId)) continue;
-
-            QJsonObject baseEntry = chars[baseId].toObject();
-            QJsonObject outfits = baseEntry["outfits"].toObject();
-
-            if (!outfits.contains(outfitKey)) {
-                QJsonObject outfitObj;
-                outfitObj["display_name"] = name;
-                outfitObj["variants"] = QJsonArray({"default", "aim", "cover"});
-                outfits[outfitKey] = outfitObj;
-                baseEntry["outfits"] = outfits;
-                chars[baseId] = baseEntry;
-                ++added;
-                spdlog::info("CharacterBrowser: Merged outfit {} -> {} as {}",
-                             id.toStdString(), baseId.toStdString(), outfitKey.toStdString());
+            // ModelManager reads this file next to the downloaded characters.
+            // Preserve extra fields and never overwrite unreadable metadata.
+            const auto path = QDir(downloadedCharacterAssetsDir()).filePath("character_metadata.json");
+            QFile file(path);
+            QJsonObject root;
+            bool writable = !file.exists();
+            if (file.open(QIODevice::ReadOnly)) {
+                root = QJsonDocument::fromJson(file.readAll()).object();
+                file.close();
+                writable = root.value("characters").isObject();
             }
-
-            // Remove standalone variant entry if it was previously created
-            if (chars.contains(id)) {
-                chars.remove(id);
-                spdlog::info("CharacterBrowser: Removed standalone variant entry {}",
-                             id.toStdString());
+            auto chars = root.value("characters").toObject();
+            const int added = character_download::mergeCharacters(chars, sources);
+            bool saved = false;
+            if (added && writable) {
+                root["characters"] = chars;
+                const auto bytes = QJsonDocument(root).toJson();
+                QSaveFile out(path);
+                saved = out.open(QIODevice::WriteOnly) && out.write(bytes) == bytes.size() && out.commit();
             }
-        }
-
-        // --- Clean up: remove any existing story/CG/scene entries from metadata ---
-        QStringList keysToRemove;
-        for (auto it = chars.begin(); it != chars.end(); ++it) {
-            const QString& key = it.key();
-            if (!key.startsWith("c"))
-                keysToRemove.append(key);
-        }
-        for (const auto& key : keysToRemove)
-            chars.remove(key);
-
-        // Add placeholder entries for remote IDs not found in any data source
-        // (e.g. new characters whose names haven't been added to l2d.json yet)
-        int placeholders = 0;
-        for (const QString& remoteId : m_remoteCharIds) {
-            if (chars.contains(remoteId)) continue;
-            if (!remoteId.startsWith("c")) continue;
-
-            // Skip variant IDs — they belong as outfits on the base character
-            if (variantRe.match(remoteId).hasMatch()) continue;
-
-            QString category = QStringLiteral("Character");
-            if (remoteId.startsWith("c9") && remoteId.length() >= 5)
-                category = QStringLiteral("NPC");
-
-            QJsonObject outfitDefault;
-            outfitDefault["display_name"] = remoteId;
-            outfitDefault["variants"] = QJsonArray({"default", "aim", "cover"});
-
-            QJsonObject outfits;
-            outfits["default"] = outfitDefault;
-
-            QJsonObject charEntry;
-            charEntry["name"] = remoteId;
-            charEntry["category"] = category;
-            charEntry["has_mouth_animation"] = true;
-            charEntry["outfits"] = outfits;
-
-            chars[remoteId] = charEntry;
-            ++placeholders;
-        }
-        if (placeholders > 0) {
-            added += placeholders;
-            spdlog::info("CharacterBrowser: Added {} placeholder entries for unnamed remote characters",
-                         placeholders);
-        }
-
-        if (added > 0) {
-            root["characters"] = chars;
-            QSaveFile outFile("assets/character_metadata.json");
-            if (outFile.open(QIODevice::WriteOnly)) {
-                outFile.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-                outFile.commit();
-                spdlog::info("CharacterBrowser: Added {} new characters ({} named, {} unnamed)",
-                             added, added - placeholders, placeholders);
-            }
-
-            // Reload metadata cache
             m_metadataLoaded = false;
-        }
-
-        m_statusLabel->setText(QString("Updated — %1 new characters added").arg(added));
-        m_refreshBtn->setText(QStringLiteral("\xF0\x9F\x94\x84  Refresh"));
-        m_refreshBtn->setEnabled(true);
-        populateCharacterList();
-    });
+            loadMetadata();
+            if (added && !saved) {
+                character_download::mergeCharacters(m_cachedCharacters, sources);
+                m_metadataLoaded = true;
+            }
+            if (saved) rescanCharacterModels(m_modelManager);
+            populateCharacterList();
+            if (added && !saved)
+                m_statusLabel->setText(tr("New models available for this session. Could not save catalog."));
+            else if (sources.nkas.isEmpty())
+                m_statusLabel->setText(tr("NKAS unavailable. Showing Nikke-DB and saved characters."));
+            else if (data[2].array().isEmpty() && data[3].array().isEmpty())
+                m_statusLabel->setText(tr("Nikke-DB unavailable. Showing NKAS and saved characters."));
+        });
+    }
 }
 
 void CharacterBrowser::downloadCharacterModel(const QString& repoPath,
@@ -460,6 +287,46 @@ void CharacterBrowser::downloadCharacterModel(const QString& repoPath,
                             .filePath(QString("characters/%1/%2")
                                           .arg(displayName, outfitName));
 
+    if (character_download::installed(targetDir)) {
+        if (onFileProgress) onFileProgress(1, 1);
+        if (onOutfitComplete) onOutfitComplete(true, {});
+        return;
+    }
+
+    // Before the first refresh, derive the NKAS path from the stable local ID.
+    const auto id = m_nkasIds.isEmpty() ? character_download::nkasId(repoPath)
+                                        : m_nkasIds.value(repoPath);
+    auto legacy = [this, repoPath, displayName, outfitName, targetDir, onOutfitComplete, onFileProgress] {
+        downloadLegacy(repoPath, displayName, outfitName, targetDir, onOutfitComplete, onFileProgress);
+    };
+    if (id.isEmpty()) return legacy();
+
+    character_download::fetchNkas(id, downloadedCharacterAssetsDir(), targetDir,
+        [this](const QString& url, character_download::Response respond) {
+            enqueueModelRequest(url, [respond = std::move(respond)](QNetworkReply* reply) {
+                const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                if (reply->error() != QNetworkReply::NoError)
+                    return respond(status == 404 ? 404 : 0, {});
+                const auto data = reply->readAll();
+                const auto size = reply->header(QNetworkRequest::ContentLengthHeader);
+                if (size.isValid() && size.toLongLong() != data.size()) return respond(0, {});
+                respond(status, data);
+            });
+        }, onFileProgress,
+        [this, displayName, id, legacy, onOutfitComplete](bool ok) {
+            if (!ok) {
+                spdlog::warn("NKAS outfit {} unavailable or incomplete, trying Nikke-DB", id.toStdString());
+                return legacy();
+            }
+            renderAndCacheCharacterThumbnail(displayName.toStdString());
+            if (onOutfitComplete) onOutfitComplete(true, {});
+        });
+}
+
+void CharacterBrowser::downloadLegacy(const QString& repoPath, const QString& displayName,
+                                      const QString& outfitName, const QString& targetDir,
+                                      OutfitComplete onOutfitComplete, FileProgress onFileProgress)
+{
     spdlog::info("CharacterBrowser: Fetching file list from: l2d/{}", repoPath.toStdString());
 
     // Fetch the directory listing from GitHub API
@@ -607,24 +474,27 @@ void CharacterBrowser::loadMetadata()
 {
     if (m_metadataLoaded) return;
 
-    QFile metaFile(rt::userDataDir() + "/character_metadata.json");
-    if (!metaFile.open(QIODevice::ReadOnly)) {
-        // Fall back to bundled metadata in install directory
-        metaFile.setFileName("assets/character_metadata.json");
-        metaFile.open(QIODevice::ReadOnly);
-    }
-    if (metaFile.isOpen()) {
-        QJsonDocument doc = QJsonDocument::fromJson(metaFile.readAll());
-        metaFile.close();
-        m_cachedCharacters = doc.object().value("characters").toObject();
-        m_metadataLoaded = true;
-        spdlog::info("CharacterBrowser: Cached {} character metadata entries",
-                     m_cachedCharacters.size());
-    }
-}
+    QFile bundled(QDir(bundledAssetsDir()).filePath("character_metadata.json"));
+    m_cachedCharacters = {};
+    if (bundled.open(QIODevice::ReadOnly))
+        m_cachedCharacters = QJsonDocument::fromJson(bundled.readAll()).object().value("characters").toObject();
 
-// ═════════════════════════════════════════════════════════════════════════════
-// Context menu (F4)
-// ═════════════════════════════════════════════════════════════════════════════
+    // Older installs may have a user catalog. Keep its overrides while still
+    // seeing newly discovered characters and outfits in the shared catalog.
+    QFile user(QDir(userDataDir()).filePath("character_metadata.json"));
+    if (user.open(QIODevice::ReadOnly)) {
+        const auto overrides = QJsonDocument::fromJson(user.readAll()).object().value("characters").toObject();
+        for (auto it = overrides.begin(); it != overrides.end(); ++it) {
+            auto character = it.value().toObject();
+            auto outfits = character.value("outfits").toObject();
+            const auto bundledOutfits = m_cachedCharacters.value(it.key()).toObject().value("outfits").toObject();
+            for (auto o = bundledOutfits.begin(); o != bundledOutfits.end(); ++o)
+                if (!outfits.contains(o.key())) outfits[o.key()] = o.value();
+            character["outfits"] = outfits;
+            m_cachedCharacters[it.key()] = character;
+        }
+    }
+    m_metadataLoaded = true;
+}
 
 } // namespace rt

@@ -172,7 +172,7 @@ QWidget* CharacterBrowser::createLeftPanel()
     m_refreshBtn->setStyleSheet(QStringLiteral(
         "QPushButton { font-size: %1px; font-weight: 600; padding: 8px 16px; }")
         .arg(Theme::typography().sizeSmall));
-    m_refreshBtn->setToolTip("Rescan local files and fetch remote character list (F5)");
+    m_refreshBtn->setToolTip("Check NKAS and Nikke-DB for new characters and outfits (F5)");
     connect(m_refreshBtn, &QPushButton::clicked,
             this, &CharacterBrowser::onRefreshClicked);
     btnRow->addWidget(m_refreshBtn);
@@ -184,7 +184,7 @@ QWidget* CharacterBrowser::createLeftPanel()
     m_downloadBtn->setStyleSheet(QStringLiteral(
         "QPushButton { font-size: %1px; font-weight: 600; padding: 8px 16px; }")
         .arg(Theme::typography().sizeSmall));
-    m_downloadBtn->setToolTip("Download the selected character(s) from Nikke DB (Ctrl+D)");
+    m_downloadBtn->setToolTip("Download missing outfits from NKAS with Nikke-DB fallback (Ctrl+D)");
     connect(m_downloadBtn, &QPushButton::clicked,
             this, &CharacterBrowser::onDownloadClicked);
     btnRow->addWidget(m_downloadBtn);

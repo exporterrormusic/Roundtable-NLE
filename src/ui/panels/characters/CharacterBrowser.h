@@ -138,7 +138,6 @@ private:
     void populateControls();
     void loadPreviewModel();
     void fetchRemoteCharacterList();
-    void fetchRemoteL2dNames();
     /// One selected character of a download batch.
     struct CharacterDownloadRequest {
         QString name;          ///< folder name
@@ -151,11 +150,14 @@ private:
     /// comes back when the whole batch is done.
     void startCharacterDownloads(std::vector<CharacterDownloadRequest> requests);
     /// `onOutfitComplete(ok, error)`; `onFileProgress(done, total)` per file.
-    void downloadCharacterModel(const QString& repoPath,
-                                const QString& charName = {},
-                                const QString& outfitName = "default",
-                                std::function<void(bool, const QString&)> onOutfitComplete = nullptr,
-                                std::function<void(int, int)> onFileProgress = nullptr);
+    using OutfitComplete = std::function<void(bool, const QString&)>;
+    using FileProgress = std::function<void(int, int)>;
+    void downloadCharacterModel(const QString& repoPath, const QString& charName,
+                                const QString& outfitName, OutfitComplete onOutfitComplete,
+                                FileProgress onFileProgress);
+    void downloadLegacy(const QString& repoPath, const QString& displayName,
+                        const QString& outfitName, const QString& targetDir,
+                        OutfitComplete onOutfitComplete, FileProgress onFileProgress);
     void downloadFile(const QString& remotePath, const QString& localPath,
                       std::function<void(bool)> callback);
     void saveHiddenChars();
@@ -174,7 +176,10 @@ private:
     int m_activeModelRequests{0};
     QString       m_currentFilter;
     int           m_currentCategory{0};  // 0=All
-    std::set<QString> m_remoteCharIds;      // Available from Nikke DB
+    std::set<QString> m_remoteCharIds;
+    QMap<QString, QString> m_nkasIds;
+    QMap<QString, QString> m_nkasNames;
+    std::set<QString> m_recentOutfits;
     std::set<QString> m_localCharNames;     // Downloaded locally
     std::set<QString> m_videoCharNames;     // Video-only characters (from shot presets)
     std::set<QString> m_hiddenCharNames;    // Permanently hidden characters

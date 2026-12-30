@@ -385,12 +385,17 @@ void CharacterBrowser::populateCharacterList()
 
     for (const auto& ce : allEntries) {
         const QString& name = ce.folderName;
-        const QString& display = ce.displayName;
+        const auto remoteName = m_nkasNames.value(ce.charId);
+        const bool placeholder = ce.baseName == ce.charId || ce.displayName.contains("NPC: TBA");
+        const auto display = placeholder && !remoteName.isEmpty() ? remoteName : ce.displayName;
+        const auto effectiveDisplay = displayNameFor(name, display);
 
         // Search filter — match against folder name, base name, and display name
         if (!m_currentFilter.isEmpty() &&
             !name.contains(m_currentFilter, Qt::CaseInsensitive) &&
             !ce.baseName.contains(m_currentFilter, Qt::CaseInsensitive) &&
+            !remoteName.contains(m_currentFilter, Qt::CaseInsensitive) &&
+            !effectiveDisplay.contains(m_currentFilter, Qt::CaseInsensitive) &&
             !display.contains(m_currentFilter, Qt::CaseInsensitive))
             continue;
 
@@ -425,9 +430,6 @@ void CharacterBrowser::populateCharacterList()
         }
 #endif
 
-        // Apply a user rename first, then the built-in label for suffixed entries.
-        const QString effectiveDisplay = displayNameFor(name, display);
-
         // U7: Download status icon per list item
         bool isVideoOnly = m_videoCharNames.contains(name);
         QString displayText;
@@ -440,6 +442,11 @@ void CharacterBrowser::populateCharacterList()
         else
             displayText = QStringLiteral("\xE2\xAC\x87  ") + effectiveDisplay;
 
+        const bool recent = !ce.charId.isEmpty() && std::any_of(
+            m_recentOutfits.begin(), m_recentOutfits.end(), [&](const QString& id) {
+                return id.section('_', 0, 0) == ce.charId;
+            });
+        if (recent) displayText += tr("  [NEW]");
         auto* item = new QListWidgetItem(displayText, m_characterList);
 
         // Store folder name in UserRole, download status in UserRole+1, charId in UserRole+2
@@ -464,6 +471,8 @@ void CharacterBrowser::populateCharacterList()
             item->setToolTip(QString("Not downloaded \xE2\x80\x94 select and click Download"));
         }
 
+        if (recent)
+            item->setToolTip(item->toolTip() + tr("\nNew character or outfit on NKAS"));
         ++shown;
     }
 
@@ -491,7 +500,15 @@ void CharacterBrowser::populateControls()
     m_outfitCombo->blockSignals(true);
     m_outfitCombo->clear();
 
+    const auto charId = m_characterList->selectedItems().first()->data(Qt::UserRole + 2).toString();
+    const auto known = m_cachedCharacters.value(charId).toObject().value("outfits").toObject();
     auto metaOutfits = m_modelManager->getMetadataOutfits(charName.toStdString());
+    if (!known.isEmpty()) {
+        metaOutfits.clear();
+        for (auto it = known.begin(); it != known.end(); ++it)
+            metaOutfits.push_back({it.key().toStdString(),
+                it.value().toObject().value("display_name").toString(it.key()).toStdString()});
+    }
 
     if (!metaOutfits.empty()) {
         for (const auto& mo : metaOutfits) {
@@ -503,6 +520,9 @@ void CharacterBrowser::populateControls()
                 }
             }
             QString label = QString::fromStdString(mo.displayName);
+            const auto key = QString::fromStdString(mo.key);
+            if (m_recentOutfits.contains(key == "default" ? charId : charId + key.mid(6)))
+                label += tr("  [NEW]");
             // Mark default outfit clearly
             if (mo.key == "default" && metaOutfits.size() > 1)
                 label += QStringLiteral("  (Default)");
@@ -787,7 +807,7 @@ void CharacterBrowser::onRefreshClicked()
 #ifdef ROUNDTABLE_HAS_SPINE
     rt::rescanCharacterModels(m_modelManager);
 #endif
-    // Fetch remote character list from Nikke DB (async — will call populateCharacterList when done)
+    // Refresh both providers before rebuilding the list.
     fetchRemoteCharacterList();
     spdlog::info("CharacterBrowser: Refreshed character list");
 }

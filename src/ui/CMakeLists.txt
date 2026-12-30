@@ -169,6 +169,7 @@ add_library(roundtable_ui STATIC
     panels/characters/CharacterBrowser.cpp
     panels/characters/CharacterBrowserUI.cpp
     panels/characters/CharacterBrowserNetwork.cpp
+    panels/characters/CharacterDownload.cpp
     panels/characters/CharacterThumbnailCache.cpp
     panels/characters/CharacterShotPanel.cpp
     panels/characters/CharactersPanel.cpp
