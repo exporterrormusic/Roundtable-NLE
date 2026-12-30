@@ -53,6 +53,31 @@ MediaPool::freshRateHint(MediaHandle handle) const
     return it->second;
 }
 
+void MediaPool::notePlaybackRequest(MediaHandle handle, int64_t frame)
+{
+    const auto now = RequestTrail::Clock::now();
+    std::lock_guard lock(m_rateHintMutex);
+    m_requestTrails[handle].note(frame, now);
+}
+
+bool MediaPool::playbackIsPast(
+    const PrefetchTask& task, int64_t frame,
+    std::optional<RequestTrail::Clock::duration> decodeTime) const
+{
+    // Skipping a frame between keyframes saves next to nothing: the frames
+    // after it need it decoded all the same.
+    if (!task.info.allIntra || task.exactRequest) return false;
+    const double maxRate = decodeAheadRate(task.handle, task.info.fps).step *
+                           m_projectFps.load(std::memory_order_relaxed);
+    const auto now = RequestTrail::Clock::now();
+    std::lock_guard lock(m_rateHintMutex);
+    const auto trail = m_requestTrails.find(task.handle);
+    if (trail == m_requestTrails.end()) return false;
+    return decodeTime
+        ? trail->second.willHavePassed(frame, now, *decodeTime, maxRate)
+        : trail->second.hasPassed(frame, now, maxRate);
+}
+
 bool MediaPool::keyframeOnly(const ClipRateHint& hint) const
 {
     if (!hint.keyframes || !hint.keyframes->usable() || hint.sourceFps <= 0.0)
@@ -137,16 +162,6 @@ void MediaPool::setDiskCache(std::shared_ptr<DiskFrameCache> cache)
 DiskFrameCache* MediaPool::diskCache() const noexcept
 {
     return m_diskCache.get();
-}
-
-FrameScheduler& MediaPool::scheduler() noexcept
-{
-    return m_scheduler;
-}
-
-const FrameScheduler& MediaPool::scheduler() const noexcept
-{
-    return m_scheduler;
 }
 
 // ─── Queries ─────────────────────────────────────────────────────────────────

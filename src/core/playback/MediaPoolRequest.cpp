@@ -51,7 +51,11 @@ FrameResult MediaPool::requestFrame(const FrameRequest& request)
     // unblended picture (a hitch per source frame).
     if (request.policy == FramePolicy::ExactCacheOnly && frameCount > 1)
         topUpDecodeAhead(handle, frameNumber, tier, sourceFps, frameCount);
-    result.exact = result.frame &&
+    // A blurrier picture of the frame, left from scrubbing, only stands in
+    // for a parked one. Called exact, it stayed on screen.
+    const bool sharpEnough = request.policy != FramePolicy::ExactOrStandIn ||
+                             (result.frame && result.frame->tier <= tier);
+    result.exact = result.frame && sharpEnough &&
                    result.frame->frameNumber == result.resolvedFrame;
     return result;
 }

@@ -39,12 +39,44 @@ void FramingEditor::setSource(const QImage& frame, int srcW, int srcH)
         m_srcW = srcW;
         m_srcH = srcH;
     }
+    fitView();
     update();
+}
+
+void FramingEditor::setBackdrop(const std::optional<Backdrop>& backdrop)
+{
+    m_backdrop = backdrop;
+    fitView();
+    update();
+}
+
+void FramingEditor::fitView()
+{
+    if (!m_backdrop || m_drag != Drag::None) return;
+    const double w = kOutW / m_framing.scale, h = kOutH / m_framing.scale;
+    const QRectF box(m_framing.centerX * m_srcW - w / 2, m_framing.centerY * m_srcH - h / 2, w, h);
+    m_view = box.united(QRectF(0, 0, m_srcW, m_srcH));
+}
+
+void FramingEditor::paintBackdrop(QPainter& p, const QRectF& out, const Backdrop& b)
+{
+    p.save();
+    p.setClipRect(out, Qt::IntersectClip);
+    p.fillRect(out, QColor(48, 48, 48));
+    if (!b.image.isNull()) {
+        const double k = std::max(out.width() / b.image.width(), out.height() / b.image.height()) * b.zoom;
+        const double px = out.width() / kOutW;
+        const QPointF c = out.center() + QPointF(b.offsetX * px, b.offsetY * px);
+        const QSizeF size = QSizeF(b.image.size()) * k;
+        p.drawImage(QRectF(c.x() - size.width() / 2, c.y() - size.height() / 2, size.width(), size.height()), b.image);
+    }
+    p.restore();
 }
 
 void FramingEditor::setFraming(const ShotFraming& framing)
 {
     m_framing = framing;
+    fitView();
     update();
 }
 
@@ -52,6 +84,11 @@ QRectF FramingEditor::imageRect() const
 {
     // Leave room around the source so an out-of-frame box stays visible.
     const QRectF area = QRectF(rect()).adjusted(12, 12, -12, -12);
+    if (m_backdrop && !m_view.isEmpty()) {
+        const double k = std::min(area.width() / m_view.width(), area.height() / m_view.height());
+        const QPointF origin = area.center() - m_view.center() * k;
+        return QRectF(origin, QSizeF(m_srcW * k, m_srcH * k));
+    }
     const double aspect = static_cast<double>(m_srcW) / m_srcH;
     double w = area.width();
     double h = w / aspect;
@@ -74,13 +111,15 @@ QRectF FramingEditor::outputRect() const
 }
 
 QImage FramingEditor::renderOutput(const QImage& frame, int srcW, int srcH,
-                                   const ShotFraming& framing, QSize outSize)
+                                   const ShotFraming& framing, QSize outSize,
+                                   const std::optional<Backdrop>& backdrop)
 {
     QImage out(outSize, QImage::Format_ARGB32_Premultiplied);
     out.fill(QColor(0, 255, 0));
-    if (frame.isNull() || srcW <= 0 || srcH <= 0) return out;
     QPainter p(&out);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
+    if (backdrop) paintBackdrop(p, QRectF(out.rect()), *backdrop);
+    if (frame.isNull() || srcW <= 0 || srcH <= 0) return out;
     // Output px per source px, at this preview size.
     const double k = framing.scale * outSize.width() / kOutW;
     const double left = outSize.width() / 2.0 - framing.centerX * srcW * k;
@@ -98,10 +137,12 @@ void FramingEditor::paintEvent(QPaintEvent*)
     p.fillRect(rect(), tc.surface0);
 
     const QRectF img = imageRect();
+    if (m_backdrop && !m_frame.isNull()) paintBackdrop(p, outputRect(), *m_backdrop);
     if (m_frame.isNull()) {
-        p.fillRect(img, QColor(20, 20, 20));
+        const QRectF empty = m_backdrop ? QRectF(rect()) : img;
+        p.fillRect(empty, QColor(20, 20, 20));
         p.setPen(tc.textTertiary);
-        p.drawText(img, Qt::AlignCenter, QStringLiteral("Select a shot with a picked take"));
+        p.drawText(empty, Qt::AlignCenter, QStringLiteral("Select a shot with a picked take"));
     } else {
         p.drawImage(img, m_frame);
     }
@@ -185,6 +226,8 @@ void FramingEditor::mouseReleaseEvent(QMouseEvent* event)
     if (event->button() != Qt::LeftButton || m_drag == Drag::None) return;
     m_drag = Drag::None;
     setCursor(Qt::OpenHandCursor);
+    fitView();
+    update();
     if (!(m_framing == m_dragStartFraming)) emitChanged(true);
 }
 
@@ -194,6 +237,7 @@ void FramingEditor::wheelEvent(QWheelEvent* event)
     if (steps == 0.0) return;
     // 1% per notch, like nudging Premiere's Scale field.
     m_framing.scale = std::clamp(m_framing.scale + 0.01 * steps, kMinScale, kMaxScale);
+    fitView();
     emitChanged(true);
     event->accept();
 }

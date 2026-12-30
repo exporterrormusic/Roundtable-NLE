@@ -34,7 +34,7 @@
  *                             ICompositor exists so tests can mock it.
  *
  * Specialised renderers (SpineRenderer, TransitionRenderer,
- * EffectProcessor, Nv12Converter) are siblings invoked by CompositeEngine /
+ * EffectProcessor) are siblings invoked by CompositeEngine /
  * CompositeService, not layers of this stack.
  *
  * ── One frame, start to finish ─────────────────────────────────────────────
@@ -93,7 +93,6 @@ struct VkDescriptorImageInfo;
 #include "playback/EngineContracts.h"
 #include "playback/GpuResidentDecode.h"
 #include "playback/MediaSourceService.h"  // ResolutionTier
-#include "decode/VideoDecoder.h"          // 4.2 passthrough decoder (header is libav-free)
 #ifdef ROUNDTABLE_HAS_SPINE
 #include "spine/SpineEngine.h"
 #endif
@@ -117,7 +116,6 @@ class ImageClip;
 class MediaPool;
 class PngPuppetClip;
 class ModelManager;
-class Nv12Converter;
 class SpineRenderer;
 class SpineClip;
 class VideoClip;
@@ -273,18 +271,14 @@ public:
         bool isNestedRecursion = false);
 
     /// Phase 4.2 — export 16-bit-float passthrough.  If the composite at
-    /// `tick` is a single full-frame opaque >8-bit BT.709-limited-SDR video
-    /// clip rendered 1:1 to (outW,outH), decode that one source frame, GPU-
-    /// convert it to RGBA16F, and return a CachedFrame carrying BOTH the
-    /// RGBA16F (depth==16, rgba16f — for the 10-bit encoder via encodeFrame16f)
-    /// AND a dithered 8-bit BGRA `pixels` copy (so the export-preview display
-    /// works unchanged).  Returns nullptr when NOT eligible or on ANY failure,
-    /// so the caller falls back to the normal 8-bit compositeFrame — a bug here
-    /// only degrades export to 8-bit, it never corrupts output.
+    /// `tick` is a single full-frame opaque >8-bit video clip rendered 1:1 to
+    /// (outW,outH), return that one source frame as RGBA16F
+    /// (CachedFrame::rgba16f, for the 10-bit encoder via encodeFrame16f).
+    /// Returns nullptr when NOT eligible or on ANY failure, so the caller
+    /// falls back to the normal 8-bit compositeFrame — a bug here only
+    /// degrades export to 8-bit, it never corrupts output.
     ///
     /// MUST be serialized on the calling CompositeService's compositor thread.
-    /// Isolated export services use their private converter and command pool;
-    /// legacy live services retain the shared GpuContext path.
     std::shared_ptr<CachedFrame> tryBuild16fPassthrough(int64_t tick,
                                                         uint32_t outW, uint32_t outH,
                                                         bool preserveAlpha = true);
@@ -821,15 +815,6 @@ private:
     [[nodiscard]] std::shared_ptr<SpineRenderer> renderSpineRenderer(
         uint32_t width, uint32_t height,
         const std::string& contentKey = std::string{});
-    [[nodiscard]] std::shared_ptr<Nv12Converter> renderNv12Converter(uint32_t width, uint32_t height);
-
-    // Phase 4.2 — dedicated decoder for the export 16F passthrough, reused
-    // across frames of the same source (reopened on path change).  Separate
-    // from the MediaPool decoders (which serve the 8-bit path); only ever
-    // touched on the compositor thread by tryBuild16fPassthrough.
-    std::unique_ptr<VideoDecoder> m_passthroughDecoder;
-    std::string                   m_passthroughDecoderPath;
-    int64_t                       m_passthroughLastFrame{-1};  // sequential-decode cursor
 
     // External dependencies (non-owning)
     Timeline*  m_timeline{nullptr};

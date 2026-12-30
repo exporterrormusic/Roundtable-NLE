@@ -1,0 +1,93 @@
+{
+  "name": "Bready (Wide)",
+  "show": "ROUNDTABLE TALK",
+  "cameraZoom": 1.000000,
+  "cameraX": 0.000000,
+  "cameraY": 0.000000,
+  "backgrounds": [
+    {
+      "path": "TABLE_OVERLAY.png",
+      "posX": 0.499734,
+      "posY": 0.494975,
+      "scale": 1.020703,
+      "opacity": 1.000000,
+      "nativeWidth": 0,
+      "nativeHeight": 0,
+      "visible": true,
+      "layerType": "image",
+      "inPoint": 0.000000,
+      "outPoint": 0.000000,
+      "cropLeft": 0.000000,
+      "cropRight": 0.000000,
+      "cropTop": 0.000000,
+      "cropBottom": 0.000000,
+      "blur": 0.000000
+    },
+    {
+      "path": "TABLE_LARGE_FINAL.png",
+      "posX": 0.499734,
+      "posY": 0.494975,
+      "scale": 1.020703,
+      "opacity": 1.000000,
+      "nativeWidth": 0,
+      "nativeHeight": 0,
+      "visible": true,
+      "layerType": "image",
+      "inPoint": 0.000000,
+      "outPoint": 0.000000,
+      "cropLeft": 0.000000,
+      "cropRight": 0.000000,
+      "cropTop": 0.000000,
+      "cropBottom": 0.000000,
+      "blur": 0.000000
+    }
+  ],
+  "characters": [
+    {
+      "characterName": "Bready_ Santa Stollen",
+      "outfit": "default",
+      "stance": "default",
+      "animation": "idle",
+      "isTalking": true,
+      "posX": 0.772589,
+      "posY": 0.628512,
+      "scale": 0.821107,
+      "rotation": 0.000000,
+      "flipX": true,
+      "flipY": false,
+      "opacity": 1.000000,
+      "cropLeft": 0.000000,
+      "cropRight": 0.000000,
+      "cropTop": 0.000000,
+      "cropBottom": 25.338491,
+      "blur": 0.000000,
+      "visible": true
+    },
+    {
+      "characterName": "HIDDEN NPC_ TBA (c9043)",
+      "outfit": "default",
+      "stance": "default",
+      "animation": "idle",
+      "isTalking": false,
+      "posX": 0.334000,
+      "posY": 0.561000,
+      "scale": 0.765000,
+      "rotation": 0.000000,
+      "flipX": false,
+      "flipY": false,
+      "opacity": 1.000000,
+      "cropLeft": 0.000000,
+      "cropRight": 0.000000,
+      "cropTop": 0.000000,
+      "cropBottom": 0.000000,
+      "blur": 0.000000,
+      "visible": true
+    }
+  ],
+  "layerOrder": [
+    {"type": "bg", "index": 0},
+    {"type": "ch", "index": 1},
+    {"type": "ch", "index": 0},
+    {"type": "bg", "index": 1}
+  ]
+}

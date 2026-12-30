@@ -24,9 +24,11 @@
 
 #pragma once
 
+#include "PictureThread.h"
 #include "timeline/Marker.h"
 
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -79,11 +81,20 @@ public:
     /// Set the shared AudioEngine for source clip playback.
     void setAudioEngine(AudioEngine* engine);
 
-    /// Callback type for rendering a nested sequence frame.
+    /// A picture for the viewport. One that isn't complete has a stand-in for
+    /// media still being decoded, so the monitor asks for it again.
+    struct Picture {
+        std::shared_ptr<CachedFrame> frame;
+        bool complete{true};
+    };
+    /// Draws one picture, on the monitor's picture thread.
+    using PictureJob = std::function<Picture()>;
+
+    /// Makes the job that draws a nested sequence at a tick (on the UI thread;
+    /// empty if there is nothing to draw).
     using SequenceFrameProvider = std::function<
-        std::shared_ptr<CachedFrame>(int64_t tick, uint32_t w, uint32_t h,
-                                     bool scrub, ResolutionTier tier,
-                                     bool still)>;
+        PictureJob(int64_t tick, uint32_t w, uint32_t h,
+                   bool scrub, ResolutionTier tier, bool still)>;
 
     /// Resolves the inner sequence's Timeline lazily so the source monitor
     /// never holds a stale pointer when the project changes.
@@ -123,6 +134,10 @@ public:
 
     /// Clear the current clip from the monitor.
     void clearClip();
+
+    /// Return once no picture is being drawn, and show none that was. For
+    /// before the compositor loses its sequence, or goes.
+    void finishDrawing();
 
     /// Is a clip currently loaded?
     [[nodiscard]] bool hasClip() const noexcept { return m_hasClip; }
@@ -287,7 +302,18 @@ private slots:
 private:
     void resizeEvent(QResizeEvent* event) override;
     void setupUI();
-    void updateFrameDisplay();
+    /// Show what the playhead is on now. `poll`: the poll timer asks, so only
+    /// if that isn't on screen or under way yet.
+    void updateFrameDisplay(bool poll = false);
+    struct PictureKey {
+        int64_t        position{-1};   ///< source frame, or a sequence's tick
+        ResolutionTier tier{};
+        uint32_t       width{0};       ///< of a sequence's picture
+        bool           parked{false};
+        bool operator==(const PictureKey&) const = default;
+    };
+    bool wantsPicture(const PictureKey& key);
+    void requestPicture(PictureJob draw);
     void updateTimecodeDisplay();
     void exportViewportFrame();
     void loadWaveformAsync();
@@ -393,8 +419,8 @@ private:
     std::shared_ptr<std::vector<float>> m_scrubAudioSamples;
     uint32_t          m_scrubAudioChannels{0};
     int64_t           m_scrubAudioStartFrame{0};
-    int               m_scrubSettleCounter{0}; ///< Post-scrub poll countdown
     bool              m_scrubQualityActive{false}; ///< Use reduced quality while drag-scrubbing
+    QElapsedTimer     m_sinceScrub;                ///< since the last scrub event
 
     // Audio engine state management
     AVSyncClock*      m_savedSyncClock{nullptr};
@@ -413,6 +439,13 @@ private:
     SequenceTimelineGetter m_seqTimelineGetter;
     std::unique_ptr<AudioPlaybackService> m_seqAudioPlayback;
     bool              m_seqAudioWindowRefreshScheduled{false};
+
+    // The picture asked for last. Heavy footage and sequences take longer
+    // than the window may stall, so they are drawn on a thread.
+    PictureKey        m_pictureKey;
+    bool              m_pictureComplete{true};
+    QElapsedTimer     m_pictureAge;            ///< since it was first asked for
+    PictureThread     m_pictures{"Source Monitor"};   ///< last: joined first
 };
 
 } // namespace rt

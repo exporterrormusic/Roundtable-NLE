@@ -8,7 +8,8 @@
  *      machine: catches clip-start jitter, cadence, trim and cut mistakes);
  *   2. preview == export ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â each frame is rendered by a preview compositor
  *      (the paused Program Monitor's request) and by an ExportRenderSession
- *      from the same published snapshot, and must be byte-identical;
+ *      from the same published snapshot, and must be byte-identical when
+ *      both use GPU source conversion. Software conversion is checked below;
  *   3. golden images ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â small reference PNGs in tests/golden, compared with
  *      a tolerance. These are per machine: after a GPU/driver change, or to
  *      accept an intended visual change, re-run with ROUNDTABLE_GOLDEN_UPDATE=1
@@ -362,6 +363,9 @@ struct Scene
         publisher.bind(project.get(), &seq());
         publisher.publish();
         exportSnapshot = std::make_shared<RenderSnapshot>(*publisher.latest());
+        // Match the hardware encoder's source conversion to the preview.
+        // Keep the byte-for-byte comparison independent of swscale rounding.
+        exportSnapshot->gpuSourceConvert = true;
         exportSnapshot->rangeStartTick = 0;
         exportSnapshot->rangeEndTick = seconds(30);
     }
@@ -669,6 +673,35 @@ void driveParams(Effect& effect)
 } // namespace
 
 // ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ A. Frame identity ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
+
+TEST(GoldenFrames, SoftwareConversionMatchesPreviewWithinOneCodeValue)
+{
+    REQUIRE_GPU();
+    Scene scene;
+    auto* track = scene.seq().addVideoTrack("V1");
+    addIndexedVideo(*track, 30, 0, frames(kVideoFrames));
+    scene.publish();
+    scene.exportSnapshot->gpuSourceConvert = false;
+    // Export first, before the monitor can populate the shared frame cache.
+    std::string why;
+    const auto exported = renderExport(scene, frames(37), &why);
+    ASSERT_TRUE(exported) << why;
+    const auto previewed = renderPreview(scene, frames(37), &why);
+    ASSERT_TRUE(previewed) << why;
+    EXPECT_EQ(frameIndexOf(*exported), 37);
+    EXPECT_EQ(frameIndexOf(*previewed), 37);
+    ASSERT_EQ(exported->width, previewed->width);
+    ASSERT_EQ(exported->height, previewed->height);
+    int maxDiff = 0;
+    for (uint32_t y = 0; y < exported->height; ++y)
+        for (uint32_t x = 0; x < exported->width; ++x) {
+            const auto* a = pixelAt(*exported, x, y);
+            const auto* b = pixelAt(*previewed, x, y);
+            for (int c = 0; c < 4; ++c)
+                maxDiff = std::max(maxDiff, std::abs(a[c] - b[c]));
+        }
+    EXPECT_LE(maxDiff, 1);
+}
 
 TEST(GoldenFrames, PlainClipShowsEverySourceFrameInOrder)
 {

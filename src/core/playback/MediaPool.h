@@ -19,10 +19,10 @@
 #include "cache/FrameCache.h"
 #include "cache/DiskFrameCache.h"
 #include "EngineContracts.h"
-#include "FrameScheduler.h"
 #include "decode/VideoDecoder.h"
 #include "PerformanceProfile.h"
 #include "playback/DecodeAheadPlan.h"
+#include "playback/RequestTrail.h"
 
 #include <atomic>
 #include <chrono>
@@ -58,6 +58,7 @@ using MediaPathState = ResourceLoadState;
 // member below only needs the complete type at the point its destructor
 // is instantiated (MediaPool.cpp).
 class PrefetchTexturePool;
+class GpuPictureMemory;
 
 // convertDecodedToCacheGpu takes a reference to
 // per-worker Vulkan state.  Definition lives in MediaPoolPrefetchGpu.h
@@ -134,12 +135,6 @@ struct MediaEntry
     /// Diagnostic: tracks which decode path has been logged (0 = none).
     /// Prevents spamming logs — each path logs only once per handle.
     int                            decodePathLogged{0};
-
-    /// Loop pre-decode: when a short video (≤LOOP_PREDECODE_MAX_FRAMES) is
-    /// first accessed, a background thread decodes ALL frames sequentially
-    /// and populates the FrameCache.  Random-access playback then becomes
-    /// 100% cache hits.  This is the #1 performance fix for looping idles.
-    bool                           loopPreDecodeStarted{false};
 };
 
 /// Pool of reusable pixel buffers to avoid per-frame 14.7 MB heap allocations.
@@ -191,7 +186,8 @@ enum class FramePolicy : uint8_t
     /// never a loop pre-decoded cache entry.
     ExactBlocking,
     /// Paused monitor: never blocks. Queues the exact frame and may return a
-    /// cached nearby/last-good stand-in meanwhile (result.exact == false).
+    /// cached nearby, last-good or blurrier stand-in meanwhile
+    /// (result.exact == false).
     ExactOrStandIn,
     /// Temporal endpoints: an exact cache hit or nothing; never blocks.
     ExactCacheOnly,
@@ -239,14 +235,37 @@ struct PrefetchTask
     /// stride/cooldown coalescing and are protected from a normal queue
     /// rebuild until a worker claims them.
     bool                   exactRequest{false};
-    /// True when this handle is a looping clip (loop pre-decode active).
-    /// Propagated into CachedFrame::isLoopFrame so the LRU protects it
-    /// against "behind playhead" eviction that would otherwise discard
-    /// the loop every iteration.
-    bool                   isLoop{false};
     /// True for export (forceExact) decodes: force native source dimensions
     /// regardless of the requested preview tier.
     bool                   exportFullRes{false};
+    /// Export to an encoder that takes more than 8 bits: deliver
+    /// CachedFrame::rgba16f, or nothing (getDeepColorFrame).
+    bool                   deepColor{false};
+};
+
+/// Whether an export's software decoder should run on frame threads. They are
+/// several times faster for pictures in a row, but each seek means opening the
+/// decoder again. So a file that is read backwards (a reversed clip seeks for
+/// every frame) is better off on slice threads, until it is read in order
+/// again.
+struct FrameThreadPolicy
+{
+    static constexpr int kRun           = 12;   ///< pictures in a row worth reopening for
+    static constexpr int kShortRunLimit = 8;    ///< short runs in a row, then slice threads
+
+    int run{0};         ///< pictures in a row since the last seek
+    int shortRuns{0};   ///< seeks in a row that came before kRun pictures
+
+    void noteSeek() noexcept
+    {
+        shortRuns = run >= kRun ? 0 : shortRuns + 1;
+        run = 0;
+    }
+    void noteNext() noexcept { ++run; }
+    [[nodiscard]] bool wanted() const noexcept
+    {
+        return run >= kRun || shortRuns < kShortRunLimit;
+    }
 };
 
 /// Per-handle state for the prefetch worker (separate decoder, sws ctx).
@@ -281,9 +300,7 @@ struct PrefetchDecoderState
     /// Software decode is frame-threaded. Such a decoder is reopened instead
     /// of flushed when it has to seek (see decodePrefetchFrame).
     bool                           frameThreaded{false};
-    /// Seeks this frame-threaded decoder has made; past a few (a reversed
-    /// clip seeks every frame) it reopens slice-threaded for good.
-    int                            frameThreadedSeeks{0};
+    FrameThreadPolicy              frameThreadPolicy;
     /// This file's picture timestamps don't map onto frame numbers (a start
     /// offset, a gap): a precise seek landed off its target. decodePrefetchFrame
     /// stops checking labels against timestamps for it.
@@ -434,6 +451,13 @@ public:
         bool forceExact = false,
         bool gpuConvert = false);
 
+    /// getFrame(forceExact) for an encoder that takes more than 8 bits: the
+    /// picture at its own size as half floats (CachedFrame::rgba16f), without
+    /// `pixels`. Null when it can't be decoded, or no shader converts it
+    /// (Nv12Converter::handles).
+    [[nodiscard]] std::shared_ptr<CachedFrame> getDeepColorFrame(
+        MediaHandle handle, int64_t frameNumber);
+
     /// Non-blocking frame access for playback.
     /// Returns a cached frame (exact or nearby) WITHOUT ever decoding inline.
     /// On miss, schedules urgent prefetch and returns nullptr so the
@@ -471,6 +495,12 @@ public:
                           int count = perfProfile().prefetchAheadFrames,
                           bool urgent = false,
                           ResolutionTier tier = ResolutionTier::Full);
+
+    /// Seed an upcoming cut without moving the playhead of an active take from the same file.
+    void prefetchCutFrame(MediaHandle handle, int64_t frameNumber, ResolutionTier tier)
+    {
+        scheduleExactPrefetch(handle, frameNumber, tier, /*upcoming=*/true);
+    }
 
     /// Set project frame rate so prefetch can skip unnecessary source frames.
     void setProjectFps(double fps);
@@ -550,6 +580,7 @@ public:
         std::atomic<uint64_t> totalMisses{0};       // nullptr returned (compositor skips layer)
         std::atomic<uint64_t> totalRequests{0};     // total getFrame + tryGetFrame calls
         std::atomic<uint64_t> prefetchScheduled{0}; // prefetch tasks enqueued
+        std::atomic<uint64_t> prefetchTooLate{0};   // decode-ahead frames skipped: playback was past them
         std::atomic<uint64_t> avgDecodeUs{0};       // rolling average decode time in microseconds
         // UPGRADE_PLAN Phase 9: per-window counts of decode dispatch.
         // gpuResidentDecoded covers convertDecodedToCacheGpu successes;
@@ -603,13 +634,6 @@ public:
 
     /// Get the disk cache (may be null).
     [[nodiscard]] DiskFrameCache* diskCache() const noexcept;
-
-    // ── Frame Scheduler ──────────────────────────────────────────────
-    /// Access the frame scheduler used to prioritise and bound decode work.
-    /// The scheduler mediates between frame consumers and decode workers,
-    /// enforcing lookahead limits and cancelling stale work on seek.
-    [[nodiscard]] FrameScheduler& scheduler() noexcept;
-    [[nodiscard]] const FrameScheduler& scheduler() const noexcept;
 
     /// Quick non-blocking probe: is this exact (handle, frame, tier) in the
     /// in-memory FrameCache right now? Used by play-start preroll to wait
@@ -676,7 +700,7 @@ private:
     /// Unlike schedulePrefetch(), this does not stride or honor the rebuild
     /// cooldown, so adjacent N/N+1 requests cannot suppress one another.
     void scheduleExactPrefetch(MediaHandle handle, int64_t frameNumber,
-                               ResolutionTier tier);
+                               ResolutionTier tier, bool upcoming = false);
     /// Per-worker GPU state is passed in as a pointer so it can be null
     /// for the scrub-path caller (MediaPoolFrame.cpp) that has no worker.
     /// Defined nullable for forward-compatibility; the dispatch helper
@@ -685,22 +709,41 @@ private:
         MediaHandle handle, int64_t frameNumber, ResolutionTier tier,
         FramePolicy policy, bool singleFrameMedia, bool gpuConvert);
 
+    /// What a decode on the calling thread is for.
+    enum class InlineDecode : uint8_t
+    {
+        Scrub,
+        Export,            ///< converted on the CPU
+        ExportGpu,         ///< ... on the GPU
+        ExportDeepColor,   ///< ... to CachedFrame::rgba16f
+    };
+    /// Decode a frame now, on the file's scrub or export decoder. Its result
+    /// goes into no cache.
+    std::shared_ptr<CachedFrame> decodeInline(
+        MediaHandle handle, const std::shared_ptr<MediaRevision>& revision,
+        int64_t frameNumber, ResolutionTier tier, InlineDecode purpose);
+
     std::shared_ptr<CachedFrame> decodePrefetchFrame(
         PrefetchDecoderState& state, const PrefetchTask& task,
         WorkerGpuState* wgs = nullptr);
     std::shared_ptr<CachedFrame> convertDecodedToCache(
         PrefetchDecoderState& state, const PrefetchTask& task,
         DecodedFrame& decoded, int64_t frameNumber);
+    /// For PrefetchTask::deepColor. Waits for the GPU. In
+    /// MediaPoolPrefetchConvertGpu.cpp.
+    std::shared_ptr<CachedFrame> convertDecodedToRgba16f(
+        PrefetchDecoderState& state, const PrefetchTask& task,
+        DecodedFrame& decoded, WorkerGpuState* wgs);
 
 public:
     /// UPGRADE_PLAN Phase 4: GPU-resident sibling of convertDecodedToCache.
-    /// Routes the NV12/YUV420P → BGRA conversion through Nv12Converter and
-    /// writes the result into a per-frame pooled VkImage, so the
-    /// compositor can sample without a CPU↔GPU round-trip.  Falls back to
-    /// nullptr on any eligibility failure (packed-alpha, headless build,
-    /// unsupported format, device-lost, etc.); callers must respond by
-    /// calling the CPU convertDecodedToCache.  Definition in
-    /// MediaPoolPrefetchConvertGpu.cpp.
+    /// Routes the YUV → BGRA conversion (every layout Nv12Converter handles)
+    /// through Nv12Converter and writes the result into
+    /// a per-frame pooled VkImage, so the compositor can sample without a
+    /// CPU↔GPU round-trip.  Falls back to nullptr on any eligibility failure
+    /// (packed-alpha, headless build, unsupported format, device-lost, etc.);
+    /// callers must respond by calling the CPU convertDecodedToCache.
+    /// Definition in MediaPoolPrefetchConvertGpu.cpp.
     ///
     /// Public so the free dispatch helper tryConvertDecodedToCacheGpu
     /// (MediaPoolPrefetchGpu.h) can call it without `friend` noise.
@@ -779,7 +822,8 @@ private:
     std::shared_ptr<FrameCache>                     m_cache;
     std::shared_ptr<DiskFrameCache>                 m_diskCache;
     std::shared_ptr<PixelBufferPool>                m_pixelPool;
-    FrameScheduler                                  m_scheduler;
+    /// Where software decoders put their pictures, for the GPU to read there.
+    std::shared_ptr<GpuPictureMemory>               m_pictureMemory;
     uint64_t                                        m_nextHandle{1};
 
     // Shared timeline semaphore for cross-queue
@@ -824,9 +868,22 @@ private:
     mutable std::mutex                                 m_rateHintMutex;
     std::unordered_map<MediaHandle, ClipRateHint>      m_rateHints;  ///< by m_rateHintMutex
 
-    // Per-handle cooldown to avoid rebuilding the queue every frame tick.
-    // Protected by m_prefetchMutex.
-    std::unordered_map<MediaHandle, std::chrono::steady_clock::time_point> m_lastScheduleTime;
+    void notePlaybackRequest(MediaHandle handle, int64_t frame);
+    /// Is playback past `frame` of the task's file already? With `decodeTime`:
+    /// will it be, once the frame is decoded?
+    [[nodiscard]] bool playbackIsPast(
+        const PrefetchTask& task, int64_t frame,
+        std::optional<RequestTrail::Clock::duration> decodeTime = std::nullopt) const;
+    std::unordered_map<MediaHandle, RequestTrail>      m_requestTrails;  ///< by m_rateHintMutex
+
+    /// The last decode-ahead plan of a file. Protected by m_prefetchMutex.
+    struct LastPlan {
+        /// When: a cooldown avoids rebuilding the queue every frame tick.
+        std::chrono::steady_clock::time_point at;
+        /// The last frame it covers (all of them, until it is made).
+        int64_t through{INT64_MAX};
+    };
+    std::unordered_map<MediaHandle, LastPlan> m_lastPlan;
     // Last frame requested per handle: the reference for pruning, ordering
     // and loop start. Frame numbers of different files are unrelated, so a
     // pool-wide playhead dropped and misordered other files' decode-ahead.

@@ -202,18 +202,21 @@ TEST_F(ProjectPanelTest, CaptureOwnsOnlyTaggedSidecarsAndPreservesNeighboringMed
     const auto externalBefore = contents(unrelated);
     QImage image(32, 20, QImage::Format_ARGB32);
     image.fill(Qt::red);
-    panel->setThumbnailFromImage(managed.name, image);
+    const auto capture = [&](const QString& name, const QString& file) {
+        return rt::ProjectPanel::writeThumbnail(panel->thumbnailPathForProject(name, file), image);
+    };
+    EXPECT_FALSE(capture(managed.name, {}));
     EXPECT_FALSE(QFileInfo::exists(owned));
-    panel->setThumbnailFromImage(external.name, image, external.filePath);
+    EXPECT_FALSE(capture(external.name, external.filePath));
     EXPECT_EQ(contents(unrelated), externalBefore);
     EXPECT_TRUE(rt::ProjectPanel::readThumbnail(external.filePath).isNull());
     EXPECT_EQ(rt::ProjectPanel::readThumbnail(managed.filePath).pixelColor(0, 0), QColor(Qt::green));
-    panel->setThumbnailFromImage(managed.name, image, managed.filePath);
+    EXPECT_TRUE(capture(managed.name, managed.filePath));
     ASSERT_TRUE(rt::ProjectPanel::isProjectThumbnail(owned));
     EXPECT_EQ(rt::ProjectPanel::readThumbnail(managed.filePath).pixelColor(0, 0), QColor(Qt::red));
     ASSERT_TRUE(old.save(owned)); // another application replaced the sidecar
     const auto replaced = contents(owned);
-    panel->setThumbnailFromImage(managed.name, image, managed.filePath);
+    EXPECT_FALSE(capture(managed.name, managed.filePath));
     EXPECT_EQ(contents(owned), replaced);
     EXPECT_EQ(contents(png), pngBefore);
     EXPECT_EQ(contents(jpg), jpgBefore);

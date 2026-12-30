@@ -19,10 +19,13 @@
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
 #include "timeline/SequenceClip.h"
+#include "cache/FrameCache.h"
+#include "../gpu/IndexedVideoFixture.h"
 
 #include <QApplication>
 #include <QColor>
 #include <QImage>
+#include <QMouseEvent>
 #include <QSignalSpy>
 #include <QTabBar>
 #include <QLineEdit>
@@ -453,6 +456,65 @@ TEST(ThumbnailGrid, ClearItems)
     EXPECT_EQ(grid.selectedIndex(), -1);
 }
 
+#ifdef ROUNDTABLE_HAS_FFMPEG
+TEST(ThumbnailGrid, HoveringShowsTheVideoWithoutHoldingUpTheWindow)
+{
+    QTemporaryDir folder;
+    ASSERT_TRUE(folder.isValid());
+    const std::string path = folder.filePath("clip.mp4").toStdString();
+    ASSERT_TRUE(rt_test::writeIndexedVideo(path));
+    rt::MediaPool pool(std::make_shared<rt::FrameCache>(64ull << 20));
+    rt::ThumbnailGrid grid;
+    grid.setMediaPool(&pool);
+    grid.addItem(path, rt::MediaType::Video, pool.open(path));
+    auto still = std::make_shared<rt::Thumbnail>();
+    still->width = 2;
+    still->height = 1;
+    still->stride = 8;
+    still->pixels.assign(8, 128);
+    still->valid = true;
+    grid.mutableItems()[0].thumbnail = still;
+    grid.resize(300, 300);
+    grid.show();
+
+    // The picture under the mouse has the number of its frame in stripes.
+    const QRect cell(8 + 4, 8 + 2, grid.cellWidth() - 6, 120 - 4);   // as paintEvent() lays it out
+    const auto hover = [&](double along) {
+        const QPointF at(cell.left() + along * cell.width(), cell.center().y());
+        QMouseEvent move(QEvent::MouseMove, at, grid.mapToGlobal(at), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&grid, &move);
+    };
+    const auto frame = [&] {
+        const QImage shown = grid.grab().toImage();
+        int index = 0;
+        for (int bit = 0; bit < rt_test::kBits; ++bit) {
+            const int x = cell.left() + (2 * bit + 1) * cell.width() / (2 * rt_test::kBits);
+            const QColor color = shown.pixelColor(QPoint(x, cell.center().y()) * shown.devicePixelRatio());
+            if (color.green() > 60 && color.green() < 195) return -1;   // the still picture
+            if (color.green() > 128) index |= 1 << bit;
+        }
+        return index;
+    };
+    const auto showsFrameAt = [&](double along) {
+        return std::abs(frame() - along * (rt_test::kFrames - 1)) <= 2;
+    };
+    ASSERT_EQ(frame(), -1);
+    hover(0.125);   // where two stripes meet: the position line hides nothing
+    EXPECT_EQ(frame(), -1) << "the window waited for the decoder";
+    for (const double along : {0.25, 0.5, 0.75}) hover(along);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return showsFrameAt(0.75); }));
+    hover(0.25);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return showsFrameAt(0.25); }));
+
+    // Gone before the picture came: it must not show.
+    hover(0.5);
+    QEvent leave(QEvent::Leave);
+    QCoreApplication::sendEvent(&grid, &leave);
+    QTest::qWait(100);
+    EXPECT_EQ(frame(), -1);
+}
+#endif
+
 TEST(ThumbnailGrid, Selection)
 {
     rt::ThumbnailGrid grid;
@@ -659,7 +721,6 @@ TEST(ProjectBin, Construction)
     EXPECT_NE(bin.grid(), nullptr);
     EXPECT_NE(bin.searchField(), nullptr);
     EXPECT_NE(bin.zoomSlider(), nullptr);
-    EXPECT_EQ(bin.activeTabType(), rt::MediaType::Unknown); // All
 }
 
 TEST(ProjectBin, RecognizesGeneratedBarsAndToneAssets)

@@ -54,7 +54,9 @@ public:
     /// on an in-memory miss.  The on-disk key is (tick, tier, configHash) — it
     /// is content-addressed, so a file is valid for ANY session whose config
     /// hashes equal (an edit changes the hash → a different file → never stale).
-    /// Seeds the in-memory index by scanning `dir`.  Safe to call once at init.
+    /// Seeds the in-memory index by scanning `dir`, and deletes in the
+    /// background what an older kRenderStateHashVersion left there: nothing
+    /// can ask for it any more.  Safe to call once at init.
     void enableDiskCache(const std::filesystem::path& dir, size_t budgetBytes);
 
     /// Store the composited frame for (tick, tier), produced under configHash.
@@ -166,7 +168,8 @@ private:
         const std::filesystem::path& path, const DiskKey& k) const;
     void enqueueDiskWrite(const DiskKey& k, std::shared_ptr<CachedFrame> frame);
     void diskWriterLoop(std::stop_token stop);
-    void scanDiskCache();              // rebuild index + used-bytes from dir
+    /// Rebuild index + used-bytes from dir; returns the outdated files there.
+    [[nodiscard]] std::vector<std::filesystem::path> scanDiskCache();
     void enforceDiskBudget();          // LRU-by-mtime delete when over budget
 
     bool                  m_diskEnabled{false};

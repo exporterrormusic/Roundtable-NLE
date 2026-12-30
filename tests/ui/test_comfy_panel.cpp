@@ -1,5 +1,5 @@
 /*
- * test_comfy_panel.cpp — COMFYUI page: assembling chosen renders onto a
+ * test_comfy_panel.cpp — ASSEMBLE page: assembling chosen renders onto a
  * timeline (order, tail-pad trim, key, fill-width placement, backgrounds,
  * linked audio, segment markers, one-step undo).
  */
@@ -23,6 +23,7 @@
 #include "playback/PlaybackController.h"
 #include "panels/monitors/SourceMonitor.h"
 #include "panels/audio/AudioSync.h"
+#include "panels/audio/ShotLookDialog.h"
 #include "panels/audio/VideoFrameGrabber.h"
 #include "panels/comfy/ComfyPanel.h"
 #include "widgets/VideoFrameView.h"
@@ -38,6 +39,10 @@
 #include <QTimer>
 #include <QFileInfo>
 #include <QImage>
+#include <QLabel>
+#include <QListWidget>
+#include <QSlider>
+#include <QMenu>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QHeaderView>
@@ -54,7 +59,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
+#include <optional>
 
 using namespace rt;
 
@@ -225,6 +232,7 @@ TEST_F(ComfyPanelTest, NavigationAndEmptyEditsLeavePipelineUnexposed)
         + row("WIDE", "", "First line.") + row("CLOSE-UP", "", "Second line.")
         + "</table></body></html>";
     ASSERT_TRUE(sync.loadScript(html.toStdString(), "read-only-shots"));
+    sync.pipeline().direct.setAll(false);
     const auto before = sync.serializeToBlob();
     sync.writableAccesses = 0;
     ComfyPanel panel(&sync);
@@ -237,7 +245,7 @@ TEST_F(ComfyPanelTest, NavigationAndEmptyEditsLeavePipelineUnexposed)
     auto* seed = panel.findChild<QLineEdit*>("comfyShotSeed");
     ASSERT_NE(seed, nullptr);
     emit seed->editingFinished();
-    for (const QString& page : {QStringLiteral("SETTINGS"), QStringLiteral("QUEUE"), QStringLiteral("SHOTS")}) {
+    for (const QString& page : {QStringLiteral("SETTINGS"), QStringLiteral("QUEUE"), QStringLiteral("REVIEW")}) {
         const auto buttons = panel.findChildren<QPushButton*>();
         auto button = std::find_if(buttons.begin(), buttons.end(), [&](const auto* b) { return b->text() == page; });
         ASSERT_NE(button, buttons.end());
@@ -255,6 +263,7 @@ TEST_F(ComfyPanelTest, LateEditsCannotAttachToAnotherSessionWithTheSameShotKey)
     const QString html = "<html><body><table>" + row("SHOT", "ACTION", "SCRIPT")
         + row("WIDE", "", "Repeated line.") + "</table></body></html>";
     ASSERT_TRUE(sync.loadScript(html.toStdString(), "first-session"));
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     panel.refresh();
     const auto batchSession = sync.sessionGeneration();
@@ -263,6 +272,7 @@ TEST_F(ComfyPanelTest, LateEditsCannotAttachToAnotherSessionWithTheSameShotKey)
     seed->setText("123");
     sync.resetForNewProject();
     ASSERT_TRUE(sync.loadScript(html.toStdString(), "first-session"));
+    sync.pipeline().direct.setAll(false);
     ASSERT_NE(sync.sessionGeneration(), batchSession);
     sync.writableAccesses = 0;
     // A queued render completion and a focus-out from the old controls both
@@ -298,6 +308,7 @@ TEST_F(ComfyPanelTest, PaintsTransparencyOntoEveryFrameOfANewRender)
     auto& shot = sync.pipeline().shots[sync.showShots().front().key];
     shot.renders.push_back({source.toStdString()});
     shot.renders.front().trimOut = 0.75;
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     panel.show();
     panel.refresh();
@@ -370,6 +381,7 @@ TEST_F(ComfyPanelTest, InputPreviewPlaysTheSelectedTakesAudio)
         ASSERT_TRUE(sync.loadScript(html.toStdString(), "preview-audio-test"));
         sync.attachGeneratedAudio(video, QString::fromLatin1(kShotScriptCharacter), "First line.", 1, "INTRO", 2);
     }
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     panel.refresh();
     auto* play = panel.findChild<QPushButton*>("comfyShotPlay");
@@ -391,6 +403,7 @@ TEST_F(ComfyPanelTest, H3ShowsFixed24FpsAndRestoresScailShotRate)
     const auto shots = sync.showShots();
     ASSERT_EQ(shots.size(), 1u);
     sync.pipeline().shots[shots[0].key].fps = 12;
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     panel.refresh();
     auto* engine = panel.findChild<QComboBox*>("comfyEngine");
@@ -425,6 +438,7 @@ TEST_F(ComfyPanelTest, ShotsPageSeedFieldSetsAndClearsTheShotsSeed)
     const auto shots = sync.showShots();
     ASSERT_EQ(shots.size(), 1u);
     sync.pipeline().seed = 77;
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     panel.refresh();
     auto* seed = panel.findChild<QLineEdit*>("comfyShotSeed");
@@ -486,6 +500,7 @@ TEST_F(ComfyPanelTest, AssemblesChosenRendersOntoTheTimeline)
 
     Timeline timeline;
     CommandStack stack;
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     QString note;
     ASSERT_EQ(panel.assembleIntoTimeline(&timeline, &stack, &note), 3) << note.toStdString();
@@ -560,12 +575,21 @@ TEST_F(ComfyPanelTest, AssemblesChosenRendersOntoTheTimeline)
     state.background = makeRender("background.mp4").toStdString();
     ASSERT_FALSE(state.background.empty());
     state.closeUpBackgroundZoom = 2.0;
-    auto* x = panel.findChild<QDoubleSpinBox*>("comfyBackgroundPositionX");
-    auto* y = panel.findChild<QDoubleSpinBox*>("comfyBackgroundPositionY");
-    ASSERT_NE(x, nullptr);
-    ASSERT_NE(y, nullptr);
-    x->setValue(1905.8);
-    y->setValue(1069.7);
+    sync.show();
+    ASSERT_TRUE(sync.usesShowAssembly());
+    auto* background = sync.findChild<QPushButton*>("showBackground");
+    ASSERT_TRUE(background && background->isVisible() && background->menu());
+    QTimer::singleShot(0, &sync, [] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* x = dialog->findChild<QDoubleSpinBox*>("backgroundPositionX");
+        auto* y = dialog->findChild<QDoubleSpinBox*>("backgroundPositionY");
+        if (!x || !y) { dialog->reject(); return; }
+        x->setValue(1905.8);
+        y->setValue(1069.7);
+        dialog->accept();
+    });
+    background->menu()->actions().last()->trigger();
     EXPECT_NEAR(state.closeUpBackgroundOffsetX, 945.8, 1e-8);
     EXPECT_NEAR(state.closeUpBackgroundOffsetY, 529.7, 1e-8);
     ASSERT_EQ(panel.assembleIntoTimeline(&timeline, &stack, &note), 3);
@@ -616,6 +640,7 @@ TEST_F(ComfyPanelTest, AssembleWithoutRendersExplainsWhy)
     AudioSync sync;
     ASSERT_TRUE(sync.loadScript(html.toStdString(), "comfy-assemble-empty"));
     Timeline timeline;
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     QString note;
     EXPECT_EQ(panel.assembleIntoTimeline(&timeline, nullptr, &note), 0);
@@ -635,6 +660,7 @@ TEST_F(ComfyPanelTest, NativeAlphaSkipsKeyIncludingSavedTemplateEffects)
                               "Alpha character.", 1, "INTRO", 2.0);
     RenderVersion version; version.file = render.toStdString();
     sync.pipeline().shots[ScriptMatcher::normalize("Alpha character.")].renders.push_back(version);
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     const QString opaque = makeRender("opaque.mp4");
     const QString recipe = makeTimelineTemplate(opaque, makeTone("music.wav", 10));
@@ -654,6 +680,555 @@ TEST_F(ComfyPanelTest, NativeAlphaSkipsKeyIncludingSavedTemplateEffects)
                 }
         EXPECT_EQ(characters, 1);
     }
+}
+
+TEST_F(ComfyPanelTest, ScriptSyncFramesTheRecordingAndSyncsWholeShots)
+{
+    const QString recording = dir.filePath("avatar.mov");
+    const QString ffmpeg = QCoreApplication::applicationDirPath() + "/ffmpeg.exe";
+    if (!QFileInfo::exists(ffmpeg)) GTEST_SKIP() << "bundled ffmpeg not available";
+    ASSERT_EQ(QProcess::execute(ffmpeg, {"-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=red:s=216x384:r=30:d=4,format=rgba",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+        "-shortest", "-c:v", "png", "-c:a", "pcm_s16le", recording}), 0);
+    const QString background = dir.filePath("background.png");
+    QImage blue(1920, 1080, QImage::Format_RGB32);
+    blue.fill(Qt::blue);
+    ASSERT_TRUE(blue.save(background));
+    DirectFraming::setLastUsed(std::nullopt);
+    appSettings().remove("Show/lastUsedLooks");
+
+    AudioSync sync;
+    CommandStack stack;
+    sync.setCommandStack(&stack);
+    const char* lines[] = {"Welcome to the show.", "Let us talk about it.", "Goodbye."};
+    const auto script = ("<html><body><table>" + row("SHOT", "ACTION", "SCRIPT") + row("WIDE", "", lines[0])
+        + row("CLOSE-UP", "", lines[1]) + row("WIDE", "", lines[2]) + "</table></body></html>").toStdString();
+    ASSERT_TRUE(sync.loadScript(script, "framing-test"));
+    sync.pipeline().background = background.toStdString();
+    std::vector<SyncClip> takes;
+    for (int i = 0; i < 3; ++i) {
+        SyncClip take;
+        take.id = i + 1;
+        take.sourceFile = recording.toStdString();
+        take.character = kShotScriptCharacter;
+        take.start = i;
+        take.end = 1.0 + i;
+        take.transcript = take.editedText = lines[i];
+        take.matchState = 1;
+        take.confidence = 1.0f;
+        take.scriptLineNumber = i + 1;
+        takes.push_back(take);
+    }
+    sync.resize(1300, 900);
+    sync.show();
+    sync.setClipsForTesting(takes);
+    EXPECT_FALSE(sync.usesShowAssembly());   // nothing picked yet
+    for (auto& take : takes) take.matchState = 2;
+    sync.setClipsForTesting(takes);
+    EXPECT_TRUE(sync.usesShowAssembly());
+    sync.finishCardBuild();
+    const std::string closeUpKey = sync.showShots()[1].key;
+
+    // Pictures show the finished shot: background beside the recording.
+    auto* bar = sync.findChild<QWidget*>("episodeSettings");
+    ASSERT_TRUE(bar && bar->isVisible());
+    EXPECT_TRUE(bar->findChildren<VideoFrameView*>().isEmpty());
+    const auto shows = [](QWidget* w, double x, Qt::GlobalColor colour) {
+        const QImage shot = w->grab().toImage();
+        const QColor got = shot.pixelColor(static_cast<int>(shot.width() * x), shot.height() / 2), want(colour);
+        return std::abs(got.red() - want.red()) < 40 && std::abs(got.blue() - want.blue()) < 40 && got.green() < 40;
+    };
+    const auto cardPicture = [&]() -> VideoFrameView* {
+        for (auto* view : sync.findChildren<VideoFrameView*>())
+            if (view->size() == QSize(192, 108) && view->isVisible()) return view;
+        return nullptr;
+    };
+    ASSERT_TRUE(cardPicture());
+    EXPECT_TRUE(QTest::qWaitFor([&] {
+        return cardPicture() && shows(cardPicture(), 0.5, Qt::red) && shows(cardPicture(), 0.05, Qt::blue);
+    }, 15000));
+
+    // Opens the framing window with `click`, edits it, and closes it with OK.
+    const auto inDialog = [&](const std::function<void()>& click, const std::function<void(QDialog&)>& edit) {
+        bool done = false;
+        QTimer poll;
+        QObject::connect(&poll, &QTimer::timeout, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog || done) return;
+            auto* zoom = dialog->findChild<QDoubleSpinBox*>("lookZoom");
+            if (!zoom) zoom = dialog->findChild<QDoubleSpinBox*>("closeZoom");
+            if (!zoom || !zoom->isEnabled()) return;
+            done = true;
+            edit(*dialog);
+            if (dialog->isVisible()) dialog->accept();
+        });
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout,&QTimer::timeout,[] {
+            if (auto* d = qobject_cast<QDialog*>(QApplication::activeModalWidget())) d->reject();
+        });
+        timeout.start(8000);
+        poll.start(20);
+        click();
+        return QTest::qWaitFor([&] { return done && !QApplication::activeModalWidget(); }, 10000);
+    };
+    const auto framingOf = [&](const std::string& key, DirectShotType type) {
+        return sync.pipelineView().direct.framingFor(key, recording.toStdString(), type, 216, 384);
+    };
+    const auto original = framingOf(closeUpKey, DirectShotType::CloseUp);
+
+    auto* videoButton = sync.findChild<QPushButton*>("videoFraming");
+    ASSERT_TRUE(videoButton && videoButton->isVisible());
+    ASSERT_TRUE(inDialog([&] { videoButton->click(); }, [](QDialog& d) {
+        EXPECT_FALSE(d.findChild<QComboBox*>("framingRecording"));
+        EXPECT_FALSE(d.findChild<QPushButton*>("copyVideoFraming"));
+        EXPECT_TRUE(d.findChild<QDoubleSpinBox*>("wideZoom")->isVisible());
+        auto* canvas = d.findChild<QWidget*>("wideCanvas");
+        auto* undo = d.findChild<QPushButton*>("framingUndo");
+        auto* redo = d.findChild<QPushButton*>("framingRedo");
+        EXPECT_FALSE(undo->isEnabled());
+        const auto center = canvas->rect().center();
+        QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseMove(canvas, center + QPoint(10,5));
+        QTest::mouseMove(canvas, center + QPoint(20,10));
+        QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, center + QPoint(20,10));
+        EXPECT_TRUE(undo->isEnabled());
+        QTest::keyClick(canvas,Qt::Key_Z,Qt::ControlModifier);
+        EXPECT_FALSE(undo->isEnabled());
+        EXPECT_TRUE(redo->isEnabled());
+        auto* slider = d.findChild<QSlider*>("wideSlider");
+        const int initial = slider->value();
+        slider->setSliderDown(true);
+        slider->setValue(300);
+        slider->setValue(400);
+        slider->setSliderDown(false);
+        EXPECT_FALSE(redo->isEnabled());
+        QTest::keyClick(slider,Qt::Key_Z,Qt::ControlModifier);
+        EXPECT_EQ(slider->value(),initial);
+        EXPECT_FALSE(undo->isEnabled());
+        auto* close = d.findChild<QDoubleSpinBox*>("closeZoom");
+        const double originalZoom = close->value();
+        close->setFocus();
+        close->setValue(900.);
+        QTest::keyClick(close,Qt::Key_Z,Qt::ControlModifier);
+        EXPECT_EQ(close->value(),originalZoom);
+        QTest::keyClick(close,Qt::Key_Z,Qt::ControlModifier | Qt::ShiftModifier);
+        EXPECT_EQ(close->value(),900.);
+        d.findChild<QPushButton*>("resetClose")->click();
+        EXPECT_EQ(close->value(),originalZoom);
+        undo->click();
+        EXPECT_EQ(close->value(),900.);
+    }));
+    EXPECT_NEAR(framingOf(closeUpKey, DirectShotType::CloseUp).scale, 9.0, 1e-6);
+    EXPECT_TRUE(sync.pipelineView().direct.shots.empty());
+    EXPECT_FALSE(DirectFraming::lastUsed());
+    stack.undo();
+    EXPECT_EQ(framingOf(closeUpKey, DirectShotType::CloseUp), original);
+    stack.redo();
+    EXPECT_NEAR(framingOf(closeUpKey, DirectShotType::CloseUp).scale, 9.0, 1e-6);
+
+    // Typing commits the number, not the dialog. Keep the slider's release
+    // position even when the pointer leaves the track in the vertical axis.
+    double savedZoom = 0., savedX = 0., savedY = 0.;
+    ASSERT_TRUE(inDialog([&] { videoButton->click(); }, [&](QDialog& d) {
+        auto* zoom = d.findChild<QDoubleSpinBox*>("wideZoom");
+        auto* bar = d.findChild<QSlider*>("wideSlider");
+        ASSERT_TRUE(zoom && bar);
+        for (auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+            zoom->setFocus();
+            zoom->selectAll();
+            const int value = key == Qt::Key_Return ? 235 : 260;
+            QTest::keyClicks(zoom, QString::number(value));
+            QTest::keyClick(zoom, key);
+            ASSERT_TRUE(d.isVisible());
+            EXPECT_DOUBLE_EQ(zoom->value(), value);
+        }
+        const auto mid = bar->rect().center();
+        QTest::mousePress(bar, Qt::LeftButton, Qt::NoModifier, mid);
+        const auto end = mid + QPoint(25, 130);
+        QTest::mouseMove(bar, end);
+        QTest::mouseRelease(bar, Qt::LeftButton, Qt::NoModifier, end);
+        savedZoom = zoom->value();
+        EXPECT_NE(savedZoom, 260.);
+        EXPECT_NEAR(savedZoom, 100. * std::pow(10., bar->value()/1000.), .051);
+        QTest::keyClick(bar, Qt::Key_Z, Qt::ControlModifier);
+        EXPECT_DOUBLE_EQ(zoom->value(), 260.);
+        QTest::keyClick(bar, Qt::Key_Y, Qt::ControlModifier);
+        EXPECT_DOUBLE_EQ(zoom->value(), savedZoom);
+
+        for (bool horizontal : {true, false}) {
+            auto* number = d.findChild<QDoubleSpinBox*>(horizontal ? "wideX" : "wideY");
+            ASSERT_NE(number, nullptr);
+            auto* edit = number->findChild<QLineEdit*>();
+            ASSERT_NE(edit, nullptr);
+            const double before = number->value();
+            const QPoint start = edit->rect().center();
+            QTest::mousePress(edit, Qt::LeftButton, Qt::NoModifier, start);
+            for (int dx : {7, 15, 23}) QTest::mouseMove(edit, start + QPoint(dx, 0));
+            QTest::mouseRelease(edit, Qt::LeftButton, Qt::NoModifier, start + QPoint(23, 0));
+            const double moved = number->value();
+            EXPECT_GT(moved, before);
+            QTest::keyClick(number, Qt::Key_Z, Qt::ControlModifier);
+            EXPECT_DOUBLE_EQ(number->value(), before);
+            QTest::keyClick(number, Qt::Key_Y, Qt::ControlModifier);
+            EXPECT_DOUBLE_EQ(number->value(), moved);
+            (horizontal ? savedX : savedY) = moved;
+        }
+        d.findChild<QPushButton*>("applyFraming")->click();
+        EXPECT_FALSE(d.isVisible());
+    }));
+    ASSERT_TRUE(inDialog([&] { videoButton->click(); }, [&](QDialog& d) {
+        EXPECT_DOUBLE_EQ(d.findChild<QDoubleSpinBox*>("wideZoom")->value(), savedZoom);
+        EXPECT_DOUBLE_EQ(d.findChild<QDoubleSpinBox*>("wideX")->value(), savedX);
+        EXPECT_DOUBLE_EQ(d.findChild<QDoubleSpinBox*>("wideY")->value(), savedY);
+    }));
+
+    const auto lineAction = [&]() -> QAction* {
+        auto* card = sync.findChild<QFrame*>("scriptCard_2");
+        return card ? card->findChild<QAction*>("frameThisLine") : nullptr;
+    };
+    ASSERT_TRUE(lineAction());
+    ASSERT_TRUE(inDialog([&] { lineAction()->trigger(); }, [](QDialog& d) {
+        EXPECT_FALSE(d.findChild<QPushButton*>("lookReset")->isEnabled());   // follows the look
+        auto* zoom = d.findChild<QDoubleSpinBox*>("lookZoom");
+        zoom->setValue(700.0);
+        QTest::keyClick(zoom,Qt::Key_Z,Qt::ControlModifier);
+        EXPECT_EQ(zoom->value(),900.);
+        EXPECT_FALSE(d.findChild<QPushButton*>("lookReset")->isEnabled());
+        QTest::keyClick(zoom,Qt::Key_Y,Qt::ControlModifier);
+        EXPECT_EQ(zoom->value(),700.);
+    }));
+    EXPECT_NEAR(framingOf(closeUpKey, DirectShotType::CloseUp).scale, 7.0, 1e-6);
+    EXPECT_NEAR(framingOf({}, DirectShotType::CloseUp).scale, 9.0, 1e-6);
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        auto* card = sync.findChild<QFrame*>("scriptCard_2");
+        auto* label = card ? card->findChild<QLabel*>("framingOrigin") : nullptr;
+        return label && label->text().contains("This line only");
+    }, 5000));
+
+    // Sync: the shots land as framed here, sound and background included.
+    ComfyPanel panel(&sync);
+    Timeline timeline;
+    QString note;
+    ASSERT_EQ(panel.assembleIntoTimeline(&timeline, &stack, &note), 3) << note.toStdString();
+    const auto place = placeFraming(216, 384, framingOf(closeUpKey, DirectShotType::CloseUp));
+    int closeUps = 0, sounds = 0, backgrounds = 0;
+    for (size_t t = 0; t < timeline.trackCount(); ++t)
+        for (size_t c = 0; c < timeline.track(t)->clipCount(); ++c) {
+            auto* clip = timeline.track(t)->clip(c);
+            sounds += dynamic_cast<AudioClip*>(clip) != nullptr;
+            auto* video = dynamic_cast<VideoClip*>(clip);
+            if (!video) continue;
+            backgrounds += video->mediaPath() == background.toStdString();
+            closeUps += video->mediaPath() == recording.toStdString()
+                     && std::abs(video->scaleX().defaultValue() - place.scale) < 1e-5f;
+        }
+    EXPECT_EQ(closeUps, 1);
+    EXPECT_EQ(sounds, 3);
+    EXPECT_GE(backgrounds, 1);
+
+    // Back to the look.
+    ASSERT_TRUE(lineAction());
+    ASSERT_TRUE(inDialog([&] { lineAction()->trigger(); }, [](QDialog& d) {
+        d.findChild<QPushButton*>("lookReset")->click();
+    }));
+    EXPECT_NEAR(framingOf(closeUpKey, DirectShotType::CloseUp).scale, 9.0, 1e-6);
+    EXPECT_TRUE(sync.pipelineView().direct.shots.empty());
+
+    // ComfyUI renders still sync from the same place.
+    sync.pipeline().direct.setAll(false);
+    sync.hide();
+    sync.show();
+    EXPECT_TRUE(bar->isVisible());
+    EXPECT_TRUE(sync.usesShowAssembly());
+    EXPECT_TRUE(QTest::qWaitFor([&] { return !lineAction(); }, 5000));
+
+    DirectFraming::setLastUsed(std::nullopt);
+    appSettings().remove("Show/lastUsedLooks");
+}
+
+TEST_F(ComfyPanelTest, ScriptSyncFramesOneVideoApartFromTheOthers)
+{
+    const QString ffmpeg = QCoreApplication::applicationDirPath() + "/ffmpeg.exe";
+    if (!QFileInfo::exists(ffmpeg)) GTEST_SKIP() << "bundled ffmpeg not available";
+    std::string videos[3];
+    for (int v = 0; v < 3; ++v) {
+        const QString path = dir.filePath(QString("recording-%1.mov").arg(v+1));
+        ASSERT_EQ(QProcess::execute(ffmpeg, {"-y", "-v", "error", "-f", "lavfi", "-i",
+            "color=c=red:s=216x384:r=30:d=2,format=rgba", "-f", "lavfi", "-i", "sine=duration=2",
+            "-c:a", "pcm_s16le", "-c:v", "png", path}), 0);
+        videos[v] = path.toStdString();
+    }
+    DirectFraming::setLastUsed(std::nullopt);
+    appSettings().remove("Show/lastUsedLooks");
+    AudioSync sync;
+    CommandStack stack;
+    sync.setCommandStack(&stack);
+    const char* lines[] = {"Line one.", "Line two.", "Line three.", "Line four."};
+    QString table;
+    std::vector<SyncClip> takes;
+    for (int i = 0; i < 4; ++i) {
+        table += row("CLOSE-UP", "", lines[i]);
+        SyncClip take;
+        take.id = i + 1;
+        take.sourceFile = videos[i % 2];   // lines 2 and 4 come from the second video
+        take.character = kShotScriptCharacter;
+        take.start = i < 2 ? 0.0 : 1.0;
+        take.end = take.start + 1.0;
+        take.transcript = take.editedText = lines[i];
+        take.matchState = 2;
+        take.confidence = 1.0f;
+        take.scriptLineNumber = i + 1;
+        takes.push_back(take);
+    }
+    // Set both presets before transcription. No confirmed take or script is required.
+    sync.resize(1300,900);
+    sync.show();
+    for (const auto& file : videos) ASSERT_TRUE(sync.importAudio(file));
+    auto* video = sync.findChild<QPushButton*>("videoFraming");
+    ASSERT_TRUE(video && video->isVisible());
+    auto* files = sync.findChild<QListWidget*>("ImportedRecordings");
+    ASSERT_TRUE(files && files->count() == 3);
+    files->clearSelection();
+    EXPECT_FALSE(video->isEnabled());
+    files->setCurrentRow(1,QItemSelectionModel::ClearAndSelect);
+    files->item(0)->setSelected(true);
+    EXPECT_FALSE(video->isEnabled());
+    files->item(0)->setSelected(false);
+    ASSERT_TRUE(video->isEnabled());
+    EXPECT_TRUE(video->text().contains("recording-2.mov"));
+    auto edit = [&](bool cancel) {
+        int step = 0;
+        QTimer poll;
+        int attempts = 0;
+        QObject::connect(&poll,&QTimer::timeout,[&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            if (++attempts > 300) { dialog->reject(); return; }
+            auto* selector = dialog->findChild<QComboBox*>("framingRecording");
+            auto* close = dialog->findChild<QDoubleSpinBox*>("closeZoom");
+            if (!selector || !close) { dialog->reject(); return; }
+            if (!close->isEnabled()) return;
+            if (step == 0) {
+                EXPECT_EQ(selector->count(),3);
+                EXPECT_EQ(selector->currentIndex(),1);
+                EXPECT_TRUE(dialog->windowTitle().contains("recording-2.mov"));
+                ++step;
+                return;
+            }
+            if (step == 1) {
+                EXPECT_EQ(selector->currentIndex(),1);
+                close->setValue(700.);
+                dialog->findChild<QDoubleSpinBox*>("wideZoom")->setValue(320.);
+                selector->setCurrentIndex(0);
+                EXPECT_EQ(files->currentRow(),0);
+                EXPECT_TRUE(video->text().contains("recording-1.mov"));
+                QTest::keyClick(dialog,Qt::Key_Z,Qt::ControlModifier);
+                EXPECT_EQ(selector->currentIndex(),1);
+                EXPECT_EQ(files->currentRow(),1);
+                QTest::keyClick(dialog,Qt::Key_Y,Qt::ControlModifier);
+                selector->setCurrentIndex(0);
+                ++step;
+                return;
+            }
+            poll.stop();
+            close->setValue(800.);
+            dialog->findChild<QDoubleSpinBox*>("wideZoom")->setValue(350.);
+            QTimer::singleShot(0,dialog,[] {
+                auto* copy = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                if (!copy) return;
+                auto* list = copy->findChild<QListWidget*>("copyDestinations");
+                if (!list || list->count()!=2) { copy->reject(); return; }
+                auto* apply = copy->findChild<QPushButton*>("copySelected");
+                EXPECT_FALSE(apply->isEnabled());
+                list->item(1)->setCheckState(Qt::Checked);
+                apply->click();
+            });
+            dialog->findChild<QPushButton*>("copyVideoFraming")->click();
+            auto& draft = static_cast<ShotLookDialog*>(dialog)->resultFraming();
+            EXPECT_TRUE(draft.recordings.contains(videos[2]));
+            QTest::keyClick(dialog,Qt::Key_Z,Qt::ControlModifier);
+            EXPECT_FALSE(draft.recordings.contains(videos[2]));
+            QTest::keyClick(dialog,Qt::Key_Y,Qt::ControlModifier);
+            EXPECT_TRUE(draft.recordings.contains(videos[2]));
+            ++step;
+            if (cancel) dialog->reject();
+            else dialog->findChild<QPushButton*>("applyFraming")->click();
+        });
+        poll.start(25);
+        video->click();
+        EXPECT_EQ(step,3);
+        EXPECT_EQ(files->currentRow(),cancel ? 1 : 0);
+    };
+    edit(true);
+    EXPECT_TRUE(sync.pipelineView().direct.recordings.empty());
+    edit(false);
+    const auto script = ("<html><body><table>" + row("SHOT","ACTION","SCRIPT") + table
+        + "</table></body></html>").toStdString();
+    ASSERT_TRUE(sync.loadScript(script, "three-videos-test"));
+    sync.setClipsForTesting(takes);
+    sync.finishCardBuild();
+    const auto shots = sync.showShots();
+    const auto& direct = sync.pipelineView().direct;
+    ASSERT_EQ(direct.recordings.size(),3u);
+    for (const auto& shot : shots) {
+        const bool separate = shot.take.sourceFile == videos[1];
+        EXPECT_DOUBLE_EQ(direct.framingFor(shot.key,shot.take.sourceFile,DirectShotType::CloseUp,216,384).scale,
+                         separate ? 7. : 8.);
+    }
+    EXPECT_DOUBLE_EQ(direct.recordingFraming(videos[1],216,384).wide.scale,3.2);
+    EXPECT_DOUBLE_EQ(direct.recordingFraming(videos[2],432,768).wide.scale,1.75);
+    EXPECT_DOUBLE_EQ(direct.recordingFraming(videos[2],432,768).closeUp.scale,4.);
+    EXPECT_TRUE(direct.shots.empty());
+    ASSERT_TRUE(stack.undo());
+    EXPECT_TRUE(direct.recordings.empty());
+    ASSERT_TRUE(stack.redo());
+    EXPECT_EQ(direct.recordings.size(),3u);
+    EXPECT_FALSE(DirectFraming::lastUsed());
+}
+
+TEST_F(ComfyPanelTest, UsesTheRecordingDirectlyWithItsOwnFraming)
+{
+    // A transparent 9:16 recording with sound: one file, three takes.
+    const QString recording = dir.filePath("avatar.mov");
+    const QString ffmpeg = QCoreApplication::applicationDirPath() + "/ffmpeg.exe";
+    if (!QFileInfo::exists(ffmpeg)) GTEST_SKIP() << "bundled ffmpeg not available";
+    ASSERT_EQ(QProcess::execute(ffmpeg, {"-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=red@0.5:s=216x384:r=60:d=6,format=rgba",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+        "-shortest", "-c:v", "png", "-c:a", "pcm_s16le", recording}), 0);
+
+    AudioSync sync;
+    const char* lines[] = {"Welcome to the show.", "Let us talk about it.", "Here is the story.", "More of it.", "Goodbye."};
+    ASSERT_TRUE(sync.loadScript(("<html><body><table>" + row("SHOT", "ACTION", "SCRIPT")
+        + row("WIDE", "", lines[0]) + row("CLOSE-UP", "", lines[1]) + row("-", "STORY", "-")
+        + row("WIDE", "", lines[2]) + row("CLOSE-UP", "", lines[3]) + row("WIDE", "", lines[4])
+        + "</table></body></html>").toStdString(), "direct-test"));
+    const int lineNumbers[] = {1, 2, 4, 5, 6};
+    std::vector<SyncClip> takes;
+    for (int i = 0; i < 4; ++i) {   // the last line has no take
+        SyncClip take;
+        take.id = i + 1;
+        take.sourceFile = recording.toStdString();
+        take.character = kShotScriptCharacter;
+        take.start = 1.0 + i;
+        take.end = 2.0 + i;
+        take.transcript = take.editedText = lines[i];
+        take.matchState = 2;
+        take.confidence = 1.0f;
+        take.scriptLineNumber = lineNumbers[i];
+        take.scriptSegment = i < 2 ? "INTRO" : "STORY";
+        takes.push_back(take);
+    }
+    sync.setClipsForTesting(takes);
+    const auto shots = sync.showShots();
+    ASSERT_EQ(shots.size(), 5u);
+    for (int i = 0; i < 4; ++i) ASSERT_TRUE(shots[static_cast<size_t>(i)].hasTake);
+
+    ComfyPanel panel(&sync);
+    panel.refresh();
+    EXPECT_FALSE(panel.findChild<QPushButton*>("assembleUseRecording"));
+    EXPECT_EQ(panel.shotTree()->topLevelItemCount(), 0);
+    sync.pipeline().timelineTemplate = makeTimelineTemplate(makeRender("opaque.mp4"), makeTone("music.wav", 10)).toStdString();
+
+    Timeline timeline;
+    CommandStack stack;
+    QString note;
+    ASSERT_EQ(panel.assembleIntoTimeline(&timeline, &stack, &note), 4) << note.toStdString();
+    EXPECT_TRUE(note.contains("Goodbye")) << note.toStdString();
+
+    std::vector<VideoClip*> placed;
+    size_t sound = 0;
+    for (size_t t = 0; t < timeline.trackCount(); ++t)
+        for (size_t c = 0; c < timeline.track(t)->clipCount(); ++c) {
+            auto* clip = timeline.track(t)->clip(c);
+            if (auto* v = dynamic_cast<VideoClip*>(clip); v && v->mediaPath() == recording.toStdString()) placed.push_back(v);
+            if (auto* a = dynamic_cast<AudioClip*>(clip); a && a->mediaPath() == recording.toStdString()) ++sound;
+        }
+    ASSERT_EQ(placed.size(), 4u);
+    EXPECT_EQ(sound, 4u);
+    const auto framing = DirectFraming::defaultsFor(216, 384);
+    for (int i = 0; i < 4; ++i) {
+        SCOPED_TRACE(i);
+        auto* clip = placed[static_cast<size_t>(i)];
+        const bool closeUp = i % 2 == 1;
+        EXPECT_EQ(clip->sourceIn(), (1 + i) * kTicksPerSecond);
+        EXPECT_EQ(clip->duration(), kTicksPerSecond);
+        const auto place = placeFraming(216, 384, closeUp ? framing.closeUp : framing.wide);
+        EXPECT_FLOAT_EQ(clip->scaleX().defaultValue(), place.scale);
+        EXPECT_FLOAT_EQ(clip->positionY().defaultValue(), place.posYPx);
+        // Only the story's WIDE stands to the side; the opening one is centred.
+        EXPECT_NEAR(clip->positionX().defaultValue(), i == 2 ? framing.sideOffsetX : place.posXPx, 0.01);
+        for (size_t e = 0; e < clip->effects().effectCount(); ++e)
+            EXPECT_NE(clip->effects().effect(e).effectType(), EffectType::ChromaKey);
+    }
+
+    // An internal cut splits picture and audio at the same source time. It still counts as one line.
+    takes[0].deletedRegions = {{1.4, 1.75}, {1.25, 1.5}};
+    sync.setClipsForTesting(takes);
+    Timeline cut;
+    ASSERT_EQ(panel.assembleIntoTimeline(&cut, nullptr, &note), 4);
+    std::vector<Clip*> pieces;
+    for (size_t t = 0; t < cut.trackCount(); ++t)
+        for (size_t c = 0; c < cut.track(t)->clipCount(); ++c) {
+            auto* clip = cut.track(t)->clip(c);
+            if (auto* v = dynamic_cast<VideoClip*>(clip); v && v->mediaPath()==recording.toStdString() && v->sourceIn()<2*kTicksPerSecond) pieces.push_back(v);
+            if (auto* a = dynamic_cast<AudioClip*>(clip); a && a->mediaPath()==recording.toStdString() && a->sourceIn()<2*kTicksPerSecond) pieces.push_back(a);
+        }
+    ASSERT_EQ(pieces.size(), 4u);
+    for (auto* piece : pieces) EXPECT_EQ(piece->duration(), kTicksPerSecond/4);
+    EXPECT_EQ(pieces[1]->sourceIn(), 7*kTicksPerSecond/4);
+    EXPECT_EQ(pieces[1]->timelineIn(), pieces[0]->timelineIn()+kTicksPerSecond/4);
+    EXPECT_EQ(pieces[1]->linkId(), pieces[3]->linkId());
+    EXPECT_NE(pieces[0]->linkId(), pieces[1]->linkId());
+    takes[0].deletedRegions.clear();
+
+    // Choose the one ComfyUI line on the script card.
+    sync.resize(1300, 900);
+    sync.show();
+    sync.setClipsForTesting(takes);
+    sync.finishCardBuild();
+    auto* card = sync.findChild<QFrame*>("scriptCard_2");
+    ASSERT_TRUE(card);
+    auto* source = card->findChild<QPushButton*>("pictureSource");
+    ASSERT_TRUE(source && source->menu());
+    for (auto* action : source->menu()->actions())
+        if (action->text() == "Use ComfyUI render") action->trigger();
+    panel.refresh();
+    auto* tree = panel.shotTree();
+    EXPECT_FALSE(sync.pipeline().direct.uses(shots[1].key));
+    EXPECT_TRUE(sync.pipeline().direct.uses(shots[0].key));
+    ASSERT_EQ(tree->topLevelItemCount(), 1);
+    EXPECT_EQ(tree->topLevelItem(0)->childCount(), 1);
+    EXPECT_EQ(panel.renderAllButton()->text(), "RENDER ALL (1)");
+
+    // Not rendered yet: skipped, with the reason. Then rendered: placed among the recordings.
+    Timeline waiting;
+    ASSERT_EQ(panel.assembleIntoTimeline(&waiting, nullptr, &note), 3) << note.toStdString();
+    EXPECT_TRUE(note.contains("no ComfyUI render") && note.contains("Let us talk")) << note.toStdString();
+    const QString render = makeRender("mixed.mp4");
+    sync.pipeline().shots[shots[1].key].renders.push_back({render.toStdString()});
+    Timeline mixed;
+    ASSERT_EQ(panel.assembleIntoTimeline(&mixed, nullptr, &note), 4) << note.toStdString();
+    std::vector<std::pair<int64_t, const VideoClip*>> characters;
+    for (size_t t = 0; t < mixed.trackCount(); ++t)
+        for (size_t c = 0; c < mixed.track(t)->clipCount(); ++c)
+            if (auto* v = dynamic_cast<VideoClip*>(mixed.track(t)->clip(c));
+                v && (v->mediaPath() == recording.toStdString() || v->mediaPath() == render.toStdString()))
+                characters.push_back({v->timelineIn(), v});
+    std::sort(characters.begin(), characters.end());
+    ASSERT_EQ(characters.size(), 4u);
+    for (size_t i = 0; i < 4; ++i)
+        EXPECT_EQ(characters[i].second->mediaPath(), (i == 1 ? render : recording).toStdString()) << i;
+
+    sync.pipeline().direct.setAll(false);
+    panel.refresh();
+    EXPECT_TRUE(sync.pipeline().direct.exceptions.empty());
+    sync.pipeline().direct.setAll(true);
+    panel.refresh();
+    EXPECT_EQ(tree->topLevelItemCount(), 0);
+    EXPECT_EQ(sync.pipeline().shots.at(shots[1].key).renders.size(), 1u);
 }
 
 TEST_F(ComfyPanelTest, ProductionTemplateBuildsSectionsMusicFlashesAndCharacterExceptions)
@@ -690,6 +1265,7 @@ TEST_F(ComfyPanelTest, ProductionTemplateBuildsSectionsMusicFlashesAndCharacterE
     sync.pipeline().timelineTemplate = recipe.toStdString();
     Timeline timeline;
     CommandStack stack;
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     QString error;
     ASSERT_EQ(panel.assembleIntoTimeline(&timeline, &stack, &error), 8) << error.toStdString();
@@ -909,6 +1485,7 @@ TEST_F(ComfyPanelTest, ReviewCheckboxesAreExclusiveAndRenderAllCountsMissingAndR
     for (const auto& shot : sync.showShots()) ASSERT_TRUE(shot.hasTake);
     auto& settings = sync.pipeline().shots[ScriptMatcher::normalize("First line.")];
     settings.renders.push_back({video.toStdString()});
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     panel.refresh();
     auto* tree = panel.shotTree();
@@ -977,6 +1554,7 @@ TEST_F(ComfyPanelTest, EveryShotHeaderSortsBothDirectionsWithoutMixingSegmentsOr
     second.padFrames = 2;
     second.renders.push_back({secondVideo.toStdString()});
     second.review = ShotReview::Retake;
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     panel.resize(2400, 900);
     panel.show();
@@ -1055,6 +1633,7 @@ TEST_F(ComfyPanelTest, SpaceAndJklDriveTheShotPlayerNotTheTimeline)
 
     TransportThief thief;
     qApp->installEventFilter(&thief);   // installed first, like MainWindow's
+    sync.pipeline().direct.setAll(false);
     ComfyPanel panel(&sync);
     panel.resize(1500, 950);
     panel.show();

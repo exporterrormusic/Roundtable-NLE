@@ -103,11 +103,6 @@ public:
     /// Wait for the device to be idle (drain all queues).
     void waitIdle() const;
 
-    /// Find a supported format from candidates.
-    [[nodiscard]] VkFormat findSupportedFormat(const std::vector<VkFormat>& candidates,
-                                               VkImageTiling tiling,
-                                               VkFormatFeatureFlags features) const;
-
 private:
     VkPhysicalDevice                   m_physicalDevice{VK_NULL_HANDLE};
     VkDevice                           m_device{VK_NULL_HANDLE};

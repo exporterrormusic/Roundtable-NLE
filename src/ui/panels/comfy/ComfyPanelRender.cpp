@@ -1,5 +1,5 @@
 /*
- * ComfyPanelRender.cpp — the COMFYUI page's RENDER side: ComfyUI settings,
+ * ComfyPanelRender.cpp — the ComfyUI page's RENDER side: ComfyUI settings,
  * the pre-flight frame-count check, the batch queue and its log. The batch
  * itself runs in ComfyRunner.
  */
@@ -9,6 +9,7 @@
 #include "panels/audio/ShowSession.h"
 #include "panels/audio/VideoFrameGrabber.h"
 #include "panels/comfy/ComfyRunner.h"
+#include "panels/comfy/ShowFraming.h"
 #include "widgets/VideoFrameView.h"
 #include "Settings.h"
 #include "Theme.h"
@@ -69,27 +70,6 @@ constexpr const char* kH3LauncherKey = "ComfyUI/h3Launcher";
 constexpr const char* kSplitterKey = "ComfyUI/renderSplitter";
 
 enum QueueColumn { QOrder, QShot, QLine, QFps, QTry, QStatus, QOutput, QCount };
-
-/// dev_defaults/comfy/ folder above the running roundtable.exe, or empty.
-QString devDefaultsDir()
-{
-#ifdef ROUNDTABLE_PORTABLE_EDITOR
-    const QString root=QCoreApplication::applicationDirPath()+"/assets/comfy";
-    if(QFileInfo::exists(root+"/comfy_defaults.json")) return root;
-#else
-    // Test executables share the app's output folder; keep them hermetic.
-    if (QFileInfo(QCoreApplication::applicationFilePath()).completeBaseName().compare(
-            QStringLiteral("roundtable"), Qt::CaseInsensitive) != 0)
-        return {};
-    QDir dir(QCoreApplication::applicationDirPath());
-    for (int i = 0; i < 6; ++i) {
-        const QString candidate = dir.absoluteFilePath(QStringLiteral("dev_defaults/comfy"));
-        if (QFileInfo::exists(candidate + QStringLiteral("/comfy_defaults.json"))) return candidate;
-        if (!dir.cdUp()) break;
-    }
-#endif
-    return {};
-}
 
 QString shotTag(const std::string& shot)
 {
@@ -304,7 +284,7 @@ QWidget* ComfyPanel::setupSettingsPage()
     m_defaultPadSpin->setSuffix(QStringLiteral(" frames"));
     m_defaultPadSpin->setToolTip(QStringLiteral(
         "Extra frames rendered past the end of every line (SCAIL end-of-clip bug), trimmed off again "
-        "on the timeline. 0 = none. A shot can override it on the SHOTS page."));
+        "on the timeline. 0 = none. A shot can override it on the REVIEW page."));
     connect(m_defaultPadSpin, &QSpinBox::valueChanged, this, [this](int v) {
         if (m_updatingControls || !currentSession()) return;
         m_show->pipeline().defaultPadFrames = v;
@@ -313,90 +293,6 @@ QWidget* ComfyPanel::setupSettingsPage()
     grid->addWidget(m_defaultPadSpin, row, 1);
     ++row;
 
-    // ── Timeline assembly ──────────────────────────────────────────────
-    section(QStringLiteral("TIMELINE ASSEMBLY"),
-            QStringLiteral("Used by ASSEMBLE ON TIMELINE."));
-    // A manual adjustment to a previewed local preset must keep the rest
-    // of its framing and revision, or the next refresh would undo the edit.
-    auto editBackground = [this]() -> ShowPipelineState& {
-        auto& state = m_show->pipeline();
-        if (m_pendingBackgroundPreset) {
-            if (const auto preset = settingsWithDevDefaults()) {
-                state.background = preset->background;
-                state.closeUpBackgroundZoom = preset->closeUpBackgroundZoom;
-                state.closeUpBackgroundOffsetX = preset->closeUpBackgroundOffsetX;
-                state.closeUpBackgroundOffsetY = preset->closeUpBackgroundOffsetY;
-                state.backgroundFramingRevision = preset->backgroundFramingRevision;
-            }
-            m_pendingBackgroundPreset = false;
-        }
-        return state;
-    };
-    pathRow(QStringLiteral("Background"), m_backgroundEdit, row, 0,
-            QStringLiteral("Video or image (*.mp4 *.mov *.mkv *.webm *.png *.jpg *.jpeg);;All files (*)"),
-            [editBackground](const QString& p) { editBackground().background = p.toStdString(); });
-    m_backgroundEdit->setPlaceholderText(QStringLiteral("video or image under every shot"));
-    ++row;
-    label(QStringLiteral("CLOSE-UP zoom"), row, 0);
-    m_cuZoomSpin = new QDoubleSpinBox;
-    m_cuZoomSpin->setRange(0.0, 8.0);
-    m_cuZoomSpin->setSingleStep(0.05);
-    m_cuZoomSpin->setDecimals(2);
-    m_cuZoomSpin->setSuffix(QStringLiteral("×"));
-    m_cuZoomSpin->setSpecialValueText(QStringLiteral("Auto"));
-    m_cuZoomSpin->setToolTip(QStringLiteral(
-        "How far the background zooms in under CLOSE-UP shots (it stays full size under WIDE). "
-        "Auto = the recording's CLOSE-UP scale ÷ WIDE scale (e.g. 90% ÷ 50% = 1.8×)."));
-    connect(m_cuZoomSpin, &QDoubleSpinBox::valueChanged, this, [this, editBackground](double v) {
-        if (!m_updatingControls && currentSession()) editBackground().closeUpBackgroundZoom = v;
-    });
-    grid->addWidget(m_cuZoomSpin, row, 1);
-    label(QStringLiteral("Stinger gap"), row, 3);
-    m_gapSpin = new QDoubleSpinBox;
-    m_gapSpin->setRange(0.0, 60.0);
-    m_gapSpin->setSingleStep(0.5);
-    m_gapSpin->setDecimals(1);
-    m_gapSpin->setSuffix(QStringLiteral(" s"));
-    m_gapSpin->setToolTip(QStringLiteral("Gap left before each segment (STORY, SKINS, …) for its stinger; "
-                                         "a marker names each segment."));
-    connect(m_gapSpin, &QDoubleSpinBox::valueChanged, this, [this](double v) {
-        if (!m_updatingControls && currentSession()) m_show->pipeline().segmentGapSec = v;
-    });
-    grid->addWidget(m_gapSpin, row, 4);
-    ++row;
-
-    label(QStringLiteral("CLOSE-UP position X"), row, 0);
-    label(QStringLiteral("Position Y"), row, 3);
-    m_cuBackgroundXSpin = new QDoubleSpinBox;
-    m_cuBackgroundYSpin = new QDoubleSpinBox;
-    m_cuBackgroundXSpin->setObjectName(QStringLiteral("comfyBackgroundPositionX"));
-    m_cuBackgroundYSpin->setObjectName(QStringLiteral("comfyBackgroundPositionY"));
-    for (auto* spin : {m_cuBackgroundXSpin, m_cuBackgroundYSpin}) {
-        spin->setRange(-10000.0, 10000.0);
-        spin->setDecimals(1);
-        spin->setSingleStep(0.1);
-        spin->setSuffix(QStringLiteral(" px"));
-        spin->setToolTip(QStringLiteral("Background centre in a 1920 x 1080 frame, measured from the top left. "
-                                       "960, 540 is centred. WIDE shots always stay centred at 100%."));
-    }
-    connect(m_cuBackgroundXSpin, &QDoubleSpinBox::valueChanged, this, [this, editBackground](double v) {
-        if (!m_updatingControls && currentSession()) editBackground().closeUpBackgroundOffsetX = v - 960.0;
-    });
-    connect(m_cuBackgroundYSpin, &QDoubleSpinBox::valueChanged, this, [this, editBackground](double v) {
-        if (!m_updatingControls && currentSession()) editBackground().closeUpBackgroundOffsetY = v - 540.0;
-    });
-    grid->addWidget(m_cuBackgroundXSpin, row, 1);
-    grid->addWidget(m_cuBackgroundYSpin, row, 4);
-    ++row;
-
-    pathRow(QStringLiteral("Timeline template"), m_timelineTemplateEdit, row, 0,
-            QStringLiteral("Timeline assembly template (*.json)"),
-            [this](const QString& p) { m_show->pipeline().timelineTemplate = p.toStdString(); });
-    m_timelineTemplateEdit->setObjectName(QStringLiteral("comfyTimelineTemplate"));
-    m_timelineTemplateEdit->setPlaceholderText(QStringLiteral("Optional: character framing, stingers, music and overlays"));
-    m_gapSpin->setToolTip(QStringLiteral("Gap between segments when no timeline template is selected. "
-                                         "A template uses its own stinger durations."));
-    ++row;
     grid->setColumnStretch(1, 1);
     grid->setColumnStretch(4, 1);
     v->addLayout(grid);
@@ -528,7 +424,7 @@ QWidget* ComfyPanel::setupActionBar()
     m_renderAllBtn->setToolTip(QStringLiteral(
         "Render shots with no video on disk and shots marked Retake, using fresh seeds. "
         "Approved renders and renders awaiting review are kept. "
-        "To render only some shots, select them on SHOTS and right-click."));
+        "To render only some shots, select them on REVIEW and right-click."));
     connect(m_renderAllBtn, &QPushButton::clicked, this, [this]() {
         std::vector<int> all(m_shots.size());
         for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int>(i);
@@ -555,14 +451,6 @@ QWidget* ComfyPanel::setupActionBar()
     m_renderStatus->setProperty("labelRole", "secondary");
     h->addWidget(m_renderStatus, 1);
 
-    m_assembleBtn = new QPushButton(QStringLiteral("ASSEMBLE ON TIMELINE"));
-    m_assembleBtn->setProperty("buttonRole", "primary");
-    m_assembleBtn->setToolTip(QStringLiteral(
-        "Put the chosen render of every shot on a sequence in script order: tail pad trimmed, "
-        "keyed with a fresh background for each shot. A timeline template also adds character framing, "
-        "stingers, music, transitions and overlays. One undo step. Configure on SETTINGS."));
-    connect(m_assembleBtn, &QPushButton::clicked, this, [this]() { emit assembleRequested(); });
-    h->addWidget(m_assembleBtn);
     return bar;
 }
 
@@ -634,7 +522,11 @@ void ComfyPanel::makeColumnsAdjustable(QHeaderView* header, const QString& setti
     header->setSectionsClickable(true);
     if (const QByteArray saved = appSettings().value(settingsKey).toByteArray(); !saved.isEmpty())
         header->restoreState(saved);
-    auto save = [header, settingsKey]() { appSettings().setValue(settingsKey, header->saveState()); };
+    header->setProperty("columnsKey", settingsKey);
+    auto save = [header]() {
+        const QString key = header->property("columnsKey").toString();
+        if (!key.isEmpty()) appSettings().setValue(key, header->saveState());
+    };
     QObject::connect(header, &QHeaderView::sectionResized, header, save);
     // Right-click the header: tick columns on/off (the last visible one stays).
     header->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -759,6 +651,7 @@ void ComfyPanel::updateRenderButtons()
     if (m_engineCombo) m_engineCombo->setEnabled(!running && !starting);
     if (m_renderAllBtn) m_renderAllBtn->setEnabled(!running && !starting);
     if (m_stopRenderBtn) m_stopRenderBtn->setEnabled(running);
+
 }
 
 bool ComfyPanel::h3Selected() const
@@ -820,51 +713,13 @@ bool ComfyPanel::loadWorkflow(const QString& path, QString* error)
 std::optional<ShowPipelineState> ComfyPanel::settingsWithDevDefaults() const
 {
     if (!m_show) return std::nullopt;
-    const QString dir = devDefaultsDir();
-    if (dir.isEmpty()) return std::nullopt;
-    QFile f(dir + QStringLiteral("/comfy_defaults.json"));
-    if (!f.open(QIODevice::ReadOnly)) return std::nullopt;
-    const QJsonObject json = QJsonDocument::fromJson(f.readAll()).object();
-    auto pathOf = [&](const char* key) -> std::string {
-        const QString v = json.value(QLatin1String(key)).toString();
-        if (v.isEmpty()) return {};
-#ifdef ROUNDTABLE_PORTABLE_EDITOR
-        const auto abs=QDir::isAbsolutePath(v)?v:QDir(dir).absoluteFilePath(v);
-        if(QFileInfo::exists(abs) && !QDir::isAbsolutePath(v))
-            return QDir(QCoreApplication::applicationDirPath()).relativeFilePath(abs).toStdString();
-#else
-        const QString abs = QDir::isAbsolutePath(v) ? v : QDir(dir).absoluteFilePath(v);
-#endif
-        return QFileInfo::exists(abs) ? QDir::toNativeSeparators(abs).toStdString() : std::string{};
-    };
-    // Preview local presets without editing a project merely by opening it.
-    auto state = m_show->pipelineView();
-    auto fill = [](std::string& field, const std::string& value) {
-        if (field.empty() && !value.empty()) field = value;
-    };
-    fill(state.workflowFile, pathOf("workflow"));
-    fill(state.wideReferenceImage, pathOf("wideReference"));
-    fill(state.closeUpReferenceImage, pathOf("closeUpReference"));
-    fill(state.timelineTemplate, pathOf("timelineTemplate"));
-    fill(state.defaultExpression, json.value(QLatin1String("defaultExpression")).toString().trimmed().toStdString());
-    // A revised local preset updates this background once per show. Persist
-    // its revision so subsequent manual adjustments survive refresh/reload.
-    const std::string background = pathOf("background");
-    const int revision = std::max(0, json.value(QLatin1String("backgroundFramingRevision")).toInt(0));
-    const bool newerFraming = static_cast<uint32_t>(revision) > state.backgroundFramingRevision
-        && QFileInfo(QString::fromStdString(state.background)) == QFileInfo(QString::fromStdString(background));
-    if (!background.empty() && (state.background.empty() || newerFraming)) {
-        state.background = background;
-        state.closeUpBackgroundZoom = json.value(QLatin1String("closeUpBackgroundZoom")).toDouble(0.0);
-        state.closeUpBackgroundOffsetX = json.value(QLatin1String("closeUpBackgroundPositionX")).toDouble(960.0) - 960.0;
-        state.closeUpBackgroundOffsetY = json.value(QLatin1String("closeUpBackgroundPositionY")).toDouble(540.0) - 540.0;
-        state.backgroundFramingRevision = static_cast<uint32_t>(revision);
-    }
+    auto state = showframing::withLocalDefaults(m_show->pipelineView());
+    if (!state) return std::nullopt;
     auto settings = appSettings();
     for (auto [key, field] : {std::pair{kLauncherKey, "launcher"}, {kH3LauncherKey, "h3Launcher"},
                              {kH3WorkflowKey, "h3Workflow"}}) {
         if (!settings.value(key).toString().isEmpty()) continue;
-        const std::string path = pathOf(field);
+        const std::string path = showframing::localDefaultPath(field);
         if (!path.empty()) settings.setValue(key, QString::fromStdString(path));
     }
     return state;
@@ -875,9 +730,6 @@ void ComfyPanel::refreshRenderPage()
     if (!m_show || !m_urlEdit) return;
     const auto defaults = settingsWithDevDefaults();
     const auto& state = defaults ? *defaults : m_show->pipelineView();
-    m_pendingBackgroundPreset = defaults &&
-        (state.background != m_show->pipelineView().background ||
-         state.backgroundFramingRevision != m_show->pipelineView().backgroundFramingRevision);
     const auto workflow = workflowPath(state);
     auto settings = appSettings();
     m_updatingControls = true;
@@ -892,12 +744,6 @@ void ComfyPanel::refreshRenderPage()
     m_seedEdit->setText(state.seed >= 0 ? QString::number(state.seed) : QString());
     m_defaultExprEdit->setText(QString::fromStdString(state.defaultExpression));
     m_frameLimitSpin->setValue(state.frameCapThreshold);
-    m_backgroundEdit->setText(QString::fromStdString(state.background));
-    m_timelineTemplateEdit->setText(QString::fromStdString(state.timelineTemplate));
-    m_cuZoomSpin->setValue(state.closeUpBackgroundZoom);
-    m_cuBackgroundXSpin->setValue(960.0 + state.closeUpBackgroundOffsetX);
-    m_cuBackgroundYSpin->setValue(540.0 + state.closeUpBackgroundOffsetY);
-    m_gapSpin->setValue(state.segmentGapSec);
     m_updatingControls = false;
 
     const auto& tc = Theme::colors();
@@ -982,7 +828,7 @@ void ComfyPanel::startRender(const std::vector<int>& shotIndices, bool includeRe
     for (int i : shotIndices) {
         if (i < 0 || i >= static_cast<int>(m_shots.size())) continue;
         const ShowShot& shot = m_shots[static_cast<size_t>(i)];
-        if (!isExportable(shot)) continue;
+        if (!isExportable(shot) || usesRecording(i)) continue;
         auto it = state.shots.find(shot.key);
         if (!includeRendered && it != state.shots.end() && !needsRender(it->second)) continue;
         picked.push_back(i);
@@ -991,7 +837,7 @@ void ComfyPanel::startRender(const std::vector<int>& shotIndices, bool includeRe
     if (picked.empty()) {
         QMessageBox::information(this, QStringLiteral("Render"),
             QStringLiteral("Nothing to render — no unfinished shots or retakes have a picked video take. "
-                           "Mark a shot Retake on SHOTS to generate a new version."));
+                           "Mark a shot Retake on REVIEW to generate a new version."));
         return;
     }
     const auto refOk = [](const std::string& p) { return !p.empty() && QFileInfo::exists(QString::fromStdString(p)); };
@@ -1090,7 +936,6 @@ void ComfyPanel::startRender(const std::vector<int>& shotIndices, bool includeRe
         live.closeUpBackgroundOffsetX = state.closeUpBackgroundOffsetX;
         live.closeUpBackgroundOffsetY = state.closeUpBackgroundOffsetY;
         live.backgroundFramingRevision = state.backgroundFramingRevision;
-        m_pendingBackgroundPreset = false;
     }
     appendLog(QStringLiteral("Preparing %1 shot(s) for ComfyUI…").arg(picked.size()));
     prepareShots(picked, [this, picked, freshSeeds]() { launchRender(picked, freshSeeds); });
@@ -1116,7 +961,7 @@ void ComfyPanel::launchRender(const std::vector<int>& shotIndices, bool freshSee
     for (int i : picked) {
         const ShowShot& shot = m_shots[static_cast<size_t>(i)];
         auto& settings = state.shots[shot.key];
-        // A seed set on SHOTS that no render has used yet is the user's
+        // A seed set on REVIEW that no render has used yet is the user's
         // choice: keep it. Once rendered, a retake gets a fresh one.
         const bool unusedOwnSeed = settings.seed >= 0 &&
             std::none_of(settings.renders.begin(), settings.renders.end(),

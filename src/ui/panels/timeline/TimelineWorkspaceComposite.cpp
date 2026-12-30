@@ -12,7 +12,9 @@
 #include "playback/PlaybackController.h"
 #include "playback/SnapshotPublisher.h"
 #include "playback/EngineContracts.h"
+#include "panels/monitors/SourceMonitor.h"
 #include "panels/timeline/SnapshotSync.h"
+#include "panels/timeline/StillRenderer.h"
 #include "command/CommandStack.h"
 #include "edit/EditSession.h"
 #include "timeline/Timeline.h"
@@ -95,6 +97,14 @@ RenderResult TimelineWorkspace::renderFrame(const RenderRequest& request)
     result.diagnostics.status = result.status;
     result.diagnostics.warning = "composite service is unavailable";
     return result;
+}
+
+void TimelineWorkspace::drawStill(
+    const RenderRequest& request,
+    std::function<void(const std::shared_ptr<CachedFrame>&)> use)
+{
+    m_snapshotSync->publishNow();   // every edit made so far belongs in the picture
+    m_stills->request(request, std::move(use));
 }
 
 void TimelineWorkspace::exportCurrentFrame()
@@ -196,13 +206,6 @@ void TimelineWorkspace::exportCurrentFrame()
                  path.toStdString());
 }
 
-std::shared_ptr<CachedFrame> TimelineWorkspace::compositeFrame16f(
-    int64_t tick, uint32_t outW, uint32_t outH)
-{
-    return m_compositeService
-        ? m_compositeService->tryBuild16fPassthrough(tick, outW, outH)
-        : nullptr;
-}
 
 void TimelineWorkspace::prewarmPlaybackResources(int64_t tick, uint32_t outW, uint32_t outH)
 {
@@ -335,6 +338,8 @@ bool TimelineWorkspace::gpuDisplayMode() const noexcept
 
 void TimelineWorkspace::shutdownCompositeServices()
 {
+    m_stills->finish();
+    if (m_sourceMonitor) m_sourceMonitor->finishDrawing();
     if (m_compositeService)
         m_compositeService->shutdown();
 

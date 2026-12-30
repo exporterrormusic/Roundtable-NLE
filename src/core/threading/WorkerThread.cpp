@@ -52,8 +52,10 @@ void WorkerThread::start(std::string name, Body body)
     stop();
     m_name = std::move(name);
     m_registryId = ThreadRegistry::add(m_name);
-    m_thread = std::jthread([threadName = m_name, body = std::move(body)](std::stop_token token) {
+    m_thread = std::jthread([threadName = m_name, id = m_registryId,
+                             body = std::move(body)](std::stop_token token) {
         setCurrentThreadName(threadName);
+        ThreadRegistry::runsHere(id);
         body(std::move(token));
     });
 }

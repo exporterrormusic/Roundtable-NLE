@@ -1,5 +1,6 @@
 /*
- * ComfyPanelAssemble.cpp — lays the chosen ComfyUI renders onto a timeline:
+ * ComfyPanelAssemble.cpp — lays every shot (the take itself as framed on
+ * Script Sync, or its chosen ComfyUI render) onto a timeline:
  * script order, tail pad trimmed off, full-width bottom-aligned, keyed green,
  * WIDE / CLOSE-UP backgrounds underneath, render audio linked, and a gap +
  * named marker per segment for the stinger.
@@ -9,6 +10,7 @@
  */
 #include "panels/comfy/ComfyPanel.h"
 #include "panels/comfy/ComfyTimelineTemplate.h"
+#include "panels/comfy/ShowFraming.h"
 
 #include "Constants.h"
 #include "PathUtils.h"
@@ -29,6 +31,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 namespace rt {
 
@@ -59,7 +62,7 @@ AssemblyProbe probeAssemblyMedia(const std::string& path)
     p.durationSec = info.duration;
     p.fps = info.fps;
     p.width = static_cast<int>(info.width);
-    p.height = static_cast<int>(info.height);
+    p.height = info.contentHeight(static_cast<int>(info.height));
     p.hasAudio = info.hasAudio;
     p.hasAlpha = info.hasAlpha || info.packedAlpha;
     return p;
@@ -92,23 +95,59 @@ Track* assemblyAudioTrack(Timeline& tl)
 int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QString* error)
 {
     if (!timeline || !m_show) return 0;
-    refresh();
+    const auto shots = m_show->showShots();
     const auto defaults = settingsWithDevDefaults();
     const auto& state = defaults ? *defaults : m_show->pipelineView();
 
-    // ── Collect the chosen render of every shot, in script order ─────────
-    struct Item { const ShowShot* shot; const RenderVersion* render; AssemblyProbe probe; };
+    // ── Collect what every shot uses, in script order: its take
+    //    (my recording) or its chosen ComfyUI render ─────────────────────
+    struct Item
+    {
+        const ShowShot* shot;
+        std::string     file;
+        double          in{0.0};    ///< seconds in `file`
+        double          out{0.0};
+        double          tailPadSec{0.0};
+        AssemblyProbe   probe;
+        bool            direct{false};   ///< the take itself, not a render
+        std::vector<std::pair<int64_t, int64_t>> pieces; // source in, duration in ticks
+        int64_t keptTicks{0};
+    };
+    const auto indexOf = [&shots](const ShowShot& shot) { return static_cast<int>(&shot - shots.data()); };
     std::vector<Item> items;
-    QStringList missing;
-    const ShowShot* firstWide = nullptr;
-    const ShowShot* lastIntroWide = nullptr;
-    const ShowShot* lastShot = nullptr;
-    for (const auto& shot : m_shots) {
-        if (!shot.shot.empty()) lastShot = &shot;
-        if (shot.shot == "WIDE") {
-            if (!firstWide) firstWide = &shot;
-            if (QString::fromStdString(shot.segment).compare("INTRO", Qt::CaseInsensitive) == 0)
-                lastIntroWide = &shot;
+    QStringList missing, unrendered;
+    std::unordered_map<std::string, AssemblyProbe> recordings;   // one recording holds many shots
+    for (const auto& shot : shots) {
+        if (state.direct.uses(shot.key)) {
+            Item item{&shot, shot.take.sourceFile, std::max(0.0, shot.take.start), shot.take.end, 0.0, {}, true};
+            if (isExportable(shot)) {
+                auto [probed, fresh] = recordings.try_emplace(item.file);
+                if (fresh) probed->second = probeAssemblyMedia(item.file);
+                item.probe = probed->second;
+                if (item.probe.durationSec > 0.0) item.out = std::min(item.out, item.probe.durationSec);
+            }
+            if (item.probe.ok && item.out > item.in) {
+                // Keep the line as one template slot. Only its linked picture/sound split at cuts.
+                auto deleted = shot.take.deletedRegions;
+                std::sort(deleted.begin(), deleted.end());
+                double cursor = item.in;
+                const auto keepUntil = [&](double end) {
+                    const auto in = std::llround(cursor * kTicksPerSecond);
+                    const auto length = std::llround(end * kTicksPerSecond) - in;
+                    if (length <= 0) return;
+                    item.pieces.emplace_back(in, length);
+                    item.keptTicks += length;
+                };
+                for (const auto& [from, to] : deleted) {
+                    if (to <= cursor || from >= item.out || to <= from) continue;
+                    if (from > cursor) keepUntil(from);
+                    cursor = std::min(item.out, to);
+                }
+                keepUntil(item.out);
+            }
+            if (item.keptTicks > 0) items.push_back(std::move(item));
+            else missing << QString::fromStdString(shot.dialogue).left(40);
+            continue;
         }
         if (shot.shot.empty() || !shot.hasTake) continue;
         auto it = state.shots.find(shot.key);
@@ -125,7 +164,7 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
             } else rv=ComfyPanel::usableRender(settings);
         }
         if (!rv || !QFileInfo::exists(QString::fromStdString(rv->file))) {
-            missing << QString::fromStdString(shot.dialogue).left(40);
+            unrendered << QString::fromStdString(shot.dialogue).left(40);
             continue;
         }
         AssemblyProbe probe = probeAssemblyMedia(rv->file);
@@ -134,13 +173,16 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
                 if(error) *error=tr("Cannot read the selected render for line %1. Check the file or choose another version before assembling.").arg(shot.lineNumber);
                 return 0;
             }
-            missing << QString::fromStdString(shot.dialogue).left(40);
+            unrendered << QString::fromStdString(shot.dialogue).left(40);
             continue;
         }
-        items.push_back({&shot, rv, probe});
+        items.push_back({&shot, rv->file, std::max(0.0, rv->trimIn), rv->effectiveOut(probe.durationSec),
+                         rv->tailPadSec, probe});
     }
     if (items.empty()) {
-        if (error) *error = QStringLiteral("No rendered shots yet. Press RENDER ALL first.");
+        if (error) *error = unrendered.isEmpty() && state.direct.enabled
+            ? tr("No usable video takes. Confirm a take on Script Sync and check its trim points.")
+            : tr("No finished renders. Press RENDER ALL in ComfyUI or choose Use recording on Script Sync.");
         return 0;
     }
 
@@ -169,10 +211,12 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
     if (start > 0) start += static_cast<int64_t>(std::llround(state.segmentGapSec * kTicksPerSecond));
 
     std::vector<AssemblyShot> layout;
-    for (const auto& item : items)
+    for (const auto& item : items) {
+        const double kept = static_cast<double>(item.keptTicks) / kTicksPerSecond;
         layout.push_back({item.shot->segment, item.shot->shot == "CLOSE-UP",
-                          item.probe.durationSec, item.render->tailPadSec,
-                          item.render->trimIn, item.render->effectiveOut(item.probe.durationSec)});
+                          item.direct ? kept : item.probe.durationSec, item.tailPadSec,
+                          item.direct ? 0.0 : item.in, item.direct ? kept : item.out});
+    }
     AssemblyPlan plan;
     std::unique_ptr<ComfyTimelineTemplate> production;
     if (!state.timelineTemplate.empty()) {
@@ -207,8 +251,14 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
             zoom = state.closeUpBackgroundZoom;
             if (zoom <= 0.0) {
                 const ShowShot& s = *items[bg.firstShot].shot;
-                const double wide = state.framingFor(s.key, s.take.sourceFile, false).scale;
-                const double cu = state.framingFor(s.key, s.take.sourceFile, true).scale;
+                double wide = state.framingFor(s.key, s.take.sourceFile, false).scale;
+                double cu = state.framingFor(s.key, s.take.sourceFile, true).scale;
+                if (items[bg.firstShot].direct) {
+                    const auto& p = items[bg.firstShot].probe;
+                    const DirectFraming rec = state.direct.recordingFraming(s.take.sourceFile, p.width, p.height);
+                    wide = rec.wide.scale;
+                    cu = rec.closeUp.scale;
+                }
                 zoom = wide > 0.0 ? cu / wide : 1.0;
             }
         }
@@ -233,52 +283,77 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
     for (const auto& ps : plan.shots) {
         const Item& item = items[ps.index];
         const ShowShot& shot = *item.shot;
-        const std::string& file = item.render->file;
+        const std::string& file = item.file;
         const int64_t sourceLen = static_cast<int64_t>(std::llround(item.probe.durationSec * kTicksPerSecond));
         const QString label = QStringLiteral("%1 · %2 · %3")
-            .arg(static_cast<int>(&shot - m_shots.data()) + 1, 3, 10, QLatin1Char('0'))
+            .arg(indexOf(shot) + 1, 3, 10, QLatin1Char('0'))
             .arg(QString::fromStdString(shot.segment),
                  shot.shot == "CLOSE-UP" ? QStringLiteral("CU") : QString::fromStdString(shot.shot));
 
-        // The render's own in point (manual trim on SHOTS); out = in + duration.
-        const int64_t renderIn = static_cast<int64_t>(std::llround(std::max(0.0, item.render->trimIn) * kTicksPerSecond));
-        auto vc = std::make_unique<VideoClip>(file);
-        vc->setTimelineIn(ps.timelineIn);
-        vc->setSourceIn(renderIn);
-        vc->setDuration(ps.duration);
-        vc->setSourceDuration(sourceLen);
-        if (item.probe.fps > 0) vc->setSourceFps(item.probe.fps);
-        vc->setSourceResolution(static_cast<uint32_t>(item.probe.width), static_cast<uint32_t>(item.probe.height));
-        vc->setLabel(label.toStdString());
-        const FillWidthPlacement fit = fillWidthBottom(item.probe.width, item.probe.height);
-        vc->scaleX().setDefaultValue(fit.scale);
-        vc->scaleY().setDefaultValue(fit.scale);
-        vc->positionY().setDefaultValue(fit.posYPx);
-        if (!item.probe.hasAlpha) {
-            auto key = std::make_unique<ChromaKey>();
-            key->applyFlatGreenPreset();
-            vc->effects().addEffect(std::move(key));
-        }
-        if (production) production->applyCharacterStyle(*vc, shot.shot == "CLOSE-UP",
-            &shot == firstWide || &shot == lastIntroWide || &shot == lastShot);
-        // The saved style can contain one or more old Ultra Key instances.
-        if (item.probe.hasAlpha)
-            for (size_t e = vc->effects().effectCount(); e-- > 0;)
-                if (vc->effects().effect(e).effectType() == EffectType::ChromaKey)
-                    (void)vc->effects().removeEffect(e);
-        const uint64_t linkId = vc->id();
-        if (item.probe.hasAudio) vc->setLinkId(linkId);
-        shotTrack->addClip(std::move(vc));
+        int64_t at = ps.timelineIn;
+        const auto placePiece = [&](int64_t renderIn, int64_t length) {
+            auto vc = std::make_unique<VideoClip>(file);
+            vc->setTimelineIn(at);
+            vc->setSourceIn(renderIn);
+            vc->setDuration(length);
+            vc->setSourceDuration(sourceLen);
+            if (item.probe.fps > 0) vc->setSourceFps(item.probe.fps);
+            vc->setSourceResolution(static_cast<uint32_t>(item.probe.width), static_cast<uint32_t>(item.probe.height));
+            vc->setLabel(label.toStdString());
+            const FillWidthPlacement fit = fillWidthBottom(item.probe.width, item.probe.height);
+            vc->scaleX().setDefaultValue(fit.scale);
+            vc->scaleY().setDefaultValue(fit.scale);
+            vc->positionY().setDefaultValue(fit.posYPx);
+            if (!item.probe.hasAlpha) {
+                auto key = std::make_unique<ChromaKey>();
+                key->applyFlatGreenPreset();
+                vc->effects().addEffect(std::move(key));
+            }
+            if (item.direct) {
+                // The template was laid out for ComfyUI renders: take its look
+                // (effects, opacity), but place the clip as framed on Script Sync.
+                const auto posX = vc->positionX(), posY = vc->positionY(), scaleX = vc->scaleX(), scaleY = vc->scaleY(),
+                           rotation = vc->rotation(), anchorX = vc->anchorX(), anchorY = vc->anchorY();
+                if (production) production->applyCharacterStyle(*vc, shot.shot == "CLOSE-UP", showframing::isCentredWide(shots, indexOf(shot)));
+                vc->positionX() = posX;  vc->positionY() = posY;
+                vc->scaleX() = scaleX;   vc->scaleY() = scaleY;
+                vc->rotation() = rotation;
+                vc->anchorX() = anchorX; vc->anchorY() = anchorY;
+                const FramingPlacement place = placeFraming(item.probe.width, item.probe.height,
+                    state.direct.framingFor(shot.key, shot.take.sourceFile, showframing::directTypeOf(shots, indexOf(shot), state),
+                                            item.probe.width, item.probe.height));
+                vc->scaleX().setDefaultValue(place.scale);
+                vc->scaleY().setDefaultValue(place.scale);
+                vc->positionX().setDefaultValue(place.posXPx);
+                vc->positionY().setDefaultValue(place.posYPx);
+            } else if (production) {
+                production->applyCharacterStyle(*vc, shot.shot == "CLOSE-UP", showframing::isCentredWide(shots, indexOf(shot)));
+            }
+            // The saved style can contain one or more old Ultra Key instances.
+            if (item.probe.hasAlpha)
+                for (size_t e = vc->effects().effectCount(); e-- > 0;)
+                    if (vc->effects().effect(e).effectType() == EffectType::ChromaKey)
+                        (void)vc->effects().removeEffect(e);
+            const uint64_t linkId = vc->id();
+            if (item.probe.hasAudio) vc->setLinkId(linkId);
+            shotTrack->addClip(std::move(vc));
 
-        if (item.probe.hasAudio) {
-            auto ac = std::make_unique<AudioClip>(file);
-            ac->setTimelineIn(ps.timelineIn);
-            ac->setSourceIn(renderIn);
-            ac->setDuration(ps.duration);
-            ac->setSourceDuration(sourceLen);
-            ac->setLabel(label.toStdString());
-            ac->setLinkId(linkId);
-            audioTrack->addClip(std::move(ac));
+            if (item.probe.hasAudio) {
+                auto ac = std::make_unique<AudioClip>(file);
+                ac->setTimelineIn(at);
+                ac->setSourceIn(renderIn);
+                ac->setDuration(length);
+                ac->setSourceDuration(sourceLen);
+                ac->setLabel(label.toStdString());
+                ac->setLinkId(linkId);
+                audioTrack->addClip(std::move(ac));
+            }
+            at += length;
+        };
+        if (item.direct) {
+            for (const auto& [in, length] : item.pieces) placePiece(in, length);
+        } else {
+            placePiece(std::llround(item.in * kTicksPerSecond), ps.duration);
         }
         ++placed;
     }
@@ -290,7 +365,7 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
     // In place through the edit session: existing clips keep their
     // objects and ids; removed ones are kept alive by the step.
     if (EditSession* edits = stack ? stack->editSession() : nullptr) {
-        edits->assignSequence("Assemble SCAIL shots", *timeline, *staged);
+        edits->assignSequence("Assemble shots", *timeline, *staged);
     } else {
         auto after = staged->cloneForSnapshot();
         timeline->restoreFrom(*staged);
@@ -298,15 +373,22 @@ int ComfyPanel::assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QS
             auto beforeShared = std::shared_ptr<Timeline>(std::move(before));
             auto afterShared = std::shared_ptr<Timeline>(std::move(after));
             stack->pushWithoutExecute(std::make_unique<LambdaCommand>(
-                "Assemble SCAIL shots",
+                "Assemble shots",
                 [timeline, afterShared]() { timeline->restoreFrom(*afterShared); },
                 [timeline, beforeShared]() { timeline->restoreFrom(*beforeShared); }));
         }
     }
 
-    if (!missing.isEmpty() && error)
-        *error = QStringLiteral("%1 line(s) have no render yet and were skipped:\n• %2")
-                     .arg(missing.size()).arg(missing.mid(0, 12).join(QStringLiteral("\n• ")));
+    if (error) {
+        QStringList notes;
+        const auto skipped = [&notes](const QStringList& lines, const QString& why) {
+            if (!lines.isEmpty())
+                notes << why.arg(lines.size()) + QStringLiteral("\n• ") + lines.mid(0, 12).join(QStringLiteral("\n• "));
+        };
+        skipped(missing, QStringLiteral("%1 line(s) have no SHOT or no picked video take and were skipped:"));
+        skipped(unrendered, QStringLiteral("%1 line(s) have no ComfyUI render yet and were skipped:"));
+        if (!notes.isEmpty()) *error = notes.join(QStringLiteral("\n\n"));
+    }
     spdlog::info("ComfyPanel: assembled {} shot(s), {} background clip(s), {} marker(s)",
                  placed, plan.backgrounds.size(), plan.markers.size());
     return placed;

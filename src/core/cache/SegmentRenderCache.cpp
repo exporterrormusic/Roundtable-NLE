@@ -11,6 +11,7 @@
 
 #include "cache/SegmentRenderCache.h"
 #include "PathUtils.h"
+#include "project/RenderStateHash.h"
 
 #include <spdlog/spdlog.h>
 
@@ -34,6 +35,30 @@ template <typename T>
 bool readPod(std::ifstream& is, T& v)
 {
     return static_cast<bool>(is.read(reinterpret_cast<char*>(&v), sizeof(T)));
+}
+
+// "seg<hash version>_<tier>_<tick>_<hash16hex>.rtsc". Up to version 5 the
+// name had no version in it, so "seg_..." is outdated as well.
+constexpr std::string_view kNameStart = "seg";
+constexpr std::string_view kNameEnd   = ".rtsc";
+
+std::string currentNameStart()
+{
+    return std::string(kNameStart) + std::to_string(kRenderStateHashVersion) + "_";
+}
+
+void removeOutdated(const std::vector<std::filesystem::path>& files,
+                    const std::stop_token& stop)
+{
+    size_t removed = 0;
+    for (const auto& file : files) {
+        if (stop.stop_requested()) break;   // the next session goes on
+        std::error_code ec;
+        removed += std::filesystem::remove(file, ec) ? 1 : 0;
+    }
+    if (removed > 0)
+        spdlog::info("SegmentRenderCache: removed {} of {} files an older version made",
+                     removed, files.size());
 }
 } // namespace
 
@@ -213,11 +238,14 @@ void SegmentRenderCache::enableDiskCache(const std::filesystem::path& dir,
     std::call_once(m_diskInit, [&] {
         m_diskDir = dir;
         m_diskBudget = budgetBytes;
-        scanDiskCache();
+        auto outdated = scanDiskCache();
         enforceDiskBudget();
         std::lock_guard lock(m_mtx);
         m_writer.start("SegmentRenderCache writer",
-                       [this](std::stop_token stop) { diskWriterLoop(stop); });
+                       [this, outdated = std::move(outdated)](std::stop_token stop) {
+                           removeOutdated(outdated, stop);
+                           diskWriterLoop(stop);
+                       });
         m_diskEnabled = true;
     });
 }
@@ -225,7 +253,8 @@ void SegmentRenderCache::enableDiskCache(const std::filesystem::path& dir,
 std::filesystem::path SegmentRenderCache::diskPathFor(const DiskKey& k) const
 {
     char name[80];
-    std::snprintf(name, sizeof(name), "seg_%u_%lld_%016llx.rtsc",
+    std::snprintf(name, sizeof(name), "%s%u_%lld_%016llx.rtsc",
+                  currentNameStart().c_str(),
                   static_cast<unsigned>(k.tier),
                   static_cast<long long>(k.tick),
                   static_cast<unsigned long long>(k.configHash));
@@ -234,16 +263,12 @@ std::filesystem::path SegmentRenderCache::diskPathFor(const DiskKey& k) const
 
 bool SegmentRenderCache::parseDiskName(const std::string& filename, DiskKey& out)
 {
-    // Format: "seg_<tier>_<tick>_<hash16hex>.rtsc"
-    constexpr std::string_view kPrefix = "seg_";
-    constexpr std::string_view kSuffix = ".rtsc";
-    if (filename.size() <= kPrefix.size() + kSuffix.size()) return false;
-    if (filename.compare(0, kPrefix.size(), kPrefix) != 0) return false;
-    if (filename.compare(filename.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0)
-        return false;
+    const std::string prefix = currentNameStart();
+    if (filename.size() <= prefix.size() + kNameEnd.size()) return false;
+    if (!filename.starts_with(prefix) || !filename.ends_with(kNameEnd)) return false;
 
-    const char* p   = filename.data() + kPrefix.size();
-    const char* end = filename.data() + filename.size() - kSuffix.size();
+    const char* p   = filename.data() + prefix.size();
+    const char* end = filename.data() + filename.size() - kNameEnd.size();
 
     auto nextSep = [&](const char* from) -> const char* {
         for (const char* c = from; c < end; ++c) if (*c == '_') return c;
@@ -379,9 +404,10 @@ void SegmentRenderCache::diskWriterLoop(std::stop_token stop)
     }
 }
 
-void SegmentRenderCache::scanDiskCache()
+std::vector<std::filesystem::path> SegmentRenderCache::scanDiskCache()
 {
     std::error_code ec;
+    std::vector<std::filesystem::path> outdated;
     decltype(m_diskIndex) index;
     decltype(m_diskCandidateCounts) counts;
     for (std::filesystem::directory_iterator it(m_diskDir, ec), end;
@@ -389,8 +415,14 @@ void SegmentRenderCache::scanDiskCache()
         std::error_code err;
         if (!it->is_regular_file(err) || err || it->is_symlink(err) || err) continue;
         DiskKey k;
-        if (!parseDiskName(pathToUtf8(it->path().filename()), k)
-            || it->path() != diskPathFor(k)) continue;
+        const std::string name = pathToUtf8(it->path().filename());
+        if (!parseDiskName(name, k)) {
+            if (name.starts_with(kNameStart) && name.ends_with(kNameEnd)
+                && !name.starts_with(currentNameStart()))
+                outdated.push_back(it->path());
+            continue;
+        }
+        if (it->path() != diskPathFor(k)) continue;
         auto bytes = it->file_size(err);
         if (err) continue;
         auto mtime = it->last_write_time(err);
@@ -400,6 +432,7 @@ void SegmentRenderCache::scanDiskCache()
     std::lock_guard lock(m_mtx);
     m_diskIndex = std::move(index);
     m_diskCandidateCounts = std::move(counts);
+    return outdated;
 }
 
 void SegmentRenderCache::eraseDiskLocked(const DiskKey& k, bool invalid)

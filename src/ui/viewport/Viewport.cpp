@@ -52,16 +52,6 @@ Viewport::~Viewport() = default;
 //  Frame display
 // ═════════════════════════════════════════════════════════════════════════════
 
-void Viewport::displayFrame(const CachedFrame& frame)
-{
-    if (frame.pixels.empty() || frame.width == 0 || frame.height == 0)
-    {
-        clearFrame();
-        return;
-    }
-
-    displayRaw(frame.pixels.data(), frame.width, frame.height, frame.stride);
-}
 
 void Viewport::displayFrame(std::shared_ptr<CachedFrame> frame)
 {

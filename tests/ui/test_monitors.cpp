@@ -17,6 +17,7 @@
 #include <QColor>
 #include <QImage>
 #include <QDialog>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QEnterEvent>
 #include <QScopeGuard>
@@ -45,7 +46,10 @@
 #include "project/Project.h"
 #include "panels/tierlist/TierListThumbnailCache.h"
 #include "panels/export/ExportPanel.h"
+#include "panels/export/ExportFileName.h"
+#include "panels/export/ExportMiniTimeline.h"
 #include <QCheckBox>
+#include <QLabel>
 
 // MiniTimeline and Viewport are Qt widgets, need headers
 #include "widgets/MiniTimeline.h"
@@ -59,7 +63,11 @@
 #include "ToolCursors.h"
 #include "widgets/TransportButton.h"
 #include "panels/monitors/ScopesPanel.h"
+#include "../gpu/IndexedVideoFixture.h"
+#include "../support/KeepSetting.h"
 #include "../support/StallGuard.h"
+#include "playback/AVSyncClock.h"
+#include "playback/MediaPool.h"
 #include "playback/PlaybackController.h"
 #include "cache/FrameCache.h"
 #include "timeline/Timeline.h"
@@ -67,9 +75,13 @@
 #include "timeline/CaptionClip.h"
 #include "timeline/PngPuppetClip.h"
 #include "ClipRenderers.h"
+#include "Constants.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
+#include <future>
+#include <mutex>
 #include <set>
 #include <algorithm>
 #include <cmath>
@@ -2126,6 +2138,49 @@ TEST(ExportSettingsTest, QualitySurvivesPanelRecreation)
     EXPECT_EQ(panel.findChild<QSlider*>()->value(), 61);
 }
 
+TEST(ExportSettingsTest, FrameRateIsExactlyTheSequencesAndIsRemembered)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto previousFormat = QSettings::defaultFormat();
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+    struct RestoreFormat {
+        QSettings::Format format;
+        ~RestoreFormat() { QSettings::setDefaultFormat(format); }
+    } restore{previousFormat};
+    const auto matchSequence = [](ExportPanel& panel) -> QCheckBox* {
+        for (auto* check : panel.findChildren<QCheckBox*>())
+            if (check->text() == QStringLiteral("Match Sequence Settings")) return check;
+        return nullptr;
+    };
+    const struct { double fps; int numerator, denominator; } rates[] = {
+        {23.976, 24000, 1001}, {24.0, 24, 1}, {25.0, 25, 1}, {29.97, 30000, 1001},
+        {30.0, 30, 1}, {50.0, 50, 1}, {59.94, 60000, 1001}, {60.0, 60, 1},
+        {48.0, 48, 1}, {120.0, 120, 1}, {48.0, 48, 1}};
+    std::vector<std::unique_ptr<Project>> projects;
+    {
+        ExportPanel panel;
+        ASSERT_NE(matchSequence(panel), nullptr);
+        matchSequence(panel)->setChecked(true);
+        const int offered = panel.fpsCombo()->count();
+        for (const auto& rate : rates) {
+            projects.push_back(Project::createNew("Rate"));
+            projects.back()->settings().setFrameRate(rate.fps);
+            panel.setProject(projects.back().get());
+            const auto job = panel.buildJobConfig();
+            EXPECT_EQ(job.encoderConfig.fpsNum, rate.numerator) << rate.fps;
+            EXPECT_EQ(job.encoderConfig.fpsDen, rate.denominator) << rate.fps;
+        }
+        EXPECT_EQ(panel.fpsCombo()->count(), offered + 2) << "48 and 120 are added once";
+        matchSequence(panel)->setChecked(false);
+        panel.fpsCombo()->setCurrentIndex(panel.fpsCombo()->findText(QStringLiteral("59.94")));
+    }
+    ExportPanel panel;
+    EXPECT_FALSE(matchSequence(panel)->isChecked());
+    EXPECT_EQ(panel.fpsCombo()->currentText(), QStringLiteral("59.94"));
+}
+
 TEST(ExportSafetyTest, ManualEntireSequenceSurvivesHiddenPreviewAndUnchangedMarks)
 {
     QTemporaryDir directory;
@@ -2166,18 +2221,273 @@ TEST(ExportSafetyTest, ManualEntireSequenceSurvivesHiddenPreviewAndUnchangedMark
     EXPECT_EQ(previews, 0);
 }
 
+namespace {
+
+/// Stands in for the renderer behind the export page's preview. Every picture
+/// has one colour, which tells its tick, and rendering can be held back.
+class PreviewRenderer
+{
+public:
+    std::atomic<int>  running{0};
+    std::atomic<bool> onWindowThread{false};
+    std::atomic<bool> nothingToShow{false};
+
+    void hold(bool on)
+    {
+        { std::lock_guard lock(m_mutex); m_held = on; }
+        m_wake.notify_all();
+    }
+    std::vector<int64_t> ticks()
+    {
+        std::lock_guard lock(m_mutex);
+        return m_ticks;
+    }
+    static QRgb colorOf(int64_t tick)
+    {
+        return QColor::fromHsv(static_cast<int>(tick / 100 % 360), 255, 255).rgb();
+    }
+
+    ExportPanel::PreviewCallback callback()
+    {
+        return [this](int64_t tick, uint32_t, uint32_t, bool) -> std::shared_ptr<CachedFrame> {
+            ++running;
+            const auto done = qScopeGuard([this] { --running; });
+            if (QThread::currentThread() == qApp->thread()) onWindowThread = true;
+            {
+                std::unique_lock lock(m_mutex);
+                m_ticks.push_back(tick);
+                m_wake.wait(lock, [this] { return !m_held; });
+            }
+            if (nothingToShow) return {};
+            auto frame = std::make_shared<CachedFrame>();
+            frame->width = 64;
+            frame->height = 36;
+            frame->stride = 64 * 4;
+            const QRgb color = colorOf(tick);
+            frame->pixels.resize(size_t(frame->stride) * frame->height);
+            auto* pixel = reinterpret_cast<QRgb*>(frame->pixels.data());
+            std::fill_n(pixel, frame->pixels.size() / 4, color);
+            return frame;
+        };
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_wake;
+    bool m_held{false};
+    std::vector<int64_t> m_ticks;
+};
+
+struct ExportPreviewTest : ::testing::Test
+{
+    void SetUp() override
+    {
+        auto clip = std::make_unique<GraphicClip>();
+        clip->setDuration(10 * kTicksPerSecond);
+        ASSERT_NE(timeline.addVideoTrack("V1")->addClip(std::move(clip)), nullptr);
+        panel = std::make_unique<ExportPanel>();
+        panel->setPreviewCallback(renderer.callback());
+        panel->setTimeline(&timeline);
+        panel->resize(1200, 900);
+        label = panel->findChild<QLabel*>(QStringLiteral("PreviewLabel"));
+        ASSERT_NE(label, nullptr);
+    }
+    void TearDown() override
+    {
+        renderer.hold(false);
+        panel.reset();
+    }
+
+    [[nodiscard]] bool shows(int64_t tick) const
+    {
+        const QImage picture = label->pixmap().toImage();
+        return !picture.isNull() &&
+            picture.pixel(picture.width() / 2, picture.height() / 2) ==
+                PreviewRenderer::colorOf(tick);
+    }
+    void press(const char* slot)
+    {
+        ASSERT_TRUE(QMetaObject::invokeMethod(panel.get(), slot, Qt::DirectConnection));
+    }
+    void step(int frames = 1)
+    {
+        for (int i = 0; i < frames; ++i) press("onStepForward");
+    }
+    [[nodiscard]] int64_t playhead() const
+    {
+        return panel->findChild<ExportMiniTimeline*>()->playhead();
+    }
+
+    Timeline timeline;
+    PreviewRenderer renderer;
+    std::unique_ptr<ExportPanel> panel;
+    QLabel* label{nullptr};
+};
+
+} // namespace
+
+TEST_F(ExportPreviewTest, RendersAsideAndGoesStraightToTheNewestPicture)
+{
+    renderer.hold(true);
+    panel->show();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return renderer.running == 1; }));
+    step(5);   // comes back at once, though a picture is still being rendered
+    ASSERT_GT(playhead(), 0);
+    renderer.hold(false);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return shows(playhead()); }));
+    EXPECT_EQ(renderer.ticks(), (std::vector<int64_t>{0, playhead()}));
+    EXPECT_FALSE(renderer.onWindowThread);
+}
+
+TEST_F(ExportPreviewTest, SaysWhenThereIsNothingAtThePlayhead)
+{
+    renderer.nothingToShow = true;
+    panel->show();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return label->text() == QStringLiteral("No clips at playhead"); }));
+    renderer.nothingToShow = false;
+    step();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return shows(playhead()); }));
+}
+
+TEST_F(ExportPreviewTest, ClosingTheSequenceOrThePanelWaitsForTheRender)
+{
+    for (const bool closePanel : {false, true}) {
+        renderer.hold(true);
+        panel->show();
+        panel->refreshPreview();
+        ASSERT_TRUE(QTest::qWaitFor([&] { return renderer.running == 1; }));
+        std::jthread release([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            renderer.hold(false);
+        });
+        if (closePanel)
+            panel.reset();
+        else
+            panel->setTimeline(nullptr);
+        EXPECT_EQ(renderer.running, 0);
+        if (closePanel) break;
+        QTest::qWait(20);
+        EXPECT_TRUE(label->pixmap().isNull()) << "a picture of the closed sequence";
+        panel->setTimeline(&timeline);
+    }
+}
+
+TEST_F(ExportPreviewTest, PlaybackFitsThePaneAndPausingRestoresOutputSize)
+{
+    std::atomic<uint32_t> width{0}, height{0};
+    panel->setPreviewCallback([&](int64_t, uint32_t w, uint32_t h, bool) {
+        width = w;
+        height = h;
+        return std::shared_ptr<CachedFrame>{};
+    });
+    const auto stop = qScopeGuard([&] { panel.reset(); });
+    panel->show();
+    panel->widthSpin()->setValue(3840);
+    panel->heightSpin()->setValue(2160);
+    label->setFixedSize(640, 360);
+    press("onPlayPause");
+    ASSERT_TRUE(QTest::qWaitFor([&] { return width > 0 && width < 3840 && height > 0; }));
+    EXPECT_EQ(width.load() * 9, height.load() * 16);
+    EXPECT_GE(width.load(), 640);
+    press("onPlayPause");
+    EXPECT_TRUE(QTest::qWaitFor([&] { return width == 3840 && height == 2160; }));
+}
+
+TEST_F(ExportPreviewTest, PlaysWithTheSoundAtEveryFrameRate)
+{
+    AVSyncClock sound;
+    PlaybackController transport;
+    transport.setTimeline(&timeline);
+    transport.setSyncClock(&sound);
+    transport.setFrameRate(24.0);
+    transport.setLoopEnabled(true);
+    transport.seekTo(4 * kTicksPerSecond);
+    for (auto* rate : panel->findChildren<QComboBox*>()) {
+        if (rate->toolTip() != QStringLiteral("Output frame rate")) continue;
+        rate->addItem(QStringLiteral("120"), 120.0);   // from a sequence of that rate
+        rate->setCurrentIndex(rate->count() - 1);
+    }
+    panel->show();
+    for (const bool withSound : {true, false}) {
+        SCOPED_TRACE(withSound ? "with the shared transport" : "without one");
+        panel->setPlaybackController(withSound ? &transport : nullptr);
+        press("onSkipToStart");
+        press("onPlayPause");
+        QElapsedTimer time;
+        time.start();
+        ASSERT_TRUE(QTest::qWaitFor([&] { return playhead() >= kTicksPerSecond / 2; }));
+        const int64_t due = withSound ? sound.currentTick() : time.elapsed() * kTicksPerSecond / 1000;
+        EXPECT_NEAR(static_cast<double>(playhead()), static_cast<double>(due), kTicksPerSecond / 5.0);
+        press("onPlayPause");
+        const int64_t parked = playhead();
+        QTest::qWait(30);
+        EXPECT_EQ(playhead(), parked);
+    }
+    // The main timeline finds its transport as it left it.
+    EXPECT_FALSE(transport.isPlaying());
+    EXPECT_DOUBLE_EQ(transport.frameRate(), 24.0);
+    EXPECT_TRUE(transport.isLoopEnabled());
+    EXPECT_EQ(timeline.playheadPosition(), 4 * kTicksPerSecond);
+}
+
+TEST_F(ExportPreviewTest, StopsAtTheEndWithTheTransportAndWithThePage)
+{
+    AVSyncClock sound;
+    PlaybackController transport;
+    transport.setTimeline(&timeline);
+    transport.setSyncClock(&sound);
+    panel->setPlaybackController(&transport);
+    panel->show();
+    QSignalSpy toggled(panel.get(), &ExportPanel::previewPlaybackToggled);
+    const auto stopped = [&] { return !toggled.isEmpty() && !toggled.last()[0].toBool(); };
+
+    timeline.setOutPoint(kTicksPerSecond / 5);
+    press("onPlayPause");
+    ASSERT_TRUE(QTest::qWaitFor(stopped));
+    EXPECT_EQ(playhead(), timeline.outPoint());
+
+    timeline.clearInOutPoints();
+    press("onSkipToStart");
+    press("onPlayPause");
+    ASSERT_FALSE(stopped());
+    transport.pause();
+    ASSERT_TRUE(QTest::qWaitFor(stopped));
+    EXPECT_LT(playhead(), kTicksPerSecond);
+
+    press("onPlayPause");
+    ASSERT_FALSE(stopped());
+    panel->hide();
+    EXPECT_TRUE(stopped());
+    EXPECT_FALSE(transport.isPlaying());
+    EXPECT_EQ(toggled.count(), 6);
+}
+
+TEST(ExportSafetyTest, SequenceTitleIsSafeInTheChosenFolder)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto project = Project::createNew("Episode");
+    project->setFilePath(QFileInfo(directory.filePath("Episode.rtp")).filesystemFilePath());
+    const std::string title = "GACHA IS SUFFERING: WINTER 2026";
+    project->timeline()->setName(title);
+    ExportPanel panel;
+    panel.setTimeline(project->timeline());
+    panel.setProject(project.get());
+    const QFileInfo output(panel.outputPath()->text());
+    EXPECT_EQ(output.fileName(), QStringLiteral("GACHA IS SUFFERING - WINTER 2026.mp4"));
+    EXPECT_TRUE(output.isAbsolute());
+    EXPECT_TRUE(output.dir().exists());
+    EXPECT_EQ(panel.buildJobConfig().outputPath, output.filesystemFilePath());
+    EXPECT_EQ(project->timeline()->name(), title);
+    EXPECT_EQ(rt::exportFileName("A/B\\C?*<>\"|\n"), QStringLiteral("A_B_C______"));
+    EXPECT_EQ(rt::exportFileName("CON.mp4"), QStringLiteral("_CON.mp4"));
+    EXPECT_EQ(rt::exportFileName("..."), QStringLiteral("export"));
+    EXPECT_EQ(rt::exportFileName("Take 1.2 - final.mp4"), QStringLiteral("Take 1.2 - final.mp4"));
+}
+
 TEST(ExportSafetyTest, CancelProtectsDirectAndQueuedDestinations)
 {
-    // Queueing remembers the output folder in the application's native store.
-    // Restore it even if an assertion aborts the test.
-    struct RestoreOutputDirectory {
-        QSettings settings{QStringLiteral("RoundtableMedia"), QStringLiteral("RoundtableNLE")};
-        QVariant previous = settings.value(QStringLiteral("export/lastOutputDir"));
-        ~RestoreOutputDirectory() {
-            if (previous.isValid()) settings.setValue(QStringLiteral("export/lastOutputDir"), previous);
-            else settings.remove(QStringLiteral("export/lastOutputDir"));
-        }
-    } restoreDirectory;
+    const rt::test::KeepSetting folder(QStringLiteral("export/lastOutputDir"));   // queueing saves it
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     const auto previousFormat = QSettings::defaultFormat();
@@ -2641,11 +2951,11 @@ TEST_F(ViewportTest, DisplayRawFrame)
 
 TEST_F(ViewportTest, DisplayCachedFrame)
 {
-    CachedFrame frame;
-    frame.width  = 8;
-    frame.height = 6;
-    frame.stride = 8 * 4;
-    frame.pixels.resize(8 * 6 * 4, 200);
+    auto frame = std::make_shared<CachedFrame>();
+    frame->width  = 8;
+    frame->height = 6;
+    frame->stride = 8 * 4;
+    frame->pixels.resize(8 * 6 * 4, 200);
 
     vp->displayFrame(frame);
 
@@ -2670,11 +2980,7 @@ TEST_F(ViewportTest, ClearFrame)
 
 TEST_F(ViewportTest, DisplayEmptyFrame)
 {
-    CachedFrame frame;
-    frame.width  = 0;
-    frame.height = 0;
-
-    vp->displayFrame(frame);
+    vp->displayFrame(std::make_shared<CachedFrame>());
     EXPECT_FALSE(vp->hasFrame());
 }
 
@@ -2940,7 +3246,7 @@ TEST_F(SourceMonitorTest, PlayImmediatelyAfterScrubUsesLatestTarget)
     sm->loadSequence(0, QStringLiteral("Scrub resume"), 480000, 30.0,
                      1920, 1080,
                      [](int64_t, uint32_t, uint32_t, bool, ResolutionTier, bool)
-                         -> std::shared_ptr<CachedFrame> { return nullptr; });
+                         -> SourceMonitor::PictureJob { return {}; });
     auto* ruler = sm->findChild<MiniTimeline*>();
     ASSERT_NE(ruler, nullptr);
     ruler->scrubbed(240000);
@@ -2974,13 +3280,13 @@ TEST_F(SourceMonitorTest, FullSequencePreviewRequestsFullCanvasAndTier)
         0, QStringLiteral("1080p sequence"), 48000, 30.0,
         1920, 1080,
         [&](int64_t, uint32_t w, uint32_t h, bool scrub,
-            ResolutionTier tier, bool still) -> std::shared_ptr<CachedFrame> {
+            ResolutionTier tier, bool still) -> SourceMonitor::PictureJob {
             capturedW = w;
             capturedH = h;
             capturedTier = tier;
             capturedScrub = scrub;
             capturedStill = still;
-            return nullptr;
+            return {};
         });
 
     EXPECT_EQ(capturedW, 1920u);
@@ -2989,6 +3295,97 @@ TEST_F(SourceMonitorTest, FullSequencePreviewRequestsFullCanvasAndTier)
     EXPECT_FALSE(capturedScrub);
     EXPECT_TRUE(capturedStill);
 }
+
+TEST_F(SourceMonitorTest, SequencePicturesAreDrawnBesideTheWindow)
+{
+    std::promise<void> gate;
+    const auto opened = gate.get_future().share();
+    std::atomic<int> started{0};
+    std::atomic<int> tries{0};
+    std::vector<int64_t> drawn;   // the monitor's thread; read after finishDrawing()
+    std::set<std::thread::id> threads;
+    const auto provider = [&](int64_t tick, uint32_t w, uint32_t h, bool, ResolutionTier, bool) {
+        return [&, opened, tick, w, h] {
+            ++started;
+            opened.wait();
+            drawn.push_back(tick);
+            threads.insert(std::this_thread::get_id());
+            auto frame = std::make_shared<CachedFrame>();
+            frame->width = w;
+            frame->height = h;
+            frame->pixels.assign(size_t{w} * h * 4, 128);
+            // The media of the last position is late, as heavy footage is.
+            const bool complete = tick != 240000 || ++tries > 120;
+            return SourceMonitor::Picture{frame, complete};
+        };
+    };
+    auto* viewport = sm->findChild<Viewport*>();
+    ASSERT_NE(viewport, nullptr);
+    sm->setPlaybackResolutionIndex(3);
+    sm->loadSequence(0, QStringLiteral("Heavy"), 480000, 30.0, 1920, 1080, provider);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return started == 1; }, 5000));
+    // Nobody waits while the first is being drawn, and only the newest stays.
+    sm->scrubTo(48000);
+    sm->scrubTo(96000);
+    sm->scrubTo(240000);
+    EXPECT_FALSE(viewport->hasFrame());
+    gate.set_value();
+
+    // Once asked for again only for a set time, which such media outlasted.
+    ASSERT_TRUE(QTest::qWaitFor([&] { return tries > 120; }, 10000));
+    EXPECT_TRUE(viewport->hasFrame());
+    QTest::qWait(100);   // complete now: no more
+    EXPECT_EQ(tries, 121);
+    sm->finishDrawing();
+    EXPECT_FALSE(threads.contains(std::this_thread::get_id()));
+    ASSERT_EQ(drawn.size(), 122u);
+    EXPECT_EQ(drawn[0], 0);
+    EXPECT_EQ(drawn[1], 240000);
+}
+
+#ifdef ROUNDTABLE_HAS_FFMPEG
+TEST_F(SourceMonitorTest, AJumpInAParkedFileShowsTheNewPictureAtFullSize)
+{
+    const auto path = std::filesystem::temp_directory_path() / "rt_source_monitor_jump.mp4";
+    if (!rt_test::writeIndexedVideo(path.string()))
+        GTEST_SKIP() << "no MPEG-4 encoder in this FFmpeg";
+    MediaPool pool(std::make_shared<FrameCache>(64ull * 1024 * 1024));
+    const uint64_t handle = pool.open(path);
+    ASSERT_NE(handle, 0u);
+    auto* viewport = sm->findChild<Viewport*>();
+    auto* ruler = sm->findChild<MiniTimeline*>();
+    ASSERT_TRUE(viewport && ruler);
+    viewport->resize(rt_test::kW, rt_test::kH);
+    // The frame on screen, from its stripes; -1 unless it is at full size.
+    const auto shown = [&] {
+        if (viewport->frameWidth() != static_cast<uint32_t>(rt_test::kW)) return -1;
+        const QImage picture = viewport->grab().toImage();
+        const QRectF rect = viewport->frameRect();
+        int index = 0;
+        for (int bit = 0; bit < rt_test::kBits; ++bit) {
+            const QPointF at(rect.left() + rect.width() * (bit + 0.5) / rt_test::kBits, rect.center().y());
+            const qreal ratio = picture.devicePixelRatio();
+            if (qGreen(picture.pixel((at * ratio).toPoint())) > 128) index |= 1 << bit;
+        }
+        return index;
+    };
+    const auto tickOf = [](int64_t frame) { return frame * 48000 / rt_test::kFps; };
+
+    sm->setPlaybackResolutionIndex(0);
+    sm->loadClip(handle, &pool);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return shown() == 0; }, 5000));
+    QTest::qWait(100);   // nothing left to ask for: the poll timer has stopped
+    sm->scrubToFrame(100);
+    EXPECT_TRUE(QTest::qWaitFor([&] { return shown() == 100; }, 5000)) << shown();
+    ruler->scrubbed(tickOf(20));   // a drag shows small pictures; then it rests
+    ruler->scrubbed(tickOf(55));
+    EXPECT_TRUE(QTest::qWaitFor([&] { return shown() == 55; }, 5000)) << shown();
+
+    sm.reset();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+#endif
 
 // ── Premiere's monitor layout (see MonitorUiKit.h) ──────────────────────────
 
@@ -3066,9 +3463,9 @@ void expectPremiereInfoRow(QWidget* monitor)
     EXPECT_EQ(static_cast<int>(widgets.size()) - 1, wrench + 1);   // duration last
 }
 
-std::shared_ptr<CachedFrame> noFrame(int64_t, uint32_t, uint32_t, bool, ResolutionTier, bool)
+SourceMonitor::PictureJob noFrame(int64_t, uint32_t, uint32_t, bool, ResolutionTier, bool)
 {
-    return nullptr;
+    return {};
 }
 
 } // namespace

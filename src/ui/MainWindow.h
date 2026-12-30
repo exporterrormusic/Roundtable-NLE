@@ -352,6 +352,7 @@ private:
     // ── Auto-save ───────────────────────────────────────────────────────
     QTimer* m_autoSaveTimer{nullptr};
     void onAutoSave();
+    void assembleShow();
 
     // ── Destruction guard ────────────────────────────────────────────────
     std::atomic<bool> m_destroying{false};

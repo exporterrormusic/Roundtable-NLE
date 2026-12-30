@@ -140,7 +140,7 @@ void EffectControlsPanel::buildGenericEffectUI(Effect& fx, size_t effectIdx,
                        KeyframeTrack<float>* track) -> PropertyRow* {
         auto* row = new PropertyRow(name, track, m_propContainer);
         row->setRowIndex(rowIdx++);
-        row->setTimeProvider([this]() { return clipRelativeTick(); });
+        row->setTimeProvider([this, row]() { return clipRelativeTick(row->track()); });
         registerPropertyRow(row);
         connect(row, &PropertyRow::addKeyframeRequested,
                 this, &EffectControlsPanel::onAddKeyframe);
@@ -367,7 +367,7 @@ void EffectControlsPanel::buildUltraKeyUI(Effect& fx, size_t effectIdx,
                        KeyframeTrack<float>* track) -> PropertyRow* {
         auto* row = new PropertyRow(name, track, m_propContainer);
         row->setRowIndex(rowIdx++);
-        row->setTimeProvider([this]() { return clipRelativeTick(); });
+        row->setTimeProvider([this, row]() { return clipRelativeTick(row->track()); });
         registerPropertyRow(row);
         connect(row, &PropertyRow::addKeyframeRequested,
                 this, &EffectControlsPanel::onAddKeyframe);
@@ -1313,7 +1313,7 @@ void EffectControlsPanel::buildMaskUI(std::vector<OpacityMask>& maskList,
         row->setProperty("maskId",
                          QVariant::fromValue<qulonglong>(stableMaskId));
         row->setRowIndex(rowIdx++);
-        row->setTimeProvider([this]() { return clipRelativeTick(); });
+        row->setTimeProvider([this, row]() { return clipRelativeTick(row->track()); });
         registerPropertyRow(row);
         auto resolveTrack = [clip = m_clip, effectId, stableMaskId, which]()
                 -> KeyframeTrack<float>* {
@@ -1917,7 +1917,7 @@ void EffectControlsPanel::buildLUTUI(Effect& fx, size_t effectIdx, int& rowIdx)
                        KeyframeTrack<float>* track) -> PropertyRow* {
         auto* row = new PropertyRow(name, track, m_propContainer);
         row->setRowIndex(rowIdx++);
-        row->setTimeProvider([this]() { return clipRelativeTick(); });
+        row->setTimeProvider([this, row]() { return clipRelativeTick(row->track()); });
         registerPropertyRow(row);
         connect(row, &PropertyRow::addKeyframeRequested,
                 this, &EffectControlsPanel::onAddKeyframe);
@@ -2328,7 +2328,7 @@ void EffectControlsPanel::buildLetterboxUI(Effect& fx, size_t effectIdx, int& ro
                        KeyframeTrack<float>* track) -> PropertyRow* {
         auto* row = new PropertyRow(name, track, m_propContainer);
         row->setRowIndex(rowIdx++);
-        row->setTimeProvider([this]() { return clipRelativeTick(); });
+        row->setTimeProvider([this, row]() { return clipRelativeTick(row->track()); });
         registerPropertyRow(row);
         connect(row, &PropertyRow::addKeyframeRequested,
                 this, &EffectControlsPanel::onAddKeyframe);

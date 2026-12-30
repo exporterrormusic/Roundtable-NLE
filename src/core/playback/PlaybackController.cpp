@@ -313,136 +313,8 @@ void PlaybackController::stepBackward()
 
 // ── JKL Shuttle ─────────────────────────────────────────────────────────────
 
-void PlaybackController::shuttleReverse()
+void PlaybackController::startShuttle(double speed)
 {
-    if (m_destroying.load(std::memory_order_acquire))
-        return;
-    // If currently moving forward, first stop, then go reverse
-    if (m_lShuttleLevel > 0)
-    {
-        m_lShuttleLevel = 0;
-        m_jShuttleLevel = 0;
-    }
-
-    // Increment reverse shuttle level (capped at 3 → 4x)
-    m_jShuttleLevel = std::min(m_jShuttleLevel + 1, 3);
-
-    // Speed: -1, -2, -4
-    double speed = -std::pow(2.0, m_jShuttleLevel - 1);
-    m_shuttleSpeed = speed;
-
-    // Derive anchor from audio engine's actual position (not wall-clock
-    // extrapolated currentTick()) to avoid accumulating drift on each
-    // speed change.  currentTick() extrapolates beyond the last audio
-    // callback, so using it as anchor shifts both clock and audio forward
-    // by up to one buffer (~10-40ms depending on speed).
-    int64_t startTick;
-    if (isPlaying() && m_audioEngine && m_audioEngine->sampleRate() > 0) {
-        uint32_t sr = m_audioEngine->sampleRate();
-        int64_t frame = m_audioEngine->currentFrame();
-        startTick = static_cast<int64_t>(
-            static_cast<double>(frame) / sr * 48000.0);
-    } else {
-        startTick = currentTick();
-    }
-
-    if (m_syncClock)
-    {
-        m_syncClock->reset(startTick);
-        m_syncClock->setSpeed(speed);
-        // Don't setRunning until audio starts (same as play()).
-    }
-
-    // Set audio engine playback speed for reverse/variable playback.
-    // WSOLA time-stretch preserves pitch at any speed.
-    if (m_audioEngine)
-    {
-        m_audioEngine->setPlaybackSpeed(speed);
-        if (!isPlaying()) {
-            const auto frame = static_cast<int64_t>(
-                static_cast<double>(startTick) / 48000.0 * m_audioEngine->sampleRate());
-            m_audioEngine->seekToFrame(frame);
-        }
-        m_audioEngine->play();
-    }
-
-    // Fallback: if there's no audio engine, start the clock ourselves.
-    if (!m_audioEngine && m_syncClock)
-        m_syncClock->setRunning(true);
-
-    setState(PlayState::Shuttling);
-    if (onSpeedChanged)
-        onSpeedChanged(m_shuttleSpeed);
-}
-
-void PlaybackController::shuttlePause()
-{
-    pause();
-}
-
-void PlaybackController::setShuttleSpeed(double speed)
-{
-    if (m_destroying.load(std::memory_order_acquire))
-        return;
-    if (speed == 0.0) {
-        pause();
-        return;
-    }
-
-    // Clear ramp counters so the next J/L tap re-enters at level 1.
-    m_jShuttleLevel = 0;
-    m_lShuttleLevel = 0;
-    m_shuttleSpeed  = speed;
-
-    int64_t startTick;
-    if (isPlaying() && m_audioEngine && m_audioEngine->sampleRate() > 0) {
-        uint32_t sr = m_audioEngine->sampleRate();
-        int64_t frame = m_audioEngine->currentFrame();
-        startTick = static_cast<int64_t>(
-            static_cast<double>(frame) / sr * 48000.0);
-    } else {
-        startTick = currentTick();
-    }
-
-    if (m_syncClock) {
-        m_syncClock->reset(startTick);
-        m_syncClock->setSpeed(speed);
-    }
-
-    if (m_audioEngine) {
-        m_audioEngine->setPlaybackSpeed(speed);
-        if (!isPlaying()) {
-            const auto frame = static_cast<int64_t>(
-                static_cast<double>(startTick) / 48000.0 * m_audioEngine->sampleRate());
-            m_audioEngine->seekToFrame(frame);
-        }
-        m_audioEngine->play();
-    }
-
-    if (!m_audioEngine && m_syncClock)
-        m_syncClock->setRunning(true);
-
-    setState(PlayState::Shuttling);
-    if (onSpeedChanged)
-        onSpeedChanged(m_shuttleSpeed);
-}
-
-void PlaybackController::shuttleForward()
-{
-    if (m_destroying.load(std::memory_order_acquire))
-        return;
-    // If currently moving reverse, first stop, then go forward
-    if (m_jShuttleLevel > 0)
-    {
-        m_jShuttleLevel = 0;
-        m_lShuttleLevel = 0;
-    }
-
-    // Increment forward shuttle level (capped at 3 → 4x)
-    m_lShuttleLevel = std::min(m_lShuttleLevel + 1, 3);
-
-    // Speed: 1, 2, 4
-    double speed = std::pow(2.0, m_lShuttleLevel - 1);
     m_shuttleSpeed = speed;
 
     // Derive anchor from audio engine's actual position (not wall-clock
@@ -487,6 +359,62 @@ void PlaybackController::shuttleForward()
     setState(PlayState::Shuttling);
     if (onSpeedChanged)
         onSpeedChanged(m_shuttleSpeed);
+}
+
+void PlaybackController::shuttleReverse()
+{
+    if (m_destroying.load(std::memory_order_acquire))
+        return;
+    // If currently moving forward, first stop, then go reverse
+    if (m_lShuttleLevel > 0)
+    {
+        m_lShuttleLevel = 0;
+        m_jShuttleLevel = 0;
+    }
+
+    // Increment reverse shuttle level (capped at 3 → 4x)
+    m_jShuttleLevel = std::min(m_jShuttleLevel + 1, 3);
+
+    // Speed: -1, -2, -4
+    startShuttle(-std::pow(2.0, m_jShuttleLevel - 1));
+}
+
+void PlaybackController::shuttlePause()
+{
+    pause();
+}
+
+void PlaybackController::setShuttleSpeed(double speed)
+{
+    if (m_destroying.load(std::memory_order_acquire))
+        return;
+    if (speed == 0.0) {
+        pause();
+        return;
+    }
+
+    // Clear ramp counters so the next J/L tap re-enters at level 1.
+    m_jShuttleLevel = 0;
+    m_lShuttleLevel = 0;
+    startShuttle(speed);
+}
+
+void PlaybackController::shuttleForward()
+{
+    if (m_destroying.load(std::memory_order_acquire))
+        return;
+    // If currently moving reverse, first stop, then go forward
+    if (m_jShuttleLevel > 0)
+    {
+        m_jShuttleLevel = 0;
+        m_lShuttleLevel = 0;
+    }
+
+    // Increment forward shuttle level (capped at 3 → 4x)
+    m_lShuttleLevel = std::min(m_lShuttleLevel + 1, 3);
+
+    // Speed: 1, 2, 4
+    startShuttle(std::pow(2.0, m_lShuttleLevel - 1));
 }
 
 // ── Navigation ──────────────────────────────────────────────────────────────

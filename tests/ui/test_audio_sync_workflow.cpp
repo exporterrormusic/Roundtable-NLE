@@ -23,6 +23,9 @@
 #include "command/CommandStack.h"
 #include "panels/audio/AudioSessionStore.h"
 #include "panels/audio/AudioSync.h"
+#include "panels/audio/RoundtableTalk.h"
+#include "spine/ShotPreset.h"
+#include "timeline/AudioClip.h"
 #include "panels/comfy/ComfyPanel.h"
 #include "panels/project/ProjectBin.h"
 #include "panels/timeline/TimelineWorkspace.h"
@@ -34,13 +37,20 @@
 #include "timeline/Clip.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
+#include "widgets/MiniWaveformWidget.h"
 
+#include <QContextMenuEvent>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QListWidget>
+#include <QMenu>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QTemporaryDir>
+#include <QTest>
+#include <QTimer>
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +61,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stop_token>
 #include <string>
@@ -73,6 +84,9 @@ struct AudioSyncTestAccess
     static void split(AudioSync& a, size_t clip) { a.splitClip(clip); }
     static void merge(AudioSync& a, size_t clip) { a.mergeClipWithNext(clip); }
     static void removeFile(AudioSync& a, int file) { a.removeFileFromSync(file); }
+    static QListWidget* recordings(AudioSync& a) { return a.m_audioFileList; }
+    static QScrollArea* matchArea(AudioSync& a) { return a.m_rightScrollArea; }
+    static int selectedClip(AudioSync& a) { return a.m_selectedClipIdx; }
     static void switchTo(AudioSync& a, const std::string& key) { a.switchToScript(key); }
     static std::string activeKey(const AudioSync& a) { return a.m_sessions->activeKey; }
     static void removeActiveScript(AudioSync& a)
@@ -266,6 +280,213 @@ protected:
     std::string bobPath;
 };
 
+TEST_F(AudioSyncWorkflowTest, RoundtableTalkSyncUsesKeptRangesAndReflowsTheEpisode)
+{
+    using namespace rt;
+    const std::string html =
+        "<html><body><p>ROUNDTABLE TALK</p><p>CHIME: Tonight!</p>"
+        "<p><span>INTRO</span></p><p>CROWN: Welcome.<br><br>NEWS<br>CROWN: News.</p>"
+        "<p>INTERVIEW</p><p>MARIAN: Hi!</p><p>GACHA FORECAST</p>"
+        "<p>MARIAN: Tomorrow.</p><p>OUTRO</p><p>CROWN: Bye.</p></body></html>";
+    const auto script = Script::fromHtml(html);
+    ASSERT_EQ(script.lines.size(), 6u);
+    EXPECT_EQ(script.lines[2].segment, "NEWS");
+    EXPECT_EQ(script.lines[2].lineNumber, 7);
+    EXPECT_FALSE(talk::eligible("Kingdom Connection", &script));
+    EXPECT_TRUE(talk::eligible("Roundtable Talk", &script));
+    CommandStack commands;
+    ShotPresetManager presets;
+    presets.scan(utf8ToPath(directory.path().toStdString()));
+    auto chime = ShotPreset::createDefault("Chime");
+    chime.setName("Chime (Intro)");
+    chime.setShow("ROUNDTABLE TALK");
+    ASSERT_TRUE(presets.save(chime));
+    AudioSync sync;
+    sync.setShotPresetManager(&presets);
+    sync.setCommandStack(&commands);
+    sync.setCurrentShow("ROUNDTABLE TALK");
+    ASSERT_TRUE(sync.loadScript(html, "memory://talk"));
+    auto& takes = AudioSyncTestAccess::editClips(sync);
+    for (const auto& line : script.lines) {
+        auto& c = takes.emplace_back();
+        c.character = line.character;
+        c.sourceFile = alicePath;
+        c.scriptLineNumber = line.lineNumber;
+        c.matchState = 2;
+        c.end = 5;
+    }
+    takes[0].deletedRegions = {{1, 2}};
+    takes[2].end = 200;
+    Timeline timeline;
+    talk::Options options;
+    options.assets = directory.filePath("UNIVERSAL ASSETS");
+    EXPECT_EQ(sync.exportToTimeline(&timeline, &options), 0);
+    EXPECT_TRUE(sync.lastExportError().contains("INTRO.wav"));
+    EXPECT_EQ(timeline.trackCount(), 0u);
+    for (auto name : {"VIDEO/CROWN AND CREW OPENING.mp4", "VIDEO/MARIAN FORECAST INTRO_H264.mp4",
+                      "AUDIO/MUSIC/INTRO.wav", "AUDIO/MUSIC/GACHA FORECAST.wav",
+                      "AUDIO/MUSIC/INTERVIEW.wav", "AUDIO/MUSIC/MARIAN FORECAST V2.wav",
+                      "AUDIO/MUSIC/CROWN OUTRO SONG.wav", "GFX/BAR CROP.png", "GFX/CREDITS.png"}) {
+        QFile file(QDir(options.assets).filePath(name));
+        ASSERT_TRUE(QDir().mkpath(QFileInfo(file).absolutePath()));
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    }
+    ASSERT_EQ(sync.exportToTimeline(&timeline, &options), 7) << sync.lastExportError().toStdString();
+    auto find = [&](std::string role) -> Clip* {
+        Clip* found = nullptr;
+        for (size_t t = 0; t < timeline.trackCount(); ++t) {
+            auto* track = timeline.track(t);
+            for (size_t i = 0; i < track->clipCount(); ++i) {
+                auto* c = track->clip(i);
+                if (c->layerId() != "rtt/" + role) continue;
+                EXPECT_EQ(found, nullptr);
+                found = c;
+            }
+        }
+        return found;
+    };
+    for (auto role : {"opening", "duck", "theme", "flash", "intro/bed/0", "news/bed/0",
+                      "news/bed/1", "news/bed/2", "interview/bed/0", "forecast/marian",
+                      "forecast/lead", "forecast/bed/0", "outro/bed/0", "credits", "bars"})
+        ASSERT_NE(find(role), nullptr) << role;
+    EXPECT_EQ(find("duck")->duration(), secondsToTicks(4));
+    EXPECT_EQ(find("opening")->timelineOut(), secondsToTicks(43));
+    EXPECT_EQ(find("intro/bed/0")->timelineIn(), secondsToTicks(43));
+    EXPECT_EQ(find("news/bed/2")->timelineOut(), secondsToTicks(248));
+    EXPECT_EQ(find("forecast/marian")->timelineIn(), secondsToTicks(253));
+    EXPECT_EQ(find("forecast/bed/0")->timelineIn(), secondsToTicks(253) + 483200);
+    EXPECT_EQ(find("credits")->timelineIn(), secondsToTicks(263) + 483200);
+    EXPECT_EQ(find("bars")->timelineOut(), timeline.duration());
+    EXPECT_NE(describe(timeline).find("Chime - idle"), std::string::npos);
+    auto transition = [&](uint64_t left, uint64_t right) -> const Transition* {
+        for (size_t i = 0; i < timeline.trackCount(); ++i) {
+            auto* t = timeline.track(i);
+            auto index = t->findTransition(left, right);
+            if (index != Track::kNoTransition) return t->transition(index);
+        }
+        return nullptr;
+    };
+    const Transition* chimeFade = nullptr;
+    for (size_t i = 0; i < timeline.trackCount(); ++i) {
+        auto* t = timeline.track(i);
+        if (t->type() != TrackType::Video) continue;
+        for (size_t j = 0; j < t->clipCount(); ++j)
+            if (t->clip(j)->syncLine() == script.lines.front().lineNumber)
+                chimeFade = transition(t->clip(j)->id(), 0);
+    }
+    ASSERT_NE(chimeFade, nullptr);
+    EXPECT_EQ(chimeFade->duration, 24000);
+    EXPECT_EQ(chimeFade->editPointTick, secondsToTicks(4));
+    const auto* rise = transition(find("duck")->id(), find("theme")->id());
+    ASSERT_NE(rise, nullptr);
+    EXPECT_EQ(rise->duration, 24000);
+    EXPECT_EQ(rise->editPointTick, chimeFade->editPointTick);
+    ASSERT_TRUE(commands.undo());
+    EXPECT_EQ(timeline.duration(), 0);
+    ASSERT_TRUE(commands.redo());
+    const auto forecastId = find("forecast/marian")->id();
+    auto* music = static_cast<AudioClip*>(find("news/bed/0"));
+    music->volume().setDefaultValue(.25f);
+    AudioSyncTestAccess::editClips(sync)[2].end = 12;
+    ASSERT_EQ(sync.exportToTimeline(&timeline), 7) << sync.lastExportError().toStdString();
+    EXPECT_EQ(find("news/bed/1"), nullptr);
+    EXPECT_FLOAT_EQ(static_cast<AudioClip*>(find("news/bed/0"))->volume().defaultValue(), .25f);
+    EXPECT_EQ(static_cast<AudioClip*>(find("news/bed/0"))->fadeOutDuration(), kTicksPerSecond / 2);
+    EXPECT_EQ(find("forecast/marian")->id(), forecastId);
+    EXPECT_EQ(find("forecast/marian")->timelineIn(), secondsToTicks(65));
+    // Stretch a short forecast across two complete phrases, then end
+    // partway through the next short cut. Check the actual source edits.
+    auto& longer = AudioSyncTestAccess::editClips(sync);
+    longer[1].end = 150;
+    longer[3].end = 170;
+    longer[4].end = 125;
+    ASSERT_EQ(sync.exportToTimeline(&timeline), 7) << sync.lastExportError().toStdString();
+    const auto* handoff = transition(find("forecast/lead")->id(), find("forecast/bed/0")->id());
+    ASSERT_NE(handoff, nullptr);
+    EXPECT_EQ(handoff->duration, 24000);
+    EXPECT_EQ(handoff->editPointTick, find("forecast/lead")->timelineOut());
+    int64_t at = handoff->editPointTick;
+    const std::vector<std::pair<int64_t, int64_t>> edits = {
+        {573144, 224000}, {2258434, 494400}, {2181674, 572800},
+        {2181674, 571200}, {2181674, 571200}, {2181674, 571200},
+        {2258434, 494400}, {2181674, 571200}, {2181674, 571200},
+        {2181674, 571200}, {2181674, 571200}, {2258434, 216000}
+    };
+    for (size_t i = 0; i < edits.size(); ++i) {
+        auto* part = dynamic_cast<AudioClip*>(find("forecast/bed/" + std::to_string(i)));
+        ASSERT_NE(part, nullptr) << i;
+        EXPECT_EQ(part->timelineIn(), at);
+        EXPECT_EQ(part->sourceIn(), edits[i].first);
+        EXPECT_EQ(part->duration(), edits[i].second);
+        EXPECT_EQ(part->fadeInDuration(), 0);
+        EXPECT_EQ(part->fadeOutDuration(), i + 1 == edits.size() ? 24000 : 0);
+        at = part->timelineOut();
+    }
+    EXPECT_EQ(at, find("outro/bed/0")->timelineIn());
+    for (auto section : {"intro", "interview"}) {
+        auto* repeat = find(std::string(section) + "/bed/1");
+        ASSERT_NE(repeat, nullptr);
+        const bool intro = std::string(section) == "intro";
+        EXPECT_EQ(repeat->sourceIn(), intro ? 904548 : 0);
+        EXPECT_EQ(repeat->sourceIn() + repeat->duration(), intro ? 3595200 : 3665600);
+    }
+    for (size_t t = 0; t < timeline.trackCount(); ++t)
+        if (timeline.track(t)->name() == "RTT Music") timeline.track(t)->setLocked(true);
+    const auto before = describe(timeline);
+    EXPECT_EQ(sync.exportToTimeline(&timeline), 0);
+    EXPECT_TRUE(sync.lastExportError().contains("Unlock"));
+    EXPECT_EQ(before, describe(timeline));
+}
+
+TEST_F(AudioSyncWorkflowTest, RoundtableTalkSavedEpisode)
+{
+    using namespace rt;
+    const auto path = qEnvironmentVariable("ROUNDTABLE_TALK_EPISODE");
+    if (path.isEmpty()) GTEST_SKIP() << "Set ROUNDTABLE_TALK_EPISODE to a finished episode";
+    auto project = ProjectSerializer{}.load(QFileInfo(path).filesystemFilePath());
+    ASSERT_TRUE(project);
+    auto sessions = AudioSync::decodeBlob(project->audioSyncBlob());
+    ASSERT_TRUE(sessions);
+    ShotPresetManager presets;
+    presets.scan(std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "assets/presets/shots");
+    AudioSync sync;
+    sync.setCurrentShow("ROUNDTABLE TALK");
+    sync.setShotPresetManager(&presets);
+    sync.audioSessions()->install(std::move(*sessions));
+    Timeline timeline;
+    ASSERT_GT(sync.exportToTimeline(&timeline), 0) << sync.lastExportError().toStdString();
+    std::set<std::string> roles;
+    for (size_t i = 0; i < timeline.trackCount(); ++i) {
+        auto* track = timeline.track(i);
+        for (size_t j = 0; j < track->clipCount(); ++j) {
+            auto* c = track->clip(j);
+            if (!talk::generated(*c)) continue;
+            EXPECT_TRUE(roles.insert(c->layerId()).second);
+            std::printf("%s at %.3fs for %.3fs\n", c->layerId().c_str(),
+                        ticksToSeconds(c->timelineIn()), ticksToSeconds(c->duration()));
+        }
+    }
+    for (auto role : {"opening", "intro/bed/0", "news/bed/0", "interview/bed/0",
+                      "forecast/marian", "forecast/bed/0", "outro/bed/0", "credits"})
+        EXPECT_TRUE(roles.contains(std::string("rtt/") + role)) << role;
+
+    for (auto selection : {talk::Forecast::OnlyOne, talk::Forecast::Maria, talk::Forecast::None}) {
+        Timeline alternate;
+        talk::Options options;
+        options.forecast = selection;
+        options.bars = options.credits = false;
+        ASSERT_GT(sync.exportToTimeline(&alternate, &options), 0) << sync.lastExportError().toStdString();
+        const auto firstPass = describe(alternate);
+        ASSERT_GT(sync.exportToTimeline(&alternate), 0) << sync.lastExportError().toStdString();
+        EXPECT_EQ(firstPass, describe(alternate));
+        EXPECT_EQ(firstPass.find("BAR CROP"), std::string::npos);
+        EXPECT_EQ(firstPass.find("CREDITS"), std::string::npos);
+        EXPECT_EQ(firstPass.find("MARIAN FORECAST INTRO"), std::string::npos);
+        EXPECT_EQ(firstPass.find("dr maria forecast") != std::string::npos, selection == talk::Forecast::Maria);
+        EXPECT_EQ(firstPass.find("ONLYONE FORECAST") != std::string::npos, selection == talk::Forecast::OnlyOne);
+    }
+}
+
 TEST_F(AudioSyncWorkflowTest, TranscriptionsBecomeClipsPerFileSegment)
 {
     rt::AudioSync audioSync;
@@ -308,6 +529,109 @@ TEST_F(AudioSyncWorkflowTest, AutoSyncWithoutWordTimesUsesTheHeuristicPath)
         "3 BOB.wav Bob line=2 state=1 300-2690\n"
         "4 BOB.wav Bob line=4 state=1 3400-5790\n"
         "5 BOB.wav Bob line=6 state=1 6300-8600\n");
+}
+
+TEST_F(AudioSyncWorkflowTest, CharacterColumnFiltersLinesWithoutOpeningTheDrawer)
+{
+    rt::AudioSync sync;
+    ASSERT_TRUE(sync.loadScript(kScript, "memory://morning-show"));
+    sync.resize(1500, 850);
+    sync.show();
+    QApplication::processEvents();
+
+    auto* filter = sync.findChild<QListWidget*>("ScriptCharacterFilter");
+    auto* lines = sync.scriptListWidget();
+    ASSERT_TRUE(filter && filter->isVisible());
+    EXPECT_LT(filter->mapTo(&sync, filter->rect().topRight()).x(),
+              lines->mapTo(&sync, QPoint()).x());
+    EXPECT_LE(filter->width(), 160);
+    EXPECT_GT(filter->height(), filter->width());
+    ASSERT_EQ(lines->count(), 6);
+
+    ASSERT_TRUE(AudioSyncTestAccess::filterCharacter(sync, "BOB"));
+    ASSERT_EQ(lines->count(), 3);
+    for (int i = 0; i < lines->count(); ++i)
+        EXPECT_EQ(lines->item(i)->data(Qt::UserRole).toInt(), 2 * (i + 1));
+    EXPECT_EQ(sync.audioSidePanelMode(), -1);
+    ASSERT_TRUE(AudioSyncTestAccess::filterCharacter(sync, "ALL"));
+    EXPECT_EQ(lines->count(), 6);
+}
+
+TEST_F(AudioSyncWorkflowTest, ClickingFilteredDialogueHighlightsAndTrimsTheDisplayedTake)
+{
+    rt::AudioSync sync;
+    prepare(sync, true);
+    ASSERT_TRUE(AudioSyncTestAccess::filterCharacter(sync, "BOB"));
+    sync.runAutoSync();
+    sync.resize(1500, 500);
+    sync.show();
+    QApplication::processEvents();
+
+    auto* list = sync.scriptListWidget();
+    auto* area = AudioSyncTestAccess::matchArea(sync);
+    auto* bar = area->verticalScrollBar();
+    auto dialogue = [list](int row) -> QLabel* {
+        auto* card = list->itemWidget(list->item(row));
+        if (card) {
+            for (auto* label : card->findChildren<QLabel*>())
+                if (label->property("scriptTextCopyEnabled").toBool()) return label;
+        }
+        return nullptr;
+    };
+    ASSERT_EQ(list->count(), 3);
+    auto* text = dialogue(2);
+    ASSERT_NE(text, nullptr);
+    QTest::mouseMove(text);
+    EXPECT_EQ(text->cursor().shape(), Qt::ArrowCursor);
+    QTest::mouseClick(text, Qt::LeftButton);
+    ASSERT_EQ(list->currentRow(), 2);
+    EXPECT_TRUE(list->hasFocus());
+    auto* overlay = area->findChild<QFrame*>("cardHighlightOverlay");
+    ASSERT_TRUE(overlay && overlay->isVisible());
+    EXPECT_TRUE(overlay->testAttribute(Qt::WA_TransparentForMouseEvents));
+    auto* editor = overlay->parentWidget();
+    EXPECT_EQ(editor->objectName(), "scriptCard_6");
+    EXPECT_EQ(editor->findChild<QLabel*>("activeMatchLabel"), nullptr);
+    auto* wave = editor->findChild<rt::MiniWaveformWidget*>();
+    ASSERT_NE(wave, nullptr);
+    ASSERT_TRUE(waitFor([&] { return bar->value() > 0 && !wave->visibleRegion().isEmpty(); }));
+    if (const auto path = qEnvironmentVariable("ROUNDTABLE_MATCH_CAPTURE"); !path.isEmpty()) {
+        const auto top = list->mapTo(&sync, QPoint());
+        const auto bottom = area->mapTo(&sync, area->rect().bottomRight());
+        EXPECT_TRUE(sync.grab(QRect(top, bottom)).save(path));
+    }
+    ASSERT_EQ(AudioSyncTestAccess::selectedClip(sync), 5);
+    wave->setPlayhead(6.8);
+    QTest::keyClick(list, Qt::Key_I);
+    EXPECT_DOUBLE_EQ(AudioSyncTestAccess::clips(sync)[5].start, 6.8);
+    EXPECT_EQ(list->currentRow(), 2);
+    wave->setPlayhead(8.1);
+    QTest::keyClick(list, Qt::Key_O);
+    EXPECT_DOUBLE_EQ(AudioSyncTestAccess::clips(sync)[5].end, 8.1);
+    EXPECT_EQ(list->currentRow(), 2);
+    EXPECT_TRUE(overlay->isVisible());
+    EXPECT_EQ(overlay->parentWidget(), editor);
+
+    // The first row may already be current after scrolling. Clicking it must
+    // still move the highlight and switch the shortcut target.
+    bar->setValue(0);
+    ASSERT_NE(dialogue(0), nullptr);
+    QTest::mouseClick(dialogue(0), Qt::LeftButton);
+    EXPECT_EQ(overlay->parentWidget()->objectName(), "scriptCard_2");
+    EXPECT_TRUE(overlay->isVisible());
+    EXPECT_EQ(AudioSyncTestAccess::selectedClip(sync), 3);
+    auto* number = list->itemWidget(list->item(1))->findChild<QLabel*>("scriptRowNumber");
+    ASSERT_NE(number, nullptr);
+    QTest::mouseClick(number, Qt::LeftButton);
+    EXPECT_EQ(overlay->parentWidget()->objectName(), "scriptCard_4");
+    EXPECT_EQ(AudioSyncTestAccess::selectedClip(sync), 4);
+    ASSERT_TRUE(AudioSyncTestAccess::filterCharacter(sync, "UNMATCHED"));
+    ASSERT_NE(dialogue(0), nullptr);
+    QTest::mouseClick(dialogue(0), Qt::LeftButton);
+    EXPECT_EQ(overlay->parentWidget()->objectName(), "scriptCard_1");
+    EXPECT_EQ(AudioSyncTestAccess::selectedClip(sync), -1);
+    EXPECT_TRUE(overlay->isVisible());
+    EXPECT_EQ(overlay->parentWidget()->findChild<QLabel*>("activeMatchLabel"), nullptr);
 }
 
 TEST_F(AudioSyncWorkflowTest, ScopedSyncLeavesTheOtherCharacterAlone)
@@ -380,6 +704,56 @@ TEST_F(AudioSyncWorkflowTest, CloseGapsSplitMergeAndRemoveAFile)
         "3 BOB.wav Bob line=-1 state=0 240-2530\n"
         "4 BOB.wav Bob line=-1 state=0 3340-5630\n"
         "5 BOB.wav Bob line=-1 state=0 6240-8440\n");
+}
+
+TEST_F(AudioSyncWorkflowTest, RecordingsMenuRemovesOnlyTheSelectedFiles)
+{
+    rt::AudioSync sync;
+    prepare(sync, false);
+    ASSERT_TRUE(sync.importAudio(makeTone(directory.path(), "EXTRA.wav", 1).toStdString()));
+    ASSERT_TRUE(waitFor([&] { return !sync.audioSamplesPending(); }));
+    auto* list = AudioSyncTestAccess::recordings(sync);
+    ASSERT_EQ(list->count(), 3);
+    list->resize(480, 640);
+    list->doItemsLayout();
+    list->clearSelection();
+    list->item(0)->setSelected(true);
+    list->item(2)->setSelected(true);
+
+    auto removeFromMenu = [list](int row, QString label) {
+        const auto pos = list->visualItemRect(list->item(row)).center();
+        ASSERT_EQ(list->itemAt(pos), list->item(row));
+        QTimer::singleShot(0, list, [list, label] {
+            auto* menu = list->findChild<QMenu*>(QString{}, Qt::FindDirectChildrenOnly);
+            ASSERT_NE(menu, nullptr);
+            for (auto* action : menu->actions()) {
+                if (!action->text().contains("Remove")) continue;
+                EXPECT_TRUE(action->text().endsWith(label));
+                menu->setActiveAction(action);
+                QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                QApplication::sendEvent(menu, &enter);
+                return;
+            }
+            menu->close();
+            FAIL() << "Missing Remove action";
+        });
+        QContextMenuEvent event(QContextMenuEvent::Mouse, pos, list->mapToGlobal(pos));
+        QApplication::sendEvent(list, &event);
+    };
+    removeFromMenu(0, "Remove 2 Files");
+    ASSERT_EQ(sync.audioPaths().size(), 1u);
+    EXPECT_EQ(sync.audioPaths().front(), bobPath);
+    ASSERT_EQ(AudioSyncTestAccess::transcriptions(sync).size(), 1u);
+    EXPECT_FALSE(AudioSyncTestAccess::transcriptions(sync).front().segments.empty());
+    ASSERT_EQ(AudioSyncTestAccess::clips(sync).size(), 3u);
+    for (const auto& clip : AudioSyncTestAccess::clips(sync))
+        EXPECT_EQ(clip.sourceFile, bobPath);
+
+    ASSERT_EQ(list->count(), 1);
+    list->item(0)->setSelected(true);
+    removeFromMenu(0, "Remove File");
+    EXPECT_TRUE(sync.audioPaths().empty());
+    EXPECT_TRUE(AudioSyncTestAccess::clips(sync).empty());
 }
 
 TEST_F(AudioSyncWorkflowTest, ExportPlacesConfirmedClipsAndReexportMovesOnlyTheChange)

@@ -12,7 +12,6 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFrame>
-#include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
@@ -52,7 +51,7 @@ public:
             f.setWeight(QFont::Bold);
             painter->setFont(f);
             painter->setPen(rt::Theme::colors().textBright);
-            QRect textRect = option.rect.adjusted(14, 0, -14, 0);
+            QRect textRect = option.rect.adjusted(8, 0, -4, 0);
             painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
                               index.data(Qt::DisplayRole).toString());
             painter->restore();
@@ -78,32 +77,19 @@ void AudioSync::setupUi()
     const auto surf0 = Theme::hex(c.surface0);
     const auto surf1 = Theme::hex(c.surface1);
     const auto surf2 = Theme::hex(c.surface2);
-    const auto surf3 = Theme::hex(c.surface3);
     const auto brd   = Theme::hex(c.border);
-    const auto brdL  = Theme::hex(c.borderLight);
     const auto txt1  = Theme::hex(c.textPrimary);
     const auto txt2  = Theme::hex(c.textSecondary);
     const auto txt3  = Theme::hex(c.textTertiary);
     const auto txtD  = Theme::hex(c.textDisabled);
-    const auto acc   = Theme::hex(c.accent);
-    const auto accH  = Theme::hex(c.accentHover);
     const auto accS  = Theme::hex(c.accentSubtle);
-    const auto accDm = Theme::hex(c.accentDim);
     const auto inp   = Theme::hex(c.inputBg);
     const auto inpB  = Theme::hex(c.inputBorder);
-    const auto sucBg = Theme::hex(c.successBtnBg);
-    const auto sucBH = Theme::hex(c.successBtnHover);
     const auto sucTx = Theme::hex(c.success);
-    const auto danBg = Theme::hex(c.dangerBg);
-    const auto danBH = Theme::hex(c.dangerBgHover);
-    const auto danTx = Theme::hex(c.dangerText);
     const auto errC  = Theme::hex(c.error);
     const auto errBg = Theme::hex(c.errorBg);
-    const auto warnC = Theme::hex(c.warning);
-    const auto ctrlBd = Theme::hex(c.controlBorder);
     const auto scrTr = Theme::hex(c.scrollbarTrack);
     const auto scrTh = Theme::hex(c.scrollbarThumb);
-    const auto rad   = QString::number(m.radiusSm);
     const auto radM  = QString::number(m.radiusMd);
 
     // ═════════════════════════════════════════════════════════════════════
@@ -196,12 +182,6 @@ void AudioSync::setupUi()
     m_transcribeRailBtn = makeRailBtn("\u26A1", "TRANSCRIBE", "Transcribe audio", true);
     connect(m_transcribeRailBtn, &QPushButton::clicked,
             this, [this]() { toggleAudioSidePanel(2); });
-
-    addRailDivider();
-
-    m_matchRailBtn = makeRailBtn("\U0001F517", "MATCH", "Character filter & matching", true);
-    connect(m_matchRailBtn, &QPushButton::clicked,
-            this, [this]() { toggleAudioSidePanel(3); });
 
     addRailDivider();
 
@@ -338,6 +318,7 @@ void AudioSync::setupUi()
     importPageLayout->addLayout(filesHeaderRow);
 
     m_audioFileList = new QListWidget;
+    m_audioFileList->setObjectName("ImportedRecordings");
     m_audioFileList->setTextElideMode(Qt::ElideNone);
     m_audioFileList->setWordWrap(true);
     m_audioFileList->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -369,17 +350,7 @@ void AudioSync::setupUi()
         .arg(t.sizeSmall)
         .arg(Theme::rgb(c.surface3)));
     connect(m_removeAudioBtn, &QPushButton::clicked, this, [this]() {
-        if (!m_audioFileList) return;
-        auto selected = m_audioFileList->selectedItems();
-        if (selected.isEmpty()) return;
-
-        // Remove the whole selection atomically so indices and dependent views
-        // are updated once from the same final state.
-        std::vector<int> rows;
-        rows.reserve(static_cast<size_t>(selected.size()));
-        for (auto* item : selected)
-            rows.push_back(m_audioFileList->row(item));
-        removeFilesFromSync(std::move(rows));
+        removeFilesFromSync(selectedAudioFileRows());
     });
     importPageLayout->addWidget(m_removeAudioBtn);
 
@@ -642,80 +613,7 @@ void AudioSync::setupUi()
 
     m_audioSidePanelStack->addWidget(m_transcribePage);   // index 2
 
-    // --- MATCH page (index 3) — character filter list ────────────────────
-    m_matchPage = new QWidget;
-    auto* matchPageLayout = new QVBoxLayout(m_matchPage);
-    matchPageLayout->setContentsMargins(m.spacingMd, m.spacingLg,
-                                         m.spacingMd, m.spacingLg);
-    matchPageLayout->setSpacing(m.spacingMd);
-
-    // Title row
-    auto* matchTitleRow = new QHBoxLayout;
-    auto* matchTitle = new QLabel("Characters");
-    matchTitle->setStyleSheet(QStringLiteral(
-        "font-size: %1px; font-weight: %2; color: %3;")
-        .arg(t.sizeBody)
-        .arg(t.weightBold)
-        .arg(Theme::rgb(c.textPrimary)));
-    matchTitleRow->addWidget(matchTitle, 1);
-
-    auto* matchCloseBtn = new QPushButton("\u2715");
-    matchCloseBtn->setFixedSize(28, 28);
-    matchCloseBtn->setCursor(Qt::PointingHandCursor);
-    matchCloseBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: transparent; border: none;"
-        "  border-radius: %1px; font-size: 18px; color: %2; }"
-        "QPushButton:hover { background: %3; color: %4; }")
-        .arg(m.radiusMd)
-        .arg(Theme::rgb(c.textTertiary))
-        .arg(Theme::rgb(c.surface3))
-        .arg(Theme::rgb(c.textPrimary)));
-    connect(matchCloseBtn, &QPushButton::clicked,
-            this, &AudioSync::hideAudioSidePanel);
-    matchTitleRow->addWidget(matchCloseBtn);
-    matchPageLayout->addLayout(matchTitleRow);
-
-    // Character filter list
-    m_charFilterList = new QListWidget;
-    m_charFilterList->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_charFilterList->addItem("ALL");
-    m_charFilterList->setCurrentRow(0);
-    m_charFilterList->setStyleSheet(QStringLiteral(
-        "QListWidget {"
-        "  background: %1; border: 1px solid %2;"
-        "  border-radius: %3px; font-size: %4px; font-weight: 600; outline: none;"
-        "}"
-        "QListWidget::item {"
-        "  padding: 10px 14px; border-bottom: 1px solid %5;"
-        "  color: %6;"
-        "}"
-        "QListWidget::item:last { border-bottom: none; }"
-        "QListWidget::item:selected {"
-        "  background: %7; color: %8;"
-        "  font-weight: 700;"
-        "}"
-        "QListWidget::item:hover:!selected {"
-        "  background: %9;"
-        "}")
-        .arg(Theme::rgb(c.inputBg))
-        .arg(Theme::rgb(c.inputBorder))
-        .arg(m.radiusMd)
-        .arg(t.sizeBody)
-        .arg(Theme::rgb(c.borderLight))
-        .arg(Theme::rgb(c.textPrimary))
-        .arg(Theme::rgb(c.accentDim))
-        .arg(Theme::rgb(c.accent))
-        .arg(Theme::rgb(c.surface3)));
-    // Use a delegate to paint UNMATCHED items with red bg + white text
-    m_charFilterList->setItemDelegate(new class UnmatchedDelegate(m_charFilterList));
-    connect(m_charFilterList, &QListWidget::currentRowChanged, this, [this](int) {
-        populateCards();
-    });
-    matchPageLayout->addWidget(m_charFilterList, 1);
-
-    m_audioSidePanelStack->addWidget(m_matchPage);   // index 3
-
-    // --- SETTINGS page (index 4) -----------------------------------------
+    // --- SETTINGS page --------------------------------------------------
     m_audioSettingsPage = new QWidget;
     auto* settingsPageLayout = new QVBoxLayout(m_audioSettingsPage);
     settingsPageLayout->setContentsMargins(m.spacingXxl, m.spacingXxl,
@@ -764,7 +662,7 @@ void AudioSync::setupUi()
     settingsPageLayout->addWidget(m_retakesCheck);
 
     settingsPageLayout->addStretch();
-    m_audioSidePanelStack->addWidget(m_audioSettingsPage);   // index 4
+    m_audioSidePanelStack->addWidget(m_audioSettingsPage);
 
     rootLayout->addWidget(m_audioSidePanel);
 
@@ -802,20 +700,56 @@ void AudioSync::setupUi()
     statusLayout->addWidget(m_syncStatus);
 
     contentLayout->addWidget(statusBar);
+    contentLayout->addWidget(createLooksBar());
 
-    // ── MAIN SPLIT PANE  (Left: tabs+list | Right: card scroll) ─────────
+    // ── Characters | script lines | waveform cards ──────────────────────
     m_splitter = new QSplitter(Qt::Horizontal);
     Theme::styleThinSplitter(m_splitter, 3, QColor(brd), Theme::colors().accent,
         QString("QSplitter { background: %1; }").arg(surf0));
 
-    // ── LEFT PANE ───────────────────────────────────────────────────────
+    auto* characters = new QWidget;
+    characters->setObjectName("ScriptCharacterColumn");
+    characters->setMinimumWidth(124);
+    characters->setMaximumWidth(210);
+    auto* characterLayout = new QVBoxLayout(characters);
+    characterLayout->setContentsMargins(0, 0, 0, 0);
+    characterLayout->setSpacing(0);
+    auto* heading = new QLabel(tr("CHARACTERS"));
+    heading->setStyleSheet(QStringLiteral(
+        "background: %1; color: %2; font-size: 11px; font-weight: 700;"
+        "letter-spacing: 1px; padding: 9px 8px; border-bottom: 1px solid %3;")
+        .arg(surf1, txt2, brd));
+    characterLayout->addWidget(heading);
+
+    m_charFilterList = new QListWidget;
+    m_charFilterList->setObjectName("ScriptCharacterFilter");
+    m_charFilterList->setAccessibleName(tr("Filter lines by character"));
+    heading->setBuddy(m_charFilterList);
+    m_charFilterList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_charFilterList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_charFilterList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    m_charFilterList->setTextElideMode(Qt::ElideRight);
+    m_charFilterList->setStyleSheet(QStringLiteral(
+        "QListWidget { background: %1; color: %2; border: none; outline: none;"
+        " font-size: 12px; font-weight: 600; }"
+        "QListWidget::item { padding: 7px 8px; border-bottom: 1px solid %3; }"
+        "QListWidget::item:hover:!selected { background: %4; }"
+        "QListWidget::item:selected { background: %5; color: %6; }")
+        .arg(surf1, txt2, brd, surf2, Theme::hex(c.accentDim), txt1));
+    m_charFilterList->setItemDelegate(new UnmatchedDelegate(m_charFilterList));
+    m_charFilterList->addItem("ALL");
+    m_charFilterList->setCurrentRow(0);
+    connect(m_charFilterList, &QListWidget::currentRowChanged, this, &AudioSync::populateCards);
+    characterLayout->addWidget(m_charFilterList, 1);
+    m_splitter->addWidget(characters);
+    m_splitter->setCollapsible(0, false);
+
+    // ── Script lines ────────────────────────────────────────────────────
     auto* leftPane = new QWidget;
     leftPane->setStyleSheet(QString("QWidget { background: %1; }").arg(surf1));
     auto* leftLayout = new QVBoxLayout(leftPane);
     leftLayout->setContentsMargins(0, 0, 0, 0);
     leftLayout->setSpacing(0);
-
-    // Character tabs removed — filter now in MATCH side panel (m_charFilterList)
 
     // Script line list
     m_leftScriptList = new QListWidget;
@@ -829,32 +763,11 @@ void AudioSync::setupUi()
         "QListWidget::item:selected { background: transparent; }"
         "QListWidget::item:hover { background: transparent; }");
     connect(m_leftScriptList, &QListWidget::currentRowChanged, this, [this](int row) {
-        // Restore previous left card style
-        if (m_selectedLeftCard) {
-            m_selectedLeftCard->setGraphicsEffect(nullptr);
-            m_selectedLeftCard = nullptr;
-        }
-        if (row >= 0 && row < static_cast<int>(m_cardScriptLineNums.size())) {
+        if (row >= 0 && row < static_cast<int>(m_cardScriptLineNums.size()))
             scrollToCard(m_cardScriptLineNums[static_cast<size_t>(row)]);
-            // Select the corresponding clip for spacebar playback
-            auto idx = static_cast<size_t>(row);
-            if (idx < m_cardClipIndices.size() && m_cardClipIndices[idx] >= 0)
-                m_selectedClipIdx = m_cardClipIndices[idx];
-            // Highlight the left card
-            auto* item = m_leftScriptList->item(row);
-            auto* w = m_leftScriptList->itemWidget(item);
-            auto* frame = qobject_cast<QFrame*>(w);
-            if (frame) {
-                m_selectedLeftCard = frame;
-                auto* glow = new QGraphicsDropShadowEffect(frame);
-                glow->setBlurRadius(14);
-                glow->setColor(Theme::colors().accent);
-                glow->setOffset(0, 0);
-                frame->setGraphicsEffect(glow);
-            }
-        }
     });
     m_leftScriptList->installEventFilter(this);
+    m_leftScriptList->viewport()->installEventFilter(this);
     leftLayout->addWidget(m_leftScriptList, 1);
 
     // Orphan clips section
@@ -902,7 +815,9 @@ void AudioSync::setupUi()
             this, [this]() { syncLeftListFromScroll(); });
 
     m_splitter->addWidget(m_rightScrollArea);
-    m_splitter->setSizes({420, 480});
+    m_splitter->setStretchFactor(1, 1);
+    m_splitter->setStretchFactor(2, 1);
+    m_splitter->setSizes({148, 420, 480});
 
     contentLayout->addWidget(m_splitter, 1);
 
@@ -1067,11 +982,13 @@ void AudioSync::setupUi()
         tr("Repeat the last export with no prompts \u2014 same show and sequence.\n"
            "Updates changed clips in place and preserves your timeline edits\n"
            "(shot swaps, effects, captions, music tracks)."));
+    m_reExportActionBtn->setProperty("ownToolTip", m_reExportActionBtn->toolTip());
     connect(m_reExportActionBtn, &QPushButton::clicked, this, &AudioSync::onReExportClicked);
     actionBarLayout->addWidget(m_reExportActionBtn);
 
     m_exportActionBtn = makeActionBtn(
-        "\U0001F4E4  Export \u2192", c.successBtnBg, c.successBtnHover, c.textPrimary);
+        tr("Sync to Timeline"), c.successBtnBg, c.successBtnHover, c.textPrimary);
+    m_exportActionBtn->setObjectName("syncToTimeline");
     connect(m_exportActionBtn, &QPushButton::clicked, this, &AudioSync::onExportClicked);
     actionBarLayout->addWidget(m_exportActionBtn);
 

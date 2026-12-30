@@ -10,7 +10,7 @@
 #include "WorkspaceTheme.h"
 
 #include "timeline/Clip.h"
-#include "timeline/ClipVisibleRange.h"
+#include "panels/effects/KeyframeEditTime.h"
 #include "timeline/KeyframeTrack.h"
 #include "command/CommandStack.h"
 #include "edit/EditSession.h"
@@ -777,9 +777,9 @@ void KeyframeTimeline::mousePressEvent(QMouseEvent* event)
                     // Click on unselected keyframe → select this + siblings
                     m_selectedKeys.clear();
                     m_selectedMaskKeys.clear();
-                    for (const auto& s : siblings) m_selectedKeys.insert(s);
                 }
-                // else: already selected, keep multi-selection for group drag
+                // A context click may have selected just one component.
+                for (const auto& s : siblings) m_selectedKeys.insert(s);
             }
 
             // Start dragging the selection
@@ -830,10 +830,7 @@ void KeyframeTimeline::beginSelectionDrag(int64_t anchorTick)
         for (size_t i = 0; i < sk.track->keyframeCount(); ++i) {
             const auto& kf = sk.track->keyframe(i);
             if (kf.time == sk.time) {
-                m_dragEntries.push_back({sk.track, kf.time, kf.time,
-                                         kf.value, kf.interp,
-                                         kf.bezierInX, kf.bezierInY,
-                                         kf.bezierOutX, kf.bezierOutY});
+                m_dragEntries.push_back({sk.track, kf, kf.time});
                 break;
             }
         }
@@ -942,14 +939,14 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
         // multi-select drag keeps its relative spacing.
         const bool snapEnabled = !(event->modifiers() & Qt::ShiftModifier);
         if (snapEnabled) {
-            // Build a set of dragged (track, origTime) so we don't snap to
-            // ourselves or to siblings within the drag group.
+            // The live tracks contain the previous move's positions.
+            // Exclude those so a slow drag can't snap to itself.
             std::set<std::pair<KeyframeTrack<float>*, int64_t>> dragged;
             for (const auto& e : m_dragEntries)
-                dragged.insert({e.track, e.origTime});
+                dragged.insert({e.track, e.currentTime});
             std::set<SelMaskKey> draggedMasks;
             for (const auto& e : m_maskDragEntries)
-                draggedMasks.insert({e.id, e.origTime});
+                draggedMasks.insert({e.id, e.currentTime});
 
             // Candidate snap targets: every non-dragged keyframe on any
             // visible row, plus the playhead.
@@ -992,12 +989,12 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
             int64_t bestDelta   = delta;
             int64_t bestDist    = snapRadiusTicks + 1;  // sentinel
             for (const auto& e : m_dragEntries) {
-                int64_t projected = e.origTime + delta;
+                int64_t projected = e.original.time + delta;
                 for (int64_t tgt : targets) {
                     int64_t d = std::abs(projected - tgt);
                     if (d <= snapRadiusTicks && d < bestDist) {
                         bestDist  = d;
-                        bestDelta = tgt - e.origTime;
+                        bestDelta = tgt - e.original.time;
                     }
                 }
             }
@@ -1020,8 +1017,8 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
         int64_t earliest = std::numeric_limits<int64_t>::max();
         int64_t latest = std::numeric_limits<int64_t>::min();
         for (const auto& entry : m_dragEntries) {
-            earliest = std::min(earliest, entry.origTime);
-            latest = std::max(latest, entry.origTime);
+            earliest = std::min(earliest, entry.original.time);
+            latest = std::max(latest, entry.original.time);
         }
         for (const auto& entry : m_maskDragEntries) {
             earliest = std::min(earliest, entry.origTime);
@@ -1030,6 +1027,13 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
         if (earliest != std::numeric_limits<int64_t>::max()) {
             delta = std::clamp(delta, minTime - earliest,
                                std::max(minTime - earliest, maxTime - latest));
+            // Keep group spacing and let existing out-point keys move left
+            // without shifting them on a click or a zero-distance drag.
+            if (m_clip && delta > 0) {
+                const auto end = keyframeEditTick(*m_clip, m_timeline,
+                                                   {minTime, maxTime}, maxTime);
+                delta = std::min(delta, std::max<int64_t>(0, end - latest));
+            }
         }
 
         // Restore each affected track from its drag-start snapshot. This
@@ -1047,10 +1051,10 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
                 mask->pathKeys = snap;
         }
         // Remove dragged originals before reinserting the live positions.
-        // Exact destination collisions merge through addKeyframe(), so the
+        // Exact destination collisions merge through restoreKeyframe(), so the
         // timeline never creates a nearly-overlapping one-tick copy.
         for (const auto& entry : m_dragEntries) {
-            entry.track->removeKeyframeAtTime(entry.origTime);
+            entry.track->removeKeyframeAtTime(entry.original.time);
         }
         for (const auto& entry : m_maskDragEntries) {
             if (OpacityMask* mask = resolveMaskPath(entry.id))
@@ -1062,21 +1066,11 @@ void KeyframeTimeline::mouseMoveEvent(QMouseEvent* event)
         m_selectedKeys.clear();
         m_selectedMaskKeys.clear();
         for (auto& entry : m_dragEntries) {
-            const int64_t newTime = entry.origTime + delta;
-            entry.track->addKeyframe(newTime, entry.value, entry.interp);
-            // Restore bezier handles
-            for (size_t i = 0; i < entry.track->keyframeCount(); ++i) {
-                if (entry.track->keyframe(i).time == newTime) {
-                    auto& kf = entry.track->keyframe(i);
-                    kf.bezierInX = entry.biX;
-                    kf.bezierInY = entry.biY;
-                    kf.bezierOutX = entry.boX;
-                    kf.bezierOutY = entry.boY;
-                    break;
-                }
-            }
-            entry.currentTime = newTime;
-            m_selectedKeys.insert({entry.track, newTime});
+            auto moved = entry.original;
+            moved.time += delta;
+            entry.track->restoreKeyframe(moved);
+            entry.currentTime = moved.time;
+            m_selectedKeys.insert({entry.track, moved.time});
         }
         for (auto& entry : m_maskDragEntries) {
             OpacityMask* mask = resolveMaskPath(entry.id);
@@ -1148,7 +1142,7 @@ void KeyframeTimeline::mouseReleaseEvent(QMouseEvent* event)
         // Check if any keyframe actually moved
         bool moved = false;
         for (const auto& entry : m_dragEntries) {
-            if (entry.currentTime != entry.origTime) { moved = true; break; }
+            if (entry.currentTime != entry.original.time) { moved = true; break; }
         }
         if (!moved) {
             for (const auto& entry : m_maskDragEntries) {
@@ -1477,7 +1471,7 @@ void KeyframeTimeline::pasteKeyframes()
         validMaskPaths.insert({lane.effectId, lane.maskId});
 
     const int64_t pasteTime = m_clip
-        ? (m_playheadTick - m_clip->timelineIn())
+        ? keyframeEditTick(*m_clip, m_timeline, clipRange(), m_playheadTick - m_clip->timelineIn())
         : m_playheadTick;
 
     const bool mixedPaste = m_commandStack &&
@@ -1752,6 +1746,28 @@ void KeyframeTimeline::keyPressEvent(QKeyEvent* event)
 
 KeyframeTimeline::HitResult KeyframeTimeline::hitTestKeyframe(const QPoint& pos) const
 {
+    HitResult best;
+    int bestDistance = kDiamondRadius + 6;
+    bool bestSelected = false;
+    const auto pointerTick = xToTick(pos.x());
+    // Preserve the generous diamond hit area, but rank all hits. At low
+    // zoom two different times can even share one pixel.
+    auto consider = [&](HitResult candidate, int y, bool selected) {
+        if (candidate.time < m_viewStart || candidate.time > m_viewEnd) return;
+        const int distance = std::abs(pos.x() - tickToX(candidate.time)) + std::abs(pos.y() - y);
+        if (distance > kDiamondRadius + 5 || distance > bestDistance) return;
+        if (distance == bestDistance) {
+            if (selected != bestSelected) {
+                if (!selected) return;
+            } else if (std::abs(pointerTick - candidate.time) >= std::abs(pointerTick - best.time)) {
+                return;
+            }
+        }
+        best = candidate;
+        bestDistance = distance;
+        bestSelected = selected;
+    };
+
     for (size_t li = 0; li < m_maskPathLanes.size(); ++li) {
         const auto& lane = m_maskPathLanes[li];
         if (!lane.row || !lane.row->isVisible()) continue;
@@ -1761,11 +1777,8 @@ KeyframeTimeline::HitResult KeyframeTimeline::hitTestKeyframe(const QPoint& pos)
         const int y = rowY(lane.row);
         if (y < kRulerHeight || y > height()) continue;
         for (size_t i = 0; i < mask->pathKeys.size(); ++i) {
-            const int x = tickToX(mask->pathKeys[i].time);
-            if (std::abs(pos.x() - x) + std::abs(pos.y() - y)
-                    <= kDiamondRadius + 5) {
-                return {nullptr, i, static_cast<int>(li), mask->pathKeys[i].time};
-            }
+            const auto t = mask->pathKeys[i].time;
+            consider({nullptr, i, static_cast<int>(li), t}, y, m_selectedMaskKeys.count({id, t}) != 0);
         }
     }
 
@@ -1784,21 +1797,12 @@ KeyframeTimeline::HitResult KeyframeTimeline::hitTestKeyframe(const QPoint& pos)
         for (auto* track : rowTracks) {
             if (!track) continue;
             for (size_t i = 0; i < track->keyframeCount(); ++i) {
-                int x = tickToX(track->keyframe(i).time);
-                int dx = pos.x() - x;
-                int dy = pos.y() - y;
-                // Manhattan distance check (diamond shape). Use a generous
-                // 5px slop so near-misses on the small diamond grab it
-                // instead of falling through to the marquee/empty-area path,
-                // which would let the user accidentally start a marquee on
-                // top of an existing keyframe they meant to drag.
-                if (std::abs(dx) + std::abs(dy) <= kDiamondRadius + 5) {
-                    return {track, i, -1, track->keyframe(i).time};
-                }
+                const auto t = track->keyframe(i).time;
+                consider({track, i, -1, t}, y, m_selectedKeys.count({track, t}) != 0);
             }
         }
     }
-    return {};
+    return best;
 }
 
 } // namespace rt

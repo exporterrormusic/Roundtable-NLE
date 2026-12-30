@@ -67,7 +67,20 @@ std::shared_ptr<CachedFrame> MediaPool::decodePrefetchFrame(
     // chroma-key shader and would leave the green background visible.
     const bool chromaKeyFile = isGreenScreenMediaPath(task.filePath);
 
-    // Sequential fast path: delta==1 or delta<=150 → advance decoder instead of seeking.
+    // UPGRADE_PLAN Phase 4: the GPU-resident path first; the CPU on any
+    // eligibility failure (feature flag off, headless, packed-alpha,
+    // unsupported pixel format, device-lost, etc.).
+    const auto convert = [&](DecodedFrame& picture) -> std::shared_ptr<CachedFrame> {
+        if (task.deepColor)
+            return convertDecodedToRgba16f(state, task, picture, wgs);
+        auto cached = chromaKeyFile ? nullptr
+            : tryConvertDecodedToCacheGpu(
+                *this, state, task, picture, task.frameNumber, wgs);
+        return cached ? cached
+                      : convertDecodedToCache(state, task, picture, task.frameNumber);
+    };
+
+    // Sequential fast path: a short jump forward advances the decoder instead of seeking.
     // A fresh still decoder is already positioned at its only frame. Seeking
     // to timestamp zero makes FFmpeg's image demuxer reopen and re-probe the
     // PNG before decoding it, adding another cold open to every miss.
@@ -82,20 +95,15 @@ std::shared_ptr<CachedFrame> MediaPool::decodePrefetchFrame(
         if (delta == 1) {
             needSeek = false;
             singleFrameStep = true;
-        } else if (delta > 1 && delta <= 150 &&
-                   !(task.info.keyframes &&
-                     // (a frame-threaded software decoder reopens to seek)
-                     (!state.frameThreaded ||
-                      state.decoder->isHardwareAccelerated()) &&
-                     task.info.keyframes->seekBeatsDecodingOn(
-                         state.lastDecodedFrame, task.frameNumber))) {
+        } else if (delta > 1 &&
+                   !prefetch_detail::seekForForwardJump(
+                       task.info, state.lastDecodedFrame, task.frameNumber,
+                       state.decoder->isFrameThreaded(),
+                       state.frameThreaded &&
+                           !state.decoder->isHardwareAccelerated())) {
             // Short forward jump (scrub step, prefetch catching up): decode
             // on from here, skipping pictures nothing references, instead of
-            // fully decoding every frame in between.  Not across a keyframe
-            // that is closer to the target: P-frame-only footage references
-            // EVERY picture, so decoding on costs the whole gap while a seek
-            // costs only keyframe..target (keyframe-only fast playback asks
-            // for keyframes one GOP apart: one decode each).
+            // fully decoding every frame in between.
             needSeek = !state.decoder->advanceTo(targetTime);
         }
     }
@@ -103,26 +111,31 @@ std::shared_ptr<CachedFrame> MediaPool::decodePrefetchFrame(
     // A frame-threaded software decoder is reopened rather than flushed:
     // frame threads and avcodec_flush_buffers corrupted H.264 references in
     // the past (see openScrubDecoder). Opening a software decoder costs a
-    // few ms and an export seeks about once per clip. A decoder that keeps
-    // seeking (a reversed clip seeks every frame) goes slice-threaded for
-    // good instead of reopening every frame.
-    if (needSeek && state.frameThreaded && state.lastDecodedFrame >= 0 &&
-        !state.decoder->isHardwareAccelerated()) {
-        constexpr int kFrameThreadedSeekLimit = 8;
-        const bool keepFrameThreads =
-            ++state.frameThreadedSeeks < kFrameThreadedSeekLimit;
-        auto fresh = std::make_unique<VideoDecoder>();
-        if (!fresh->open(task.filePath, /*forceSoftware=*/false,
-                         keepFrameThreads ? exportDecodeThreads() : 2,
-                         /*sliceOnlyThreading=*/!keepFrameThreads)) {
-            spdlog::warn("MediaPool: reopening export decoder failed for handle={}",
-                         task.handle);
-            state.decoder.reset();
-            state.lastDecodedFrame = -1;
-            return nullptr;
+    // few ms and an export seeks about once per clip. FrameThreadPolicy says
+    // when such a file is better off on slice threads, and when to go back.
+    if (state.exportDecoder && !task.info.sliceParallel &&
+        state.lastDecodedFrame >= 0 && !state.decoder->isHardwareAccelerated()) {
+        if (needSeek) state.frameThreadPolicy.noteSeek();
+        else          state.frameThreadPolicy.noteNext();
+        const bool frameThreads = state.frameThreadPolicy.wanted();
+        if (frameThreads && !state.frameThreaded)
+            needSeek = true;   // to where it is, on the new threads
+        if (needSeek && (state.frameThreaded || frameThreads)) {
+            auto fresh = std::make_unique<VideoDecoder>();
+            fresh->setPictureMemory(m_pictureMemory);
+            if (!fresh->open(task.filePath, /*forceSoftware=*/false,
+                             frameThreads ? exportDecodeThreads()
+                                 : task.info.allIntra ? allIntraDecodeThreads() : 2,
+                             /*sliceOnlyThreading=*/!frameThreads)) {
+                spdlog::warn("MediaPool: reopening export decoder failed for handle={}",
+                             task.handle);
+                state.decoder.reset();
+                state.lastDecodedFrame = -1;
+                return nullptr;
+            }
+            state.decoder = std::move(fresh);
+            state.frameThreaded = frameThreads;
         }
-        state.decoder = std::move(fresh);
-        state.frameThreaded = keepFrameThreads;
     }
     auto& decoder = *state.decoder;
 
@@ -136,12 +149,16 @@ std::shared_ptr<CachedFrame> MediaPool::decodePrefetchFrame(
         // prefetch skipping ahead) keeps the decoder: no flush, so FFmpeg
         // doesn't rebuild the H.264 context (~40 ms at 3.4K, vs ~4 ms for
         // the keyframe).  Not after a label mismatch: that wants a clean
-        // seek.
+        // seek.  Nor with an all-intra file on frame threads, whose pictures
+        // under way can reach past the target: flush those.
         const bool forwardPastKeyframe =
             !forceReseek && state.lastDecodedFrame >= 0 &&
-            task.frameNumber > state.lastDecodedFrame && task.info.keyframes &&
-            task.info.keyframes->atOrBefore(task.frameNumber) >
-                state.lastDecodedFrame;
+            task.frameNumber > state.lastDecodedFrame &&
+            (task.info.allIntra
+                 ? !decoder.isFrameThreaded()
+                 : task.info.keyframes &&
+                       task.info.keyframes->atOrBefore(task.frameNumber) >
+                           state.lastDecodedFrame);
         if (!decoder.seek(targetTime, forwardPastKeyframe
                                           ? SeekMode::ForwardToKeyframe
                                           : SeekMode::Precise)) {
@@ -173,15 +190,7 @@ std::shared_ptr<CachedFrame> MediaPool::decodePrefetchFrame(
         }
 
         auto perfDecodeT1a = std::chrono::high_resolution_clock::now();
-        // UPGRADE_PLAN Phase 4: try GPU-resident path first; fall back to
-        // CPU on any eligibility failure (feature flag off, headless,
-        // packed-alpha, unsupported pixel format, device-lost, etc.).
-        // GREEN chroma-key files skip GPU — chroma key runs on CPU only.
-        auto cached = chromaKeyFile ? nullptr
-            : tryConvertDecodedToCacheGpu(
-                *this, state, task, fwd, task.frameNumber, wgs);
-        if (!cached)
-            cached = convertDecodedToCache(state, task, fwd, task.frameNumber);
+        auto cached = convert(fwd);
         if (!cached) return nullptr;
 
         auto perfDecodeT1 = std::chrono::high_resolution_clock::now();
@@ -222,13 +231,13 @@ std::shared_ptr<CachedFrame> MediaPool::decodePrefetchFrame(
     state.lastDecodedFrame = task.frameNumber;
 
     auto perfDecodeT1a = std::chrono::high_resolution_clock::now();
-    // UPGRADE_PLAN Phase 4: GPU-resident path first; CPU fallback.
-    // GREEN chroma-key files skip GPU (see seek-path comment above).
-    auto cached = chromaKeyFile ? nullptr
-        : tryConvertDecodedToCacheGpu(
-            *this, state, task, decoded, task.frameNumber, wgs);
-    if (!cached)
-        cached = convertDecodedToCache(state, task, decoded, task.frameNumber);
+    // An export most likely wants the next frame after this one: decode it
+    // while this one is converted, composited and encoded. Frame threads
+    // work ahead by themselves.
+    if (state.exportDecoder && singleFrameStep && task.info.sliceParallel &&
+        !state.frameThreaded)
+        decoder.startDecodeAhead();
+    auto cached = convert(decoded);
     if (!cached)
         return nullptr;
 

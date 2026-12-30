@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -46,6 +48,105 @@ struct RecordingFraming
     ShotFraming closeUp{0.9, 0.5, 0.4};
 
     bool operator==(const RecordingFraming&) const = default;
+};
+
+/// Framing for a recording that goes straight onto the timeline (an avatar
+/// recorded with a transparent background: no ComfyUI render in between).
+struct DirectFraming
+{
+    ShotFraming wide;
+    ShotFraming closeUp;
+    /// How far WIDE shots that leave room beside the character are moved,
+    /// in 1920x1080 pixels from the `wide` position (negative = left). They
+    /// share WIDE's zoom and height, so WIDE is only framed once.
+    double      sideOffsetX{-548.0};
+
+    bool operator==(const DirectFraming&) const = default;
+
+    /// WIDE = the whole height of the recording (knees up); CLOSE-UP = waist
+    /// up, as the episodes rendered in ComfyUI. Independent of resolution.
+    [[nodiscard]] static DirectFraming builtInFor(int srcH);
+    /// What a script starts from: the looks last used, else the built-in ones.
+    [[nodiscard]] static DirectFraming defaultsFor(int srcW, int srcH);
+    /// Looks last used in any script (nullopt = built-in), for a recording
+    /// kLookHeight high. The UI loads and saves them; GUI thread only.
+    static void setLastUsed(const std::optional<DirectFraming>& looks);
+    [[nodiscard]] static std::optional<DirectFraming> lastUsed();
+
+    /// The same picture for a recording `toH` high instead of `fromH`.
+    [[nodiscard]] DirectFraming rescaled(int fromH, int toH) const;
+};
+
+/// Looks are stored for a recording this high, so they fit any resolution.
+inline constexpr int kLookHeight = 3840;
+
+/// Which of a recording's framings a shot uses.
+enum class DirectShotType : uint8_t { Wide, WideSide, CloseUp };
+
+/// What one recording frames differently from the script's looks (the
+/// character stands elsewhere, or is larger). Parts not set follow the looks.
+struct RecordingLooks
+{
+    std::optional<ShotFraming> wide;
+    std::optional<ShotFraming> closeUp;
+    std::optional<double>      sideOffsetX;
+    int                        height{0};   ///< recording height the framings are for; 0 = the file's own
+
+    bool operator==(const RecordingLooks&) const = default;
+    [[nodiscard]] bool empty() const { return !wide && !closeUp && !sideOffsetX; }
+    [[nodiscard]] bool has(DirectShotType type) const
+    {
+        return type == DirectShotType::CloseUp ? closeUp.has_value()
+             : type == DirectShotType::Wide    ? wide.has_value()
+                                               : wide.has_value() || sideOffsetX.has_value();
+    }
+};
+
+enum class LookScope : uint8_t { ThisRecording, Shared, EveryRecording };
+
+/// The "my recording" half of the pipeline. Kept apart from the ComfyUI
+/// framing so switching back and forth loses nothing.
+struct DirectRecordingState
+{
+    bool enabled{true};                ///< the script's choice: my recording (else ComfyUI renders)
+    std::set<std::string> exceptions;  ///< shots that use the other one; key as ShowPipelineState::shots
+    /// The script's WIDE / CLOSE-UP looks, for every recording (kLookHeight).
+    /// Not set = DirectFraming::defaultsFor().
+    std::optional<DirectFraming> looks;
+    /// Recordings framed differently from `looks`. Key: source path (UTF-8).
+    std::map<std::string, RecordingLooks> recordings;
+    std::map<std::string, ShotFraming>   shots;       ///< per-shot overrides; key as ShowPipelineState::shots
+
+    // Absent on v9-v12 line adjustments, whose original resolution was not saved.
+    std::map<std::string, int> shotHeights;
+
+    bool operator==(const DirectRecordingState&) const = default;
+
+    /// This shot is cut from the recording itself, not from a ComfyUI render.
+    [[nodiscard]] bool uses(const std::string& shotKey) const { return enabled != exceptions.contains(shotKey); }
+    void setAll(bool direct) { enabled = direct; exceptions.clear(); }
+    void set(const std::string& shotKey, bool direct)
+    {
+        if (direct == enabled) exceptions.erase(shotKey);
+        else                   exceptions.insert(shotKey);
+    }
+
+    [[nodiscard]] DirectFraming recordingFraming(const std::string& sourceFile, int srcW, int srcH) const;
+    [[nodiscard]] ShotFraming framingFor(const std::string& shotKey, const std::string& sourceFile,
+                                         DirectShotType type, int srcW, int srcH) const;
+    /// Change the look shots of `type` share, as framed on this recording: in
+    /// every recording (dropping what any of them set apart), or in this one.
+    void setRecordingFraming(const std::string& sourceFile, DirectShotType type, const ShotFraming& framing,
+                             int srcW, int srcH, LookScope scope = LookScope::EveryRecording);
+    /// Shots of `type` follow the script's looks again, in this recording.
+    void clearRecordingFraming(const std::string& sourceFile, DirectShotType type);
+    [[nodiscard]] bool recordingHasOwn(const std::string& sourceFile, DirectShotType type) const
+    {
+        const auto it = recordings.find(sourceFile);
+        return it != recordings.end() && it->second.has(type);
+    }
+    /// Keep the looks in use now, whatever is used in other scripts later.
+    void pinLooks() { if (!looks) looks = DirectFraming::defaultsFor(0, kLookHeight); }
 };
 
 /// One ComfyUI render of a shot. Every render is kept so a re-roll never
@@ -130,6 +231,10 @@ struct ShowPipelineState
     uint32_t    backgroundFramingRevision{0}; ///< last local preset applied; later manual edits survive refresh
     std::string timelineTemplate;       ///< optional saved assembly recipe (.json)
 
+    bool noBackground{false};  ///< Explicit None overrides the local project defaults.
+    bool noTemplate{false};
+    DirectRecordingState direct;        ///< recordings used as they are, without ComfyUI
+
     bool operator==(const ShowPipelineState&) const = default;
 
     /// Framing for a shot: its own override, else its recording's WIDE or
@@ -204,6 +309,18 @@ struct FillWidthPlacement
     float posYPx{0.0f};   ///< pixels from centre, + = down
 };
 [[nodiscard]] FillWidthPlacement fillWidthBottom(int srcW, int srcH, int outW = 1920, int outH = 1080);
+
+/// Clip transform that shows a source through `framing` in a 1920x1080
+/// frame: scale relative to the compositor's "cover" fit, position in
+/// pixels from the centre (+ = right / down).
+struct FramingPlacement
+{
+    float scale{1.0f};
+    float posXPx{0.0f};
+    float posYPx{0.0f};
+};
+[[nodiscard]] FramingPlacement placeFraming(int srcW, int srcH, const ShotFraming& framing,
+                                            int outW = 1920, int outH = 1080);
 
 /// One rendered shot to lay out.
 struct AssemblyShot

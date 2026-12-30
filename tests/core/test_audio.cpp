@@ -844,6 +844,51 @@ TEST(AudioPlaybackServiceTest, NestedAudioStaysOnChildAcrossSiblingEditsAndReope
     }
 }
 
+TEST(AudioPlaybackServiceTest, TimelineDropRecoversCachedAndNewAudioDuringBackgroundLoad)
+{
+    Timeline timeline;
+    auto addAudio = [&](const char* name) {
+        const auto path = testTempDir() / name;
+        const std::vector<float> samples(2 * 48000, 0.20f);
+        ASSERT_TRUE(writeWavFloat32(path, samples.data(), samples.size(), 1, 48000));
+        auto clip = std::make_unique<AudioClip>(path.string());
+        clip->setDuration(2 * 48000);
+        timeline.addAudioTrack(name)->addClip(std::move(clip));
+    };
+    addAudio("drop_cached.wav");
+    AudioEngine engine;
+    PlaybackController playback;
+    playback.setTimeline(&timeline);
+    AudioPlaybackService service;
+    service.setTimeline(&timeline);
+    service.setAudioEngine(&engine);
+    service.setPlaybackController(&playback);
+    service.ensureSourcesLoaded();
+    playback.play();
+    auto peak = [&] {
+        engine.seekToFrame(0);
+        AudioEngineTestAccess::setPlaying(engine);
+        std::vector<float> output(128);
+        AudioEngineTestAccess::process(engine, output.data(), 64);
+        return *std::max_element(output.begin(), output.end());
+    };
+    const float original = peak();
+    ASSERT_GT(original, 0.1f);
+    addAudio("drop_new.wav");
+    service.invalidateSources();
+    EXPECT_TRUE(service.needsPlaybackWindowRefresh());
+    // Simulate the first refresh winning the race with background decode.
+    service.loadSources(false);
+    EXPECT_NEAR(peak(), original, 0.001f);
+    EXPECT_TRUE(service.needsPlaybackWindowRefresh());
+    service.warmCacheAsync();
+    service.waitForWarm();
+    service.loadSources(false);
+    EXPECT_GT(peak(), original * 1.5f);
+    EXPECT_FALSE(service.needsPlaybackWindowRefresh());
+    playback.pause();
+}
+
 TEST(AudioPlaybackServiceTest, RecoversAudioAfterSharedMixerIsClearedOrReplaced)
 {
     const auto path = testTempDir() / "timeline_recovery.wav";

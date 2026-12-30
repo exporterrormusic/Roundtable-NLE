@@ -13,7 +13,7 @@
 #include "panels/effects/EffectControlsStyle.h"
 
 #include "timeline/Clip.h"
-#include "timeline/ClipVisibleRange.h"
+#include "panels/effects/KeyframeEditTime.h"
 #include "timeline/AudioClip.h"
 #include "timeline/ImageClip.h"
 #include "timeline/VideoClip.h"
@@ -273,9 +273,8 @@ void EffectControlsPanel::setClip(Clip* clip, Track* track)
         // Prime each PropertyRow's visual/nav state at the current playhead.
         // The click itself resolves the live Timeline time, so this cached
         // state cannot redirect a later click to an older frame.
-        const int64_t relTick = clipRelativeTick();
         for (auto* row : m_propertyRows)
-            row->updateForTime(relTick);
+            row->updateForTime(clipRelativeTick(row->track()));
 
         // Show property tree, hide empty state
         m_splitter->show();
@@ -468,7 +467,7 @@ void EffectControlsPanel::refresh()
     // and force the mini-timeline to repaint with current keyframe data.
     const int64_t relTick = clipRelativeTick();
     for (auto* row : m_propertyRows)
-        row->updateForTime(relTick);
+        row->updateForTime(clipRelativeTick(row->track()));
     updateMaskPathControls(relTick);
     m_kfTimeline->update();
 }
@@ -487,13 +486,11 @@ void EffectControlsPanel::setPlayheadTick(int64_t tick)
     m_kfTimeline->setPlayheadTick(tick);
 
     // Update keyframe nav buttons for current time
-    const int64_t relTick = m_clip
-        ? std::clamp<int64_t>(tick - m_clip->timelineIn(),
-                              visibleLocalRange().first,
-                              visibleLocalRange().second)
-        : tick;
+    const auto range = visibleLocalRange();
+    const auto local = m_clip ? tick - m_clip->timelineIn() : tick;
+    const auto relTick = m_clip ? keyframeEditTick(*m_clip, m_timeline, range, local) : tick;
     for (auto* row : m_propertyRows) {
-        row->updateForTime(relTick);
+        row->updateForTime(m_clip ? keyframeEditTick(*m_clip, m_timeline, range, local, row->track()) : tick);
     }
     updateMaskPathControls(relTick);
 
@@ -532,7 +529,7 @@ bool EffectControlsPanel::isAnySpinBoxBeingEdited() const
 
 // EDIT INVARIANT (see CommandStack.h "EDIT DISCIPLINE"): keyframe time is
 // clip-relative. Always go through this when reading/writing a clip KeyframeTrack.
-int64_t EffectControlsPanel::clipRelativeTick() const noexcept
+int64_t EffectControlsPanel::clipRelativeTick(const KeyframeTrack<float>* track) const noexcept
 {
     if (!m_clip) return 0;
     // Prefer the Timeline's live playhead so a value edit fired right after
@@ -543,8 +540,7 @@ int64_t EffectControlsPanel::clipRelativeTick() const noexcept
                                         : m_playheadTick;
     // Includes the part of a cross-dissolve past the cut, where the clip is
     // still seen: a value edited there keys it there (Premiere).
-    const auto [first, last] = visibleLocalRange();
-    return std::clamp<int64_t>(playhead - m_clip->timelineIn(), first, last);
+    return keyframeEditTick(*m_clip, m_timeline, visibleLocalRange(), playhead - m_clip->timelineIn(), track);
 }
 
 std::pair<int64_t, int64_t> EffectControlsPanel::visibleLocalRange() const
@@ -615,7 +611,7 @@ void EffectControlsPanel::syncValuesFromClip()
     // needs to repaint so the diamonds reflect the new positions live.
     if (m_kfTimeline) m_kfTimeline->update();
     for (auto* row : m_propertyRows)
-        if (row) row->updateForTime(clipRelativeTick());
+        if (row) row->updateForTime(clipRelativeTick(row->track()));
     updateMaskPathControls(clipRelativeTick());
     m_updating = false;
 }
@@ -676,7 +672,7 @@ void EffectControlsPanel::applyTransformLive()
 
     // Helper: write to a track — animated tracks get a keyframe, static tracks update default
     auto writeTrack = [this](KeyframeTrack<float>& track, float val) {
-        track.writeValue(clipRelativeTick(), val);
+        track.writeValue(clipRelativeTick(&track), val);
     };
 
     auto writeIfTrack = [&](KeyframeTrack<float>* trk, float val) {
@@ -695,7 +691,7 @@ void EffectControlsPanel::applyTransformLive()
         const bool animated = (updated->keyframeCount() > 0) ||
                               (sibling && sibling->keyframeCount() > 0);
         if (animated) {
-            const int64_t t = clipRelativeTick();
+            const int64_t t = clipRelativeTick(updated);
             updated->addKeyframe(t, updatedVal);
             if (sibling)
                 sibling->addKeyframe(t, sibling->evaluate(t));
@@ -722,9 +718,9 @@ void EffectControlsPanel::applyTransformLive()
         const double sf = coverFitForCurrentClip();
         const double divisor = (sf > 0.0001) ? sf : 1.0;
         const float mag = static_cast<float>(spin->value() / 100.0 / divisor);
-        const int64_t t = clipRelativeTick();
         auto* sx = effScaleX();
         auto* sy = effScaleY();
+        const int64_t t = clipRelativeTick(sx);
         // Flip H/V is stored as the SIGN of scaleX/scaleY.  The spinner only
         // carries magnitude, so re-apply each track's CURRENT sign — otherwise
         // editing scale silently un-flips the clip (or, combined with the
@@ -994,9 +990,8 @@ void EffectControlsPanel::commitTransform(double /*oldVal*/, double /*newVal*/)
                     state.track->restoreKeyframe(key);
             }
             panel->populateFromClip();
-            const int64_t t = panel->clipRelativeTick();
             for (auto* row : panel->m_propertyRows)
-                if (row) row->updateForTime(t);
+                if (row) row->updateForTime(panel->clipRelativeTick(row->track()));
             if (panel->m_kfTimeline) panel->m_kfTimeline->update();
             emit panel->propertyChanged();
         };
@@ -1018,7 +1013,7 @@ void EffectControlsPanel::commitTransform(double /*oldVal*/, double /*newVal*/)
         oldF = static_cast<float>(spin->scrubStartValue() / factor - origin);
         newF = static_cast<float>(spin->value() / factor - origin);
     }
-    int64_t t = (track->keyframeCount() > 0) ? clipRelativeTick() : 0;
+    int64_t t = (track->keyframeCount() > 0) ? clipRelativeTick(track) : 0;
 
     auto* trk = track;
     auto* panel = this;
@@ -1044,7 +1039,7 @@ void EffectControlsPanel::commitTransform(double /*oldVal*/, double /*newVal*/)
 
     // Also handle uniform scale (mirror to scaleY)
     KeyframeTrack<float>* trkY = uniformScale ? effScaleY() : nullptr;
-    int64_t tY = trkY ? ((trkY->keyframeCount() > 0) ? clipRelativeTick() : 0) : 0;
+    int64_t tY = trkY ? ((trkY->keyframeCount() > 0) ? clipRelativeTick(trkY) : 0) : 0;
     bool createdKFY = trkY ? kfWasCreated(*trkY, tY, oldF) : false;
     bool wasAnimatedY = trkY && (trkY->keyframeCount() > 0);
 
@@ -1390,7 +1385,7 @@ void EffectControlsPanel::onDeleteKeyframe(KeyframeTrack<float>* track, int64_t 
 void EffectControlsPanel::onGoToPrevKeyframe(KeyframeTrack<float>* track)
 {
     if (!track || !m_clip) return;
-    const int64_t relTick = clipRelativeTick();
+    const int64_t relTick = clipRelativeTick(track);
     int64_t prevTime = -1;
     for (size_t i = 0; i < track->keyframeCount(); ++i) {
         int64_t t = track->keyframe(i).time;
@@ -1406,7 +1401,7 @@ void EffectControlsPanel::onGoToPrevKeyframe(KeyframeTrack<float>* track)
 void EffectControlsPanel::onGoToNextKeyframe(KeyframeTrack<float>* track)
 {
     if (!track || !m_clip) return;
-    const int64_t relTick = clipRelativeTick();
+    const int64_t relTick = clipRelativeTick(track);
     for (size_t i = 0; i < track->keyframeCount(); ++i) {
         int64_t t = track->keyframe(i).time;
         if (t > relTick) {

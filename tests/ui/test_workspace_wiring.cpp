@@ -10,7 +10,8 @@
  *   - in/out points reaching the Program Monitor mini-timeline;
  *   - the sequence tab bar following the project's open sequences;
  *   - recorded edits and undo reaching the render snapshot, including an
- *     edit to a sequence that isn't open and a change that never signalled.
+ *     edit to a sequence that isn't open and a change that never signalled;
+ *   - a picture drawn beside the monitor keeping out of everyone's way.
  */
 
 #include <gtest/gtest.h>
@@ -20,6 +21,7 @@
 #include "edit/EditSession.h"
 #include "effects/ColorGrading.h"
 #include "effects/Effect.h"
+#include "panels/characters/ShotComposerInternal.h"
 #include "panels/effects/ColorGradingPanel.h"
 #include "panels/effects/EffectControlsPanel.h"
 #include "panels/effects/GraphicsEditorPanel.h"
@@ -27,6 +29,7 @@
 #include "panels/project/ProjectBin.h"
 #include "panels/properties/PropertiesPanel.h"
 #include "panels/timeline/DockBehavior.h"
+#include "panels/timeline/StillRenderer.h"
 #include "panels/timeline/TimelinePanel.h"
 #include "panels/timeline/TimelineWorkspace.h"
 #include "playback/EngineContracts.h"
@@ -63,22 +66,27 @@
 #include <QMouseEvent>
 #include <QLabel>
 #include <QMainWindow>
+#include <QMessageBox>
+#include <QSignalSpy>
 #include <QSplitter>
 #include <QTemporaryDir>
 #include <QSettings>
 #include <QStringList>
 #include <QTabBar>
 #include <QTest>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidgetItemIterator>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <string>
 #include <memory>
 #include <chrono>
 #include <future>
 #include <thread>
+#include <vector>
 
 // Feed the same drag coordinates through the production watcher without
 // moving the desktop cursor or depending on the platform's mouse grab.
@@ -1187,6 +1195,159 @@ TEST(WorkspaceWiring, SequenceDropAndInsertKeepTargetAcrossSiblingRemovalAndRedo
     EXPECT_EQ(inserted->sequenceIndex(), 1u);
 }
 
+namespace {
+
+/// The tracks that take clips of this type, top to bottom.
+std::vector<rt::Track*> clipTracks(rt::Timeline& timeline, rt::TrackType type)
+{
+    std::vector<rt::Track*> tracks;
+    for (size_t i = 0; i < timeline.trackCount(); ++i) {
+        rt::Track* track = timeline.track(i);
+        if (track->type() == type && !track->isDivider() && !track->isCaptionTrack())
+            tracks.push_back(track);
+    }
+    return tracks;
+}
+
+// What the timeline reports for a drop above all video or below all audio.
+constexpr size_t kDropAboveVideo = SIZE_MAX - 1, kDropBelowAudio = SIZE_MAX - 2;
+
+} // namespace
+
+TEST(WorkspaceWiring, DroppedFilesMakeTheTracksTheyNeed)
+{
+    using rt::TrackType;
+    for (const bool withUndo : {true, false}) {
+        SCOPED_TRACE(withUndo ? "with undo" : "without an undo history");
+        Rig rig;
+        if (!withUndo) rig.ws->setCommandStack(nullptr);
+        auto& timeline = *rig.seq0;
+        for (const TrackType type : {TrackType::Video, TrackType::Audio})
+            for (rt::Track* track : clipTracks(timeline, type)) track->setHeight(44.0f);
+        const auto count = [&](TrackType type) { return clipTracks(timeline, type).size(); };
+        const size_t video = count(TrackType::Video), audio = count(TrackType::Audio);
+        auto* panel = rig.ws->timelinePanel();
+
+        panel->mediaDropped("C:/none/still.png", 0, 96000, kDropAboveVideo);
+        ASSERT_EQ(count(TrackType::Video), video + 1);
+        rt::Track* top = clipTracks(timeline, TrackType::Video).front();
+        EXPECT_NE(top, rig.v1);
+        EXPECT_FLOAT_EQ(top->height(), 44.0f) << "a new track takes over its neighbours' height";
+        ASSERT_EQ(top->clipCount(), 1u);
+        ASSERT_NE(dynamic_cast<rt::VideoClip*>(top->clip(0)), nullptr);
+        EXPECT_EQ(top->clip(0)->timelineIn(), 96000);
+        EXPECT_EQ(top->clip(0)->label(), "still");
+
+        panel->mediaDropped("C:/none/sound.wav", 0, 48000, kDropBelowAudio);
+        ASSERT_EQ(count(TrackType::Audio), audio + 1);
+        rt::Track* bottom = clipTracks(timeline, TrackType::Audio).back();
+        EXPECT_FLOAT_EQ(bottom->height(), 44.0f);
+        ASSERT_EQ(bottom->clipCount(), 1u);
+        ASSERT_NE(dynamic_cast<rt::AudioClip*>(bottom->clip(0)), nullptr);
+        EXPECT_EQ(bottom->clip(0)->timelineIn(), 48000);
+        if (!withUndo) continue;
+
+        // From the Source Monitor, with in and out points.
+        panel->mediaDroppedWithRegion("C:/none/part.png", 0, 0, kDropAboveVideo, 1000, 49000);
+        ASSERT_EQ(count(TrackType::Video), video + 2);
+        top = clipTracks(timeline, TrackType::Video).front();
+        EXPECT_FLOAT_EQ(top->height(), 44.0f);
+        ASSERT_EQ(top->clipCount(), 1u);
+        EXPECT_EQ(top->clip(0)->sourceIn(), 1000);
+        EXPECT_EQ(top->clip(0)->duration(), 48000);
+
+        while (rig.stack.undo()) {}
+        EXPECT_EQ(count(TrackType::Video), video);
+        EXPECT_EQ(count(TrackType::Audio), audio);
+        ASSERT_TRUE(rig.stack.redo());
+        ASSERT_EQ(count(TrackType::Video), video + 1);
+        EXPECT_EQ(clipTracks(timeline, TrackType::Video).front()->clipCount(), 1u);
+    }
+}
+
+TEST(WorkspaceWiring, DroppedCharacterVideosKnowTheirCharacter)
+{
+    Rig rig;
+    auto* panel = rig.ws->timelinePanel();
+    const QString folder = "C:/none/assets/converted/prores/Modernia/default/";
+    const auto expectModernia = [&](const char* label, bool talking) {
+        const auto* clip = dynamic_cast<rt::VideoClip*>(rig.v1->clip(rig.v1->clipCount() - 1));
+        ASSERT_NE(clip, nullptr);
+        EXPECT_EQ(clip->label(), label);
+        EXPECT_EQ(clip->characterName(), "Modernia");
+        EXPECT_EQ(clip->outfit(), "default");
+        EXPECT_EQ(clip->animationName(), "idle");
+        EXPECT_EQ(clip->isTalking(), talking);
+        EXPECT_EQ(clip->videoMutePath(), (folder + "idle.mov").toStdString());
+        EXPECT_EQ(clip->videoTalkPath(), (folder + "idle_talk.mov").toStdString());
+    };
+    panel->mediaDropped(folder + "idle_talk.mov", 0, 480000, rig.v1Index());
+    expectModernia("Modernia - idle", true);
+    panel->mediaDropped(folder + "idle.mov", 0, 960000, rig.v1Index());
+    expectModernia("Modernia - idle", false);
+    panel->mediaDroppedWithRegion(folder + "idle.mov", 0, 1440000, rig.v1Index(), 0, 48000);
+    expectModernia("Modernia", false);
+    panel->mediaDroppedWithRegion(folder + "idle_talk.mov", 0, 1920000, rig.v1Index(), 0, 48000);
+    expectModernia("Modernia", true);
+    EXPECT_EQ(rig.v1->clipCount(), 5u);
+
+    // The characters that come with the app are known by their file names.
+    const auto& [file, character] = *rt::videoCharacterFiles().begin();
+    const QString path = "C:/none/" + QString::fromStdString(file);
+    for (const bool region : {false, true}) {
+        SCOPED_TRACE(region ? "with in and out points" : "whole file");
+        if (region) panel->mediaDroppedWithRegion(path, 0, 2880000, rig.v1Index(), 0, 48000);
+        else        panel->mediaDropped(path, 0, 2400000, rig.v1Index());
+        const auto* clip = dynamic_cast<rt::VideoClip*>(rig.v1->clip(rig.v1->clipCount() - 1));
+        ASSERT_NE(clip, nullptr);
+        EXPECT_EQ(clip->label(), character.charName);
+        EXPECT_EQ(clip->characterName(), character.charName);
+        EXPECT_EQ(clip->videoMutePath(), character.mutePath);
+        EXPECT_EQ(clip->videoTalkPath(), character.talkPath);
+    }
+}
+
+TEST(WorkspaceWiring, ADroppedSpineAnimationIsNamedAfterIt)
+{
+    Rig rig;
+    rig.ws->timelinePanel()->mediaDropped("spine:Modernia|default|0|idle", 0, 480000, rig.v1Index());
+    const auto* clip = dynamic_cast<rt::SpineClip*>(rig.v1->clip(rig.v1->clipCount() - 1));
+    ASSERT_NE(clip, nullptr);
+    EXPECT_EQ(clip->label(), "Modernia - idle");
+    EXPECT_EQ(clip->timelineIn(), 480000);
+}
+
+TEST(WorkspaceWiring, DroppingAFileWithoutAProjectOffersToMakeOne)
+{
+    Rig rig;
+    rig.ws->setProject(nullptr);
+    QSignalSpy wanted(rig.ws.get(), &rt::TimelineWorkspace::requestNewProjectForMedia);
+    auto* panel = rig.ws->timelinePanel();
+    for (const bool fromExplorer : {false, true}) {
+        SCOPED_TRACE(fromExplorer ? "from Explorer" : "from the project panel");
+        for (const auto answer : {QMessageBox::Cancel, QMessageBox::Yes}) {
+            wanted.clear();
+            QString question;
+            QTimer::singleShot(0, [&] {
+                auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                ASSERT_NE(box, nullptr);
+                question = box->text();
+                box->button(answer)->click();
+            });
+            if (fromExplorer) panel->externalFileDropped("C:/none/shot.mp4", 480, 2);
+            else              panel->mediaDropped("C:/none/shot.mp4", 0, 480, 2);
+            EXPECT_TRUE(question.contains("shot.mp4")) << question.toStdString();
+            EXPECT_TRUE(question.contains("Unknown")) << question.toStdString();
+            ASSERT_EQ(wanted.size(), answer == QMessageBox::Yes ? 1 : 0);
+            if (wanted.isEmpty()) continue;
+            EXPECT_EQ(wanted[0][0].toString(), "C:/none/shot.mp4");
+            EXPECT_EQ(wanted[0][1].toLongLong(), 480);
+            EXPECT_EQ(wanted[0][2].toULongLong(), 2u);
+        }
+    }
+    EXPECT_EQ(rig.v1->clipCount(), 1u);
+}
+
 TEST(WorkspaceWiring, RecordedEditsAndUndoReachTheRenderSnapshot)
 {
     Rig rig;
@@ -1568,6 +1729,47 @@ TEST(WorkspaceWiring, SourceClipMarkersAreUndoableAndBelongToTheFile)
     rig.ws.reset();
     std::error_code ec;
     std::filesystem::remove(path, ec);
+}
+
+TEST(WorkspaceWiring, StillIsDrawnAsideAfterPlaybackAndBeforeTheSequenceGoes)
+{
+    ensureApp();
+    std::promise<void> gate;
+    const auto opened = gate.get_future().share();
+    std::atomic<bool> playing{false};
+    std::atomic<int> used{0};
+    std::vector<int64_t> drawn;   // one at a time: read once `used` has counted it
+    rt::StillRenderer stills({
+        [&](const rt::RenderRequest& request) {
+            opened.wait();
+            drawn.push_back(request.timelineTick);
+            return std::make_shared<rt::CachedFrame>();
+        },
+        [&] { return playing.load(); }});
+    const auto ask = [&](int64_t tick) {
+        rt::RenderRequest request;
+        request.timelineTick = tick;
+        stills.request(request, [&](const std::shared_ptr<rt::CachedFrame>& frame) { if (frame) ++used; });
+    };
+    // The compositor is busy: nobody waits, and only the newest request stays.
+    ask(1); ask(2); ask(3);
+    EXPECT_EQ(used, 0);
+    gate.set_value();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return used == 2; }, 5000));
+    EXPECT_EQ(drawn, (std::vector<int64_t>{1, 3}));
+
+    playing = true;
+    ask(4);
+    QTest::qWait(50);
+    EXPECT_EQ(used, 2) << "Drew during playback";
+    playing = false;
+    stills.playbackStopped();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return used == 3; }, 5000));
+
+    playing = true;
+    ask(5);
+    stills.finish();
+    EXPECT_EQ(drawn, (std::vector<int64_t>{1, 3, 4, 5}));
 }
 
 #ifdef ROUNDTABLE_HAS_SPINE

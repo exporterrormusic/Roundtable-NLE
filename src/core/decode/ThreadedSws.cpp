@@ -61,12 +61,12 @@ int contextThreads(SwsContext* ctx)
 
 SwsContext* createSwsContext(int srcW, int srcH, int srcFmt,
                              int dstW, int dstH, int dstFmt,
-                             int flags, int threads)
+                             int flags, int threads, const double* params)
 {
     if (threads == 1) {
         return sws_getContext(srcW, srcH, static_cast<AVPixelFormat>(srcFmt),
                               dstW, dstH, static_cast<AVPixelFormat>(dstFmt),
-                              flags, nullptr, nullptr, nullptr);
+                              flags, nullptr, nullptr, params);
     }
     if (threads <= 0) threads = defaultSwsThreads();
 
@@ -80,7 +80,9 @@ SwsContext* createSwsContext(int srcW, int srcH, int srcFmt,
         av_opt_set_int(ctx, "dsth", dstH, 0) >= 0 &&
         av_opt_set_int(ctx, "dst_format", dstFmt, 0) >= 0 &&
         av_opt_set_int(ctx, "sws_flags", flags, 0) >= 0 &&
-        av_opt_set_int(ctx, "threads", threads, 0) >= 0;
+        av_opt_set_int(ctx, "threads", threads, 0) >= 0 &&
+        (!params || (av_opt_set_double(ctx, "param0", params[0], 0) >= 0 &&
+                     av_opt_set_double(ctx, "param1", params[1], 0) >= 0));
     if (!configured || sws_init_context(ctx, nullptr, nullptr) < 0) {
         sws_freeContext(ctx);
         return nullptr;
@@ -114,7 +116,10 @@ int swsScaleWhole(SwsContext* ctx,
 
 #else // !ROUNDTABLE_HAS_FFMPEG
 
-SwsContext* createSwsContext(int, int, int, int, int, int, int, int) { return nullptr; }
+SwsContext* createSwsContext(int, int, int, int, int, int, int, int, const double*)
+{
+    return nullptr;
+}
 int swsScaleWhole(SwsContext*, const uint8_t* const[], const int[], int, int, int,
                   uint8_t* const[], const int[], int, int, int) { return -1; }
 

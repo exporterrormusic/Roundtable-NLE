@@ -90,18 +90,6 @@ void ColorGrading::restoreState(const State& state)
     m_hslParams = state.hslParams;
 }
 
-std::vector<float> ColorGrading::evalAllParamsWithFlags(int64_t time) const
-{
-    // Evaluate all normal parameters
-    auto vals = evalAllParams(time);
-    // Append section-enable flags as floats (0.0 = off, 1.0 = on)
-    vals.push_back(m_basicEnabled    ? 1.0f : 0.0f);
-    vals.push_back(m_creativeEnabled ? 1.0f : 0.0f);
-    vals.push_back(m_wheelsEnabled   ? 1.0f : 0.0f);
-    vals.push_back(m_vignetteEnabled ? 1.0f : 0.0f);
-    return vals;
-}
-
 std::vector<float> ColorGrading::evalGpuParams(int64_t time) const
 {
     // Repack effect params into 28 floats for GPU push constants.

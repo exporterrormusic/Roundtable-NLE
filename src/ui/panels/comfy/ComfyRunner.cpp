@@ -22,6 +22,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QSaveFile>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -31,6 +32,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 namespace rt {
@@ -45,6 +47,67 @@ bool localServer(const QString& url)
     const auto host = QUrl(url).host();
     return QHostAddress(host).isLoopback() || host.compare("localhost", Qt::CaseInsensitive) == 0;
 }
+
+/// Saves one finished video, network and disk both on its own thread: while
+/// ComfyUI loads models, the disk can take many seconds to accept a write, and
+/// the window used to freeze for as long. Cancel with requestInterruption()
+/// and quit().
+class VideoDownload final : public QThread
+{
+public:
+    VideoDownload(QNetworkRequest request, QString dest, QObject* parent)
+        : QThread(parent), m_request(std::move(request)), m_dest(std::move(dest))
+    {}
+
+    // For when the thread has finished:
+    /// Complete, and under its own name.
+    [[nodiscard]] bool saved() const noexcept { return m_saved; }
+    /// What went wrong with the transfer. Empty if it was the file instead.
+    [[nodiscard]] const QString& transferError() const noexcept { return m_transferError; }
+
+protected:
+    void run() override
+    {
+        QSaveFile file(m_dest);   // gone again unless committed
+        if (!file.open(QIODevice::WriteOnly)) return;
+
+        QNetworkAccessManager net;
+        const std::unique_ptr<QNetworkReply> reply(net.get(m_request));
+        reply->setReadBufferSize(512 * 1024);
+        const auto drain = [&reply, &file]() {
+            while (reply->bytesAvailable() > 0) {
+                const QByteArray chunk = reply->read(128 * 1024);
+                if (chunk.isEmpty() || file.write(chunk) != chunk.size()) {
+                    file.cancelWriting();
+                    return false;
+                }
+            }
+            return true;
+        };
+        connect(reply.get(), &QNetworkReply::readyRead, reply.get(), [&reply, &drain]() {
+            if (!drain()) reply->abort();
+        });
+        connect(reply.get(), &QNetworkReply::finished, reply.get(), [this]() { quit(); });
+        exec();
+
+        if (isInterruptionRequested() || file.error() != QFileDevice::NoError) return;
+        if (reply->error() != QNetworkReply::NoError) {
+            m_transferError = reply->errorString();
+            return;
+        }
+        const auto size = reply->header(QNetworkRequest::ContentLengthHeader);
+        const auto type = reply->header(QNetworkRequest::ContentTypeHeader).toString().toLower();
+        m_saved = drain() && file.pos() > 0 && (!size.isValid() || size.toLongLong() == file.pos())
+            && !type.startsWith("text/") && !type.startsWith("application/json")
+            && !QFileInfo::exists(m_dest) && file.commit();
+    }
+
+private:
+    const QNetworkRequest m_request;
+    const QString         m_dest;
+    QString               m_transferError;
+    bool                  m_saved{false};
+};
 
 QString fmtDuration(qint64 ms)
 {
@@ -202,6 +265,10 @@ QString ComfyRunner::renderingStatus(const RenderJob& job) const
 ComfyRunner::~ComfyRunner()
 {
     ++m_generation;
+    cancelDownload();
+    // One that was cancelled earlier can still be busy with its file, too.
+    for (auto* download : findChildren<QThread*>(Qt::FindDirectChildrenOnly))
+        download->wait();
     retireServer();
 }
 
@@ -746,7 +813,7 @@ void ComfyRunner::stop()
     m_pollTimer->stop();
     cancelPrompt(m_config.url, m_promptId);
     ++m_generation;
-    if (m_downloadReply) m_downloadReply->abort();
+    cancelDownload();
     if (m_historyReply) m_historyReply->abort();
     if (m_index >= 0 && m_index < static_cast<int>(m_jobs.size()) &&
         current().state == RenderJob::State::Running) {
@@ -793,7 +860,7 @@ bool ComfyRunner::cancelCurrent()
     if (index < 0) return false;
     m_pollTimer->stop();
     ++m_generation;   // drop the shot's pending callbacks (upload, queue, poll, download)
-    if (m_downloadReply) m_downloadReply->abort();
+    cancelDownload();
     if (m_historyReply) m_historyReply->abort();
     const qint64 gen = m_generation;
     const QString promptId = m_promptId;
@@ -1286,45 +1353,18 @@ void ComfyRunner::downloadOutput(const QJsonObject& outputs)
     q.addQueryItem(QStringLiteral("filename"), found.value(QLatin1String("filename")).toString());
     q.addQueryItem(QStringLiteral("subfolder"), found.value(QLatin1String("subfolder")).toString());
     q.addQueryItem(QStringLiteral("type"), found.value(QLatin1String("type")).toString(QStringLiteral("output")));
-    auto file = std::make_shared<QSaveFile>(dest);
-    if (!file->open(QIODevice::WriteOnly)) {
-        failCurrent(QStringLiteral("cannot save %1").arg(dest), /*retry=*/false);
-        return;
-    }
-    QNetworkReply* reply = get(QStringLiteral("/view?") + q.toString(QUrl::FullyEncoded));
-    m_downloadReply = reply;
-    reply->setReadBufferSize(512 * 1024);
-    const qint64 gen = m_generation;
-    const auto drain = [reply, file]() {
-        while (reply->bytesAvailable() > 0) {
-            const QByteArray chunk = reply->read(128 * 1024);
-            if (chunk.isEmpty() || file->write(chunk) != chunk.size()) {
-                file->cancelWriting();
-                return false;
-            }
-        }
-        return true;
-    };
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply, gen, drain]() {
-        if (gen != m_generation || !drain()) reply->abort();
-    });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, dest, file, drain]() {
-        reply->deleteLater();
-        if (m_downloadReply == reply) m_downloadReply = nullptr;
+    QNetworkRequest request{QUrl(m_config.url + QStringLiteral("/view?") + q.toString(QUrl::FullyEncoded))};
+    request.setTransferTimeout(30000);
+    auto* download = new VideoDownload(request, dest, this);
+    m_download = download;
+    connect(download, &QThread::finished, this, [this, download, dest, gen = m_generation]() {
+        download->deleteLater();
         if (gen != m_generation) return;
-        if (file->error() != QFileDevice::NoError) {
-            failCurrent(QStringLiteral("cannot save %1").arg(dest), /*retry=*/false);
+        if (!download->transferError().isEmpty()) {
+            failCurrent(QStringLiteral("download failed: ") + download->transferError());
             return;
         }
-        if (reply->error() != QNetworkReply::NoError) {
-            failCurrent(QStringLiteral("download failed: ") + reply->errorString());
-            return;
-        }
-        const auto size = reply->header(QNetworkRequest::ContentLengthHeader);
-        const auto type = reply->header(QNetworkRequest::ContentTypeHeader).toString().toLower();
-        if (!drain() || file->pos() == 0 || (size.isValid() && size.toLongLong() != file->pos())
-            || type.startsWith("text/") || type.startsWith("application/json")
-            || QFileInfo::exists(dest) || !file->commit()) {
+        if (!download->saved()) {
             failCurrent(QStringLiteral("cannot save %1").arg(dest), /*retry=*/false);
             return;
         }
@@ -1356,7 +1396,15 @@ void ComfyRunner::downloadOutput(const QJsonObject& outputs)
         }
         nextJob();
     });
+    download->start();
     setStatus(QStringLiteral("Downloading…"));
+}
+
+void ComfyRunner::cancelDownload()
+{
+    if (!m_download) return;
+    m_download->requestInterruption();
+    m_download->quit();
 }
 
 void ComfyRunner::failCurrent(const QString& why, bool retry)

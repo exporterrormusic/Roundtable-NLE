@@ -33,21 +33,6 @@ struct MediaSourceInfo
     bool isVariableFrameRate{false};
 };
 
-enum class MediaPixelFormatPreference : uint8_t
-{
-    Any,
-    Bgra,
-    NativeGpu
-};
-
-enum class MediaAlphaMode : uint8_t
-{
-    Unknown,
-    Straight,
-    Premultiplied,
-    Packed
-};
-
 struct MediaSourceOpenRequest
 {
     std::filesystem::path path;
@@ -66,58 +51,6 @@ struct MediaSourceOpenResult
     [[nodiscard]] explicit operator bool() const noexcept
     {
         return handle != InvalidMedia;
-    }
-};
-
-struct MediaFrameRequest
-{
-    MediaHandle handle{InvalidMedia};
-    int64_t frameNumber{0};
-    RenderRequestType type{RenderRequestType::Still};
-    RenderQuality quality{RenderQuality::Auto};
-    RenderExactness exactness{RenderExactness::ExactRequired};
-    ResolutionTier tier{ResolutionTier::Full};
-    MediaPixelFormatPreference pixelFormat{MediaPixelFormatPreference::Any};
-    MediaAlphaMode alphaMode{MediaAlphaMode::Unknown};
-    bool preferNativeGpuFormat{false};
-    const char* caller{nullptr};
-};
-
-struct MediaCacheKey
-{
-    MediaHandle source{InvalidMedia};
-    int64_t frameNumber{0};
-    RenderRequestType type{RenderRequestType::Still};
-    RenderQuality quality{RenderQuality::Auto};
-    RenderExactness exactness{RenderExactness::ExactRequired};
-    ResolutionTier tier{ResolutionTier::Full};
-    MediaPixelFormatPreference pixelFormat{MediaPixelFormatPreference::Any};
-    MediaAlphaMode alphaMode{MediaAlphaMode::Unknown};
-
-    [[nodiscard]] bool operator==(const MediaCacheKey& other) const noexcept
-    {
-        return source == other.source &&
-               frameNumber == other.frameNumber &&
-               type == other.type &&
-               quality == other.quality &&
-               exactness == other.exactness &&
-               tier == other.tier &&
-               pixelFormat == other.pixelFormat &&
-               alphaMode == other.alphaMode;
-    }
-};
-
-struct MediaFrameResult
-{
-    MediaCacheKey key;
-    std::shared_ptr<CachedFrame> frame;
-    bool blockingDecodeAllowed{false};
-    /// frame is the requested source frame, not a nearby stand-in.
-    bool exact{false};
-
-    [[nodiscard]] explicit operator bool() const noexcept
-    {
-        return static_cast<bool>(frame);
     }
 };
 
@@ -146,15 +79,6 @@ struct MediaWaveformEnvelope
     {
         return peakCount > 0 && !peaks.empty();
     }
-};
-
-
-/// Decode request options derived from MediaFrameRequest.
-struct FrameRequestOptions
-{
-    ResolutionTier tier{ResolutionTier::Full};
-    bool exactDecode{false};
-    bool preferNativeGpuFormat{false};
 };
 
 class MediaSourceService
@@ -263,88 +187,6 @@ public:
         result.handle = m_pool->open(request.path);
         result.failed = result.handle == InvalidMedia;
         return result;
-    }
-
-    [[nodiscard]] MediaCacheKey cacheKeyFor(const MediaFrameRequest& request) const noexcept
-    {
-        return MediaCacheKey{
-            request.handle,
-            request.frameNumber,
-            request.type,
-            request.quality,
-            request.exactness,
-            request.tier,
-            request.pixelFormat,
-            request.alphaMode
-        };
-    }
-
-    [[nodiscard]] FrameRequestOptions frameOptionsFor(const MediaFrameRequest& request) const noexcept
-    {
-        const bool exactDecode = request.exactness == RenderExactness::ExactRequired &&
-            request.type != RenderRequestType::Playback;
-        return FrameRequestOptions{
-            request.tier,
-            exactDecode,
-            request.preferNativeGpuFormat ||
-                request.pixelFormat == MediaPixelFormatPreference::NativeGpu
-        };
-    }
-
-    [[nodiscard]] bool allowsBlockingDecode(const MediaFrameRequest& request) const noexcept
-    {
-        return request.type != RenderRequestType::Playback &&
-               request.exactness == RenderExactness::ExactRequired;
-    }
-
-    [[nodiscard]] MediaFrameResult requestFrame(const MediaFrameRequest& request) const
-    {
-        MediaFrameResult result;
-        result.key = cacheKeyFor(request);
-        result.blockingDecodeAllowed = allowsBlockingDecode(request);
-
-        if (!m_pool || !isValid(request.handle)) {
-            return result;
-        }
-
-        // An exact request queues the exact frame and may show a stand-in
-        // until it lands (the Source Monitor polls); it never decodes on the
-        // UI thread. Playback and best-effort requests take any nearby frame.
-        const auto options = frameOptionsFor(request);
-        const FrameResult frame = m_pool->requestFrame({
-            request.handle, request.frameNumber, options.tier,
-            result.blockingDecodeAllowed ? FramePolicy::ExactOrStandIn
-                                         : FramePolicy::BestEffort});
-        result.frame = frame.frame;
-        result.exact = frame.exact;
-        return result;
-    }
-
-    [[nodiscard]] bool isFrameCached(const MediaFrameRequest& request) const
-    {
-        return m_pool && isValid(request.handle) &&
-               m_pool->isFrameCached(request.handle, request.frameNumber,
-                                     frameOptionsFor(request).tier);
-    }
-
-    void schedulePrefetch(const MediaFrameRequest& request,
-                          int count,
-                          bool urgent) const
-    {
-        if (!m_pool || !isValid(request.handle)) {
-            return;
-        }
-        m_pool->schedulePrefetch(request.handle, request.frameNumber,
-                                 count, urgent, frameOptionsFor(request).tier);
-    }
-
-    void startLoopPreDecode(const MediaFrameRequest& request,
-                            int64_t priority = 0) const
-    {
-        if (!m_pool || !isValid(request.handle)) {
-            return;
-        }
-        m_pool->startLoopPreDecode(request.handle, request.tier, priority);
     }
 
     [[nodiscard]] std::shared_ptr<Thumbnail> requestThumbnailSync(

@@ -15,8 +15,6 @@
 #include <spdlog/spdlog.h>
 
 #include "GpuContext.h"
-#include "Nv12Converter.h"
-#include "cuda/CudaVulkanInterop.h"
 
 #include <volk.h>
 
@@ -35,7 +33,8 @@ namespace {
 
 /// Open the scrub decoder; call with the slot's mutex held.
 void openScrubDecoder(PrefetchDecoderState& state, MediaHandle handle,
-                      const std::filesystem::path& path)
+                      const std::filesystem::path& path,
+                      const VideoStreamInfo& info)
 {
     state.decoder = std::make_unique<VideoDecoder>();
     // forceSoftware=false (use NVDEC if available): on H.264 NVDEC decodes
@@ -48,7 +47,8 @@ void openScrubDecoder(PrefetchDecoderState& state, MediaHandle handle,
     // sliceOnlyThreading=true is retained for the SW fallback path —
     // FF_THREAD_FRAME causes H.264 reference frame corruption after
     // avcodec_flush_buffers, producing distorted multi-copy artifacts.
-    if (!state.decoder->open(path, /*forceSoftware=*/false, /*maxThreads=*/2, /*sliceOnlyThreading=*/true)) {
+    const int threads = info.allIntra ? allIntraDecodeThreads() : 2;
+    if (!state.decoder->open(path, /*forceSoftware=*/false, threads, /*sliceOnlyThreading=*/true)) {
         spdlog::warn("MediaPool: scrub decoder open failed for handle={}", handle);
         state.decoder.reset();
     }
@@ -66,20 +66,27 @@ void openScrubDecoder(PrefetchDecoderState& state, MediaHandle handle,
 /// openScrubDecoder), so decodePrefetchFrame reopens this decoder rather
 /// than flushing it whenever it must seek. Hardware decoders ignore the
 /// thread settings.
+/// ProRes and DNxHR spread over slice threads just as well, which needs less
+/// memory; decodePrefetchFrame works one picture ahead for those instead.
 void openExportDecoder(PrefetchDecoderState& state, MediaHandle handle,
-                       const std::filesystem::path& path)
+                       const std::filesystem::path& path,
+                       const VideoStreamInfo& info,
+                       std::shared_ptr<PictureMemory> pictureMemory)
 {
+    state.frameThreaded = !info.sliceParallel;
+    const int threads = state.frameThreaded ? exportDecodeThreads()
+                                            : allIntraDecodeThreads();
     state.decoder = std::make_unique<VideoDecoder>();
-    if (!state.decoder->open(path, /*forceSoftware=*/false,
-                             exportDecodeThreads(), /*sliceOnlyThreading=*/false)) {
+    state.decoder->setPictureMemory(std::move(pictureMemory));
+    if (!state.decoder->open(path, /*forceSoftware=*/false, threads,
+                             /*sliceOnlyThreading=*/!state.frameThreaded)) {
         spdlog::warn("MediaPool: export decoder open failed for handle={}", handle);
         state.decoder.reset();
     }
     state.lastDecodedFrame = -1;
     state.swsThreads = 0;
     state.exportDecoder = true;
-    state.frameThreaded = true;
-    state.frameThreadedSeeks = 0;
+    state.frameThreadPolicy = {};
 }
 
 } // namespace
@@ -151,6 +158,9 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     // (grey/static output) and wastes 50-100ms on a futile seek.
     std::shared_ptr<MediaRevision> revision;
     bool singleFrameMedia = false;
+    // Reading a whole picture back from disk takes as long as decoding one
+    // that needs no other, so those are not stored: 33 MB for each in 4K.
+    bool storeOnDisk = m_diskCache != nullptr;
     {
         std::lock_guard lock(m_mutex);
         auto* entry = findEntry(handle);
@@ -159,6 +169,7 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
             if (!revision->current.load()) return {};
             singleFrameMedia =
                 entry->info.duration <= 0.0 || entry->info.frameCount <= 1;
+            storeOnDisk = storeOnDisk && !entry->info.allIntra;
             if (entry->info.frameCount > 1 &&
                 frameNumber >= entry->info.frameCount) {
                 frameNumber = entry->info.frameCount - 1;
@@ -189,8 +200,10 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     }
 
     // Tell the cache where playback is so eviction protects future frames
-    if (!scrubMode)
+    if (!scrubMode) {
         m_cache->setPlayhead(handle, frameNumber);
+        notePlaybackRequest(handle, frameNumber);
+    }
 
     // First check cache (no decoder lock needed).
     // forceExact (export) MUST bypass the shared playback cache: it can hold
@@ -399,113 +412,18 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     if (!forceExact && !singleFrameMedia)
         schedulePrefetch(handle, frameNumber, perfProfile().prefetchAheadFrames, /*urgent=*/true, tier);
 
-    m_perf.inlineDecodes.fetch_add(1, std::memory_order_relaxed);
-
-    // Brief lock: copy metadata needed to open/reuse the scrub decoder.
-    std::filesystem::path filePath;
-    VideoStreamInfo info{};
-    bool packedAlpha = false;
-    {
-        std::lock_guard lock(m_mutex);
-        auto* entry = findEntry(handle);
-        if (!entry || !entry->decoder) return nullptr;
-        filePath = entry->path;
-        info = entry->info;
-        packedAlpha = entry->packedAlpha;
-    }
-    // m_mutex released — decode is now lock-free.
-
-    // Export decodes on its own slot (see m_exportDecoders).
-    auto scrubSlot = forceExact ? getExportDecoder(handle)
-                                : getScrubDecoder(handle);
-
-    // DecodedFrame plane pointers remain owned by VideoDecoder until its next
-    // decode/seek. Keep this lock across decoding, hardware transfer, and
-    // sws_scale so another render consumer cannot invalidate those planes or
-    // concurrently enter the same cached SwsContext.
-    std::unique_lock scrubLock(scrubSlot->mutex);
-    if (scrubSlot->retired || !revision || !revision->current.load())
-        return nullptr;
-    // A repeated source frame (24p in a 30p sequence, slow motion, the two
-    // neighbours Optical Flow reads): the decoder already sits past it, so
-    // decoding it again means a keyframe seek and a decode forward. Export
-    // decodes never reach the shared cache, so the slot keeps the newest few.
-    if (forceExact) {
-        for (const auto& recent : scrubSlot->recentExactFrames)
-            if (recent->frameNumber == frameNumber && recent->tier == tier)
-                return recent;
-    }
-    // Opened here, under the lock the decode holds: a still image's decoder
-    // is released right after its decode (live file replace), so a request
-    // that queued behind that decode must reopen it, not fail.
-    if (!scrubSlot->state.decoder) {
-        if (forceExact)
-            openExportDecoder(scrubSlot->state, handle, filePath);
-        else
-            openScrubDecoder(scrubSlot->state, handle, filePath);
-    }
-    if (!scrubSlot->state.decoder)
-        return nullptr;
-    auto& scrubState = scrubSlot->state;
-    const bool freshProbe = revision->needsProbe.load();
-    if (freshProbe) {
-        info = scrubState.decoder->info();
-        packedAlpha = info.packedAlpha;
-    }
-
-    // Build a PrefetchTask so we can reuse decodePrefetchFrame/convertDecodedToCache
-    PrefetchTask scrubTask;
-    scrubTask.handle = handle;
-    scrubTask.filePath = filePath;
-    scrubTask.frameNumber = frameNumber;
-    scrubTask.tier = tier;
-    scrubTask.fps = info.fps > 0 ? info.fps : 30.0;
-    scrubTask.info = info;
-    scrubTask.packedAlpha = packedAlpha;
-    // Exact means "decode this requested frame now", not "ignore the
-    // monitor's resolution selector". Full already maps to native source
-    // dimensions; forcing a paused Half request to native mislabeled the
-    // resulting texture as Half and collided with the real Half cache entry.
-    scrubTask.exportFullRes = forceExact && tier == ResolutionTier::Full;
-
-    // Scrub decodes convert on the CPU: their cost is the decode itself, and
-    // a GPU convert gained nothing there. Export with gpuConvert (a hardware
-    // encoder) converts on the GPU, the prefetch workers' path: at export
-    // sizes the CPU conversion was the larger half of each source frame's
-    // cost. The export slot then waits for that GPU work before returning,
-    // so nothing can read the texture before it is written (a GPU convert
-    // without that wait once let export's first frame read a stale texture).
-    std::shared_ptr<CachedFrame> result;
-    if (forceExact) {
-        ExportStageTimer timer(exportStageTimes().exactDecodeUs);
-        if (gpuConvert && !scrubSlot->exportGpu && GpuContext::get().isInitialized()) {
-            auto gpu = std::make_shared<WorkerGpuState>();
-            if (initWorkerGpuState(*gpu, "export decoder"))
-                scrubSlot->exportGpu = std::move(gpu);
-        }
-        WorkerGpuState* gpu = gpuConvert ? scrubSlot->exportGpu.get() : nullptr;
-        result = decodePrefetchFrame(scrubState, scrubTask, gpu);
-        if (gpu)
-            gpu->waitForPending();
-    } else {
-        result = decodePrefetchFrame(scrubState, scrubTask);
-    }
-    if (forceExact && result) {
-        auto& recent = scrubSlot->recentExactFrames;
-        if (recent.size() >= ScrubDecoderSlot::kRecentExactFrames)
-            recent.pop_front();
-        recent.push_back(result);
-    }
-    scrubLock.unlock();
-    if (freshProbe) acceptFreshProbe(handle, revision, info);
-    if (!revision->current.load()) return {};
+    const InlineDecode purpose = !forceExact ? InlineDecode::Scrub
+                               : gpuConvert  ? InlineDecode::ExportGpu
+                                             : InlineDecode::Export;
+    auto result = decodeInline(handle, revision, frameNumber, tier, purpose);
+    if (!revision || !revision->current.load()) return {};
     // Don't publish export decodes into the shared caches — keep export
     // side-effect-free so it can't evict playback frames or feed the
     // DiskFrameCache writer queue (which would pin VRAM via lazyReadback).
     if (result && !forceExact) {
         if (!revision->publish([&] {
             m_cache->put(result);
-            if (m_diskCache) m_diskCache->putAsync(result);
+            if (storeOnDisk) m_diskCache->putAsync(result);
         })) return {};
     }
 
@@ -530,6 +448,134 @@ std::shared_ptr<CachedFrame> MediaPool::getFrame(
     }
 
     return result;
+}
+
+std::shared_ptr<CachedFrame> MediaPool::getDeepColorFrame(
+    MediaHandle handle, int64_t frameNumber)
+{
+    std::shared_ptr<MediaRevision> revision;
+    {
+        std::lock_guard lock(m_mutex);
+        const auto* entry = findEntry(handle);
+        if (!entry) return nullptr;
+        revision = entry->revision;
+        if (entry->info.frameCount > 1)
+            frameNumber = std::min(frameNumber, entry->info.frameCount - 1);
+    }
+    return decodeInline(handle, revision, std::max<int64_t>(frameNumber, 0),
+                        ResolutionTier::Full, InlineDecode::ExportDeepColor);
+}
+
+std::shared_ptr<CachedFrame> MediaPool::decodeInline(
+    MediaHandle handle, const std::shared_ptr<MediaRevision>& revision,
+    int64_t frameNumber, ResolutionTier tier, InlineDecode purpose)
+{
+    m_perf.inlineDecodes.fetch_add(1, std::memory_order_relaxed);
+    const bool forExport = purpose != InlineDecode::Scrub;
+    const bool deepColor = purpose == InlineDecode::ExportDeepColor;
+
+    // Brief lock: copy metadata needed to open/reuse the scrub decoder.
+    std::filesystem::path filePath;
+    VideoStreamInfo info{};
+    bool packedAlpha = false;
+    {
+        std::lock_guard lock(m_mutex);
+        auto* entry = findEntry(handle);
+        if (!entry || !entry->decoder) return nullptr;
+        filePath = entry->path;
+        info = entry->info;
+        packedAlpha = entry->packedAlpha;
+    }
+    // m_mutex released — decode is now lock-free.
+
+    // Export decodes on its own slot (see m_exportDecoders).
+    auto scrubSlot = forExport ? getExportDecoder(handle)
+                               : getScrubDecoder(handle);
+
+    // DecodedFrame plane pointers remain owned by VideoDecoder until its next
+    // decode/seek. Keep this lock across decoding, hardware transfer, and
+    // sws_scale so another render consumer cannot invalidate those planes or
+    // concurrently enter the same cached SwsContext.
+    std::unique_lock scrubLock(scrubSlot->mutex);
+    if (scrubSlot->retired || !revision || !revision->current.load())
+        return nullptr;
+    // A repeated source frame (24p in a 30p sequence, slow motion, the two
+    // neighbours Optical Flow reads): the decoder already sits past it, so
+    // decoding it again means a keyframe seek and a decode forward. Export
+    // decodes never reach the shared cache, so the slot keeps the newest few.
+    if (forExport) {
+        for (const auto& recent : scrubSlot->recentExactFrames)
+            if (recent->frameNumber == frameNumber && recent->tier == tier &&
+                recent->hasRgba16f() == deepColor)
+                return recent;
+    }
+    // Opened here, under the lock the decode holds: a still image's decoder
+    // is released right after its decode (live file replace), so a request
+    // that queued behind that decode must reopen it, not fail.
+    if (!scrubSlot->state.decoder) {
+        if (forExport)
+            openExportDecoder(scrubSlot->state, handle, filePath, info, m_pictureMemory);
+        else
+            openScrubDecoder(scrubSlot->state, handle, filePath, info);
+    }
+    if (!scrubSlot->state.decoder)
+        return nullptr;
+    auto& scrubState = scrubSlot->state;
+    const bool freshProbe = revision->needsProbe.load();
+    if (freshProbe) {
+        info = scrubState.decoder->info();
+        packedAlpha = info.packedAlpha;
+    }
+
+    // Build a PrefetchTask so we can reuse decodePrefetchFrame/convertDecodedToCache
+    PrefetchTask scrubTask;
+    scrubTask.handle = handle;
+    scrubTask.filePath = filePath;
+    scrubTask.frameNumber = frameNumber;
+    scrubTask.tier = tier;
+    scrubTask.fps = info.fps > 0 ? info.fps : 30.0;
+    scrubTask.info = info;
+    scrubTask.packedAlpha = packedAlpha;
+    // Exact means "decode this requested frame now", not "ignore the
+    // monitor's resolution selector". Full already maps to native source
+    // dimensions; forcing a paused Half request to native mislabeled the
+    // resulting texture as Half and collided with the real Half cache entry.
+    scrubTask.exportFullRes = forExport && tier == ResolutionTier::Full;
+    scrubTask.deepColor = deepColor;
+
+    // Scrub decodes convert on the CPU: their cost is the decode itself, and
+    // a GPU convert gained nothing there. Export with gpuConvert (a hardware
+    // encoder) converts on the GPU, the prefetch workers' path: at export
+    // sizes the CPU conversion was the larger half of each source frame's
+    // cost. The export slot then waits for that GPU work before returning,
+    // so nothing can read the texture before it is written (a GPU convert
+    // without that wait once let export's first frame read a stale texture).
+    std::shared_ptr<CachedFrame> result;
+    if (forExport) {
+        ExportStageTimer timer(exportStageTimes().exactDecodeUs);
+        const bool gpuConvert = purpose != InlineDecode::Export;
+        if (gpuConvert && !scrubSlot->exportGpu && GpuContext::get().isInitialized()) {
+            auto gpu = std::make_shared<WorkerGpuState>();
+            if (initWorkerGpuState(*gpu, "export decoder"))
+                scrubSlot->exportGpu = std::move(gpu);
+        }
+        WorkerGpuState* gpu = gpuConvert ? scrubSlot->exportGpu.get() : nullptr;
+        result = decodePrefetchFrame(scrubState, scrubTask, gpu);
+        if (gpu)
+            gpu->waitForPending();
+    } else {
+        result = decodePrefetchFrame(scrubState, scrubTask);
+    }
+    if (forExport && result) {
+        // Nothing blends deep-colour frames, and each takes 8 bytes a pixel.
+        auto& recent = scrubSlot->recentExactFrames;
+        const size_t keep = deepColor ? 1 : ScrubDecoderSlot::kRecentExactFrames;
+        while (recent.size() >= keep) recent.pop_front();
+        recent.push_back(result);
+    }
+    scrubLock.unlock();
+    if (freshProbe) acceptFreshProbe(handle, revision, info);
+    return revision->current.load() ? result : nullptr;
 }
 
 std::shared_ptr<CachedFrame> MediaPool::peekExactFrame(
@@ -576,6 +622,7 @@ std::shared_ptr<CachedFrame> MediaPool::tryGetExactFrame(
     if (frameNumber < 0) frameNumber = 0;
 
     m_cache->setPlayhead(handle, frameNumber);
+    notePlaybackRequest(handle, frameNumber);
     auto cached = m_cache->get(handle, frameNumber, tier);
     if (cached) {
         m_perf.cacheHits.fetch_add(1, std::memory_order_relaxed);
@@ -650,6 +697,7 @@ std::shared_ptr<CachedFrame> MediaPool::tryGetFrame(
     // Previously missing from tryGetFrame — eviction was blind during
     // playback and could evict freshly prefetched ahead-of-playhead frames.
     m_cache->setPlayhead(handle, frameNumber);
+    notePlaybackRequest(handle, frameNumber);
 
     // Helper: update last-good-frame and return.  Ensures tryGetFrame
     // NEVER returns a frame older than the most recent one shown for

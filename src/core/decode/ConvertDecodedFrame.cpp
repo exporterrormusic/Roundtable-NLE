@@ -72,6 +72,24 @@ void acquirePixels(CachedFrame& cached, PixelBufferPool* pool, size_t bytes)
         cached.pixels.resize(bytes);
 }
 
+/// The scaler that comes closest to what the GPU makes of the same picture
+/// (shaders/yuv_to_rgb.glsl), as the frame cache mixes the two. swscale's quick
+/// modes take a third of the time, but edges come out in visibly other colours.
+SwsContext* createBgraContext(int srcW, int srcH, int srcFmt, int dstW, int dstH,
+                              int threads)
+{
+    constexpr int kExact = SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+    if (dstW < srcW || dstH < srcH)
+        return createSwsContext(srcW, srcH, srcFmt, dstW, dstH, AV_PIX_FMT_BGRA,
+                                SWS_AREA | kExact, threads);
+    // Approximate the GPU's linear chroma sampling with a cubic filter.
+    // SWS_BILINEAR shifts 4:2:0 chroma by half a row here. Keep the outer
+    // taps small at high-contrast edges (Nv12ConverterTest's patchwork).
+    constexpr double kLinear[2] = {0.45, 0.22};
+    return createSwsContext(srcW, srcH, srcFmt, dstW, dstH, AV_PIX_FMT_BGRA,
+                            SWS_BICUBIC | kExact, threads, kLinear);
+}
+
 } // namespace
 
 bool convertDecodedToBgra(const DecodedFrame& decoded,
@@ -111,16 +129,14 @@ bool convertDecodedToBgra(const DecodedFrame& decoded,
                 sws_freeContext(static_cast<SwsContext*>(sws.ctx));
                 sws.ctx = nullptr;
             }
-            ctx = createSwsContext(w, h, srcFmt, dstW, dstH, AV_PIX_FMT_BGRA,
-                                   SWS_FAST_BILINEAR, swsThreads);
+            ctx = createBgraContext(w, h, srcFmt, dstW, dstH, swsThreads);
             if (ctx) {
                 // Per-source colourspace (Phase 4.1).  swscale defaults to
                 // BT.601 for everything; instead we derive the matrix + range
                 // from the source's tags (resolveColorConversion) so SD/BT.601,
                 // full-range JPEG, and BT.2020 content convert correctly rather
-                // than all being forced through 709-limited.  The GPU convert
-                // path runs only for the 709-limited-SDR case (see the gate in
-                // convertDecodedToCacheGpu) and defers everything else here, so
+                // than all being forced through 709-limited.  The GPU's
+                // shaders get the same matrix and range (Nv12Converter), so
                 // a clip's frames never mix matrices across the CPU/GPU cache
                 // boundary.  dstRange=1 = full-range RGB out (unchanged).
                 if (srcFmt != AV_PIX_FMT_BGRA && srcFmt != AV_PIX_FMT_RGBA) {

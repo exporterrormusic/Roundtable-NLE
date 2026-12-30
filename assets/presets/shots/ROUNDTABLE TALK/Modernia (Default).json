@@ -31,9 +31,29 @@
       "stance": "default",
       "animation": "idle",
       "isTalking": true,
-      "posX": 0.260861,
-      "posY": 0.943383,
-      "scale": 2.045984,
+      "posX": 0.261000,
+      "posY": 0.943000,
+      "scale": 2.046000,
+      "rotation": 0.000000,
+      "flipX": false,
+      "flipY": false,
+      "opacity": 1.000000,
+      "cropLeft": 0.000000,
+      "cropRight": 0.000000,
+      "cropTop": 0.000000,
+      "cropBottom": 0.000000,
+      "blur": 0.000000,
+      "visible": false
+    },
+    {
+      "characterName": "Marian_ Queen",
+      "outfit": "default",
+      "stance": "default",
+      "animation": "idle",
+      "isTalking": true,
+      "posX": 0.289674,
+      "posY": 0.875538,
+      "scale": 1.923767,
       "rotation": 0.000000,
       "flipX": false,
       "flipY": false,
@@ -47,6 +67,7 @@
     }
   ],
   "layerOrder": [
+    {"type": "ch", "index": 1},
     {"type": "ch", "index": 0},
     {"type": "bg", "index": 0}
   ]

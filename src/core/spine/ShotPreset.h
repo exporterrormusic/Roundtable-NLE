@@ -342,9 +342,6 @@ public:
     /// List all preset keys ("show/name" / "name").
     [[nodiscard]] std::vector<std::string> presetNames() const;
 
-    /// Bare shot names within a single show namespace.
-    [[nodiscard]] std::vector<std::string> namesForShow(const std::string& show) const;
-
     /// All presets (for iteration without per-name loads).
     [[nodiscard]] const std::vector<std::pair<std::string, ShotPreset>>&
         allPresets() const noexcept { return m_presets; }

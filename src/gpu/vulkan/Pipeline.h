@@ -11,12 +11,21 @@
 #include <vulkan/vulkan.h>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 
 namespace rt {
 
 class Device;
+
+/// The compiled shader called `name` ("blur.comp.spv"): the build tree's, else
+/// one near the folder the app runs in. Empty when there is none.
+[[nodiscard]] std::filesystem::path findShader(std::string_view name);
+
+/// findShader() + a module the caller destroys. VK_NULL_HANDLE (logged) when
+/// the shader is missing or the driver refuses it.
+[[nodiscard]] VkShaderModule loadShaderModule(VkDevice device, std::string_view name);
 
 /// Configuration for creating a graphics pipeline.
 struct GraphicsPipelineConfig
@@ -104,11 +113,6 @@ public:
 
     /// Create a compute pipeline.
     VkPipeline createComputePipeline(const ComputePipelineConfig& config);
-
-    // ── Cache ───────────────────────────────────────────────────────────
-
-    /// Save pipeline cache to disk for faster startup next time.
-    bool savePipelineCache(const std::filesystem::path& path);
 
 private:
     VkDevice                        m_device{VK_NULL_HANDLE};

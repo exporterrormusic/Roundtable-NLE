@@ -53,6 +53,12 @@ struct PerformanceProfile
     size_t frameCacheMaxEntries   = 0;
     size_t diskCacheBudgetBytes   = 0;
 
+    /// The most memory software decoders' pictures may take in buffers the GPU
+    /// reads directly (GpuPictureMemory). Beyond it a decoder uses memory of
+    /// its own, and every picture gets copied. 4K ProRes 4444 takes 66 MB per
+    /// picture, about three pictures per file being played.
+    size_t pictureMemoryBytes     = 512ull * 1024 * 1024;
+
     // ── Background work ───────────────────────────────────────────────────
     size_t thumbnailThreads    = 2;   ///< ThumbnailGenerator default thread count
     size_t diskWriteQueueDepth = 30;  ///< DiskFrameCache write-queue cap (each entry pins a GPU texture ~8 MB)

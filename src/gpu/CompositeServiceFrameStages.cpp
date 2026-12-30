@@ -15,6 +15,7 @@
 // Media / timeline
 #include "cache/FrameCache.h"
 #include "cache/SegmentRenderCache.h"
+#include "playback/ClipRateHint.h"
 #include "playback/FrameFallbackPolicy.h"
 #include "playback/MediaPool.h"
 #include "playback/SnapshotPublisher.h"
@@ -434,17 +435,19 @@ void CompositeService::warmNewShotClips(FrameState& r)
                         ++unopenedCount;
                         continue;
                     }
-                    auto handle = m_mediaPool->open(mp);
-                    if (handle != 0) {
-                        const int64_t clipTickOffset = (tick - clip->timelineIn()) + clip->sourceIn();
-                        const auto info = m_mediaPool->getInfo(handle);
-                        const double srcFps = (info && info->fps > 0.0)
-                                              ? info->fps
-                                              : (videoClip->sourceFps() > 0.0
-                                                 ? videoClip->sourceFps() : 30.0);
-                        const double secs = static_cast<double>(clipTickOffset)
-                                            / static_cast<double>(rt::kTicksPerSecond);
-                        const int64_t srcFrame = std::llround(secs * srcFps);
+                    const auto handle = m_mediaPool->open(mp);
+                    const auto info = handle != 0 ? m_mediaPool->getInfo(handle) : nullptr;
+                    if (info) {
+                        // The picture the render will ask for, also in a
+                        // sped-up clip, and how the clip goes on from there.
+                        const auto mapped =
+                            mapTickToSourceFrame(*videoClip, tick, info.get());
+                        const bool temporal = blendsNeighbours(*videoClip, mapped);
+                        int64_t shown = temporal ? mapped.lowerFrame : mapped.frame;
+                        const auto keyframe = noteVideoClipRate(
+                            *m_mediaPool, handle, *videoClip, tick, mapped, shown,
+                            temporal, info.get());
+                        if (keyframe && !r.stillMode) shown = *keyframe;
                         // Match the live composite path (charVideoTier):
                         // forceFullResolution wins, otherwise playbackTier().
                         // Previously characters were pinned to Half here,
@@ -459,24 +462,14 @@ void CompositeService::warmNewShotClips(FrameState& r)
                                ? ResolutionTier::Full
                                : requestTier)
                             : requestTier;
-                        if (!m_mediaPool->isFrameCached(handle, srcFrame, warmTier)) {
-                            // Two-stage prefetch on shot boundary: a small
-                            // *urgent* batch (the current + previous frame)
-                            // followed by a non-urgent fan-out for the next
-                            // half-second.  The previous version requested
-                            // count=8 urgent per new clip, which at a typical
-                            // multi-clip boundary (2-3 new clips + Spine
-                            // atlas upload happening in parallel) flooded
-                            // NVDEC + the graphics queue with ~16-24
-                            // simultaneous urgent decodes and tripped TDR.
-                            // The urgent pair guarantees the frame we are
-                            // about to composite is hot; the deferred batch
-                            // covers the upcoming playhead motion without
-                            // sharing a single contention window.
-                            m_mediaPool->schedulePrefetch(handle, srcFrame - 1,
-                                /*count=*/2, /*urgent=*/true, warmTier);
-                            m_mediaPool->schedulePrefetch(handle, srcFrame + 1,
-                                /*count=*/6, /*urgent=*/false, warmTier);
+                        if (!m_mediaPool->isFrameCached(handle, shown, warmTier)) {
+                            // The picture due now is urgent, the few after it
+                            // are not (schedulePrefetch marks only the first).
+                            // Eight urgent decodes for each of the 2-3 new
+                            // clips of a cut, beside a Spine atlas upload,
+                            // once flooded the GPU until it reset (TDR).
+                            m_mediaPool->schedulePrefetch(handle, shown,
+                                /*count=*/7, /*urgent=*/true, warmTier);
                             ++uncachedCount;
                         }
                     }
@@ -509,10 +502,6 @@ void CompositeService::warmNewShotClips(FrameState& r)
             ++it;
         }
     #endif
-    }
-
-    if (!isNestedRecursion && m_mediaPool) {
-        m_mediaPool->scheduler().setPlayhead(tick);
     }
 
     auto shotBoundaryT1 = std::chrono::high_resolution_clock::now();
@@ -735,10 +724,7 @@ void CompositeService::resolveLayers(FrameState& r)
                     // wasted prefetch + a cache miss on the real frame.
                     const auto mapped =
                         mapTickToSourceFrame(*vc, atTick, info.get());
-                    bool temporal =
-                        vc->timeInterpolation() != TimeInterpolation::FrameSampling &&
-                        mapped.blendPhase > 0.000001 &&
-                        mapped.lowerFrame != mapped.upperFrame;
+                    bool temporal = blendsNeighbours(*vc, mapped);
                     int64_t primary = temporal
                         ? mapped.lowerFrame : mapped.frame;
                     // Live playback of a very fast clip shows its keyframe

@@ -1,5 +1,6 @@
 #include "playback/PlaybackScheduler.h"
 #include "playback/PlaybackTelemetry.h"
+#include "playback/PreviewSize.h"
 #include "cache/FrameCache.h"
 
 #include <gtest/gtest.h>
@@ -8,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <initializer_list>
 #include <mutex>
 #include <thread>
@@ -529,6 +531,89 @@ TEST(PlaybackSchedulerTest, ProducerHonorsExplicitPendingAndBlankOutcomes)
     EXPECT_EQ(producer.lastProducedFrame(), blankFrame);
 
     producer.stop();
+}
+
+TEST(PlaybackSchedulerTest, PreviewSizeKeepsTheShapeOfTheSequence)
+{
+    EXPECT_EQ(previewSize(1920, 1080, 1), (PreviewSize{1920, 1080}));
+    EXPECT_EQ(previewSize(3840, 2160, 2), (PreviewSize{1920, 1080}));
+    EXPECT_EQ(previewSize(2160, 3840, 1), (PreviewSize{2160, 3840}));
+    EXPECT_EQ(previewSize(2160, 3840, 4), (PreviewSize{540, 960}));
+    // Above 4K it is brought down to 4K, whichever way round it lies.
+    EXPECT_EQ(previewSize(7680, 4320, 1), (PreviewSize{3840, 2160}));
+    EXPECT_EQ(previewSize(4320, 7680, 1), (PreviewSize{2160, 3840}));
+    EXPECT_EQ(previewSize(4096, 2160, 1), (PreviewSize{3840, 2025}));
+    EXPECT_EQ(previewSize(4000, 4000, 1), (PreviewSize{2160, 2160}));
+    // And never too small to draw.
+    EXPECT_EQ(previewSize(100, 100, 4), (PreviewSize{64, 64}));
+    EXPECT_EQ(previewSize(256, 144, 8), (PreviewSize{64, 36}));
+    EXPECT_EQ(previewSize(0, 0, 0), (PreviewSize{64, 64}));
+}
+
+/// Answers every request at once with an empty picture of the size asked for.
+struct SizeRecorder
+{
+    std::atomic<uint32_t> width{0}, height{0};
+    std::function<bool(uint32_t width)> late{[](uint32_t) { return false; }};
+
+    void attach(FrameProducer& producer)
+    {
+        producer.setCompositeResultCallback(
+            [this](int64_t tick, uint32_t w, uint32_t h, bool, bool) {
+                width = w;
+                height = h;
+                RenderResult result;
+                result.timelineTick = tick;
+                result.status = RenderResultStatus::Ready;
+                result.frame = std::make_shared<CachedFrame>();
+                result.frame->width = w;
+                result.frame->height = h;
+                result.diagnostics.provisionalSource = late(w);
+                return result;
+            });
+    }
+};
+
+bool playOneFrame(FrameProducer& producer, int64_t tick)
+{
+    producer.requestFrame(tick);
+    std::shared_ptr<CachedFrame> frame;
+    int64_t shown = 0;
+    return producer.waitForFrame(std::chrono::seconds(2)) && producer.consumeFrame(frame, shown);
+}
+
+TEST(PlaybackSchedulerTest, ProducerDrawsAVerticalSequenceInItsOwnShape)
+{
+    FrameProducer producer;
+    SizeRecorder recorder;
+    recorder.attach(producer);
+    producer.setOutputResolution(2160, 3840, 1);
+    producer.start();
+    ASSERT_TRUE(playOneFrame(producer, 0));
+    producer.stop();
+    EXPECT_EQ(recorder.width.load(), 2160u);
+    EXPECT_EQ(recorder.height.load(), 3840u);
+}
+
+TEST(PlaybackSchedulerTest, LateSourcePicturesLowerAutoQuality)
+{
+    for (const bool automatic : {true, false}) {
+        FrameProducer producer;
+        SizeRecorder recorder;
+        recorder.late = [](uint32_t width) { return width > 960; };
+        recorder.attach(producer);
+        std::atomic<int> announced{0};
+        producer.setAdaptiveTierCallback([&](int divisor) { announced = divisor; });
+        producer.setOutputResolution(1920, 1080, 1);
+        producer.setAdaptiveEnabled(automatic);
+        producer.start();
+        for (int64_t tick = 0; tick < 150; ++tick)
+            ASSERT_TRUE(playOneFrame(producer, tick));
+        producer.stop();
+        EXPECT_EQ(announced.load(), automatic ? 2 : 0);
+        EXPECT_EQ(producer.currentDivisor(), automatic ? 2 : 1);
+        EXPECT_EQ(recorder.width.load(), automatic ? 960u : 1920u);
+    }
 }
 
 TEST(PlaybackTelemetryTest, AggregatesNormalizesAndResetsAWindow)

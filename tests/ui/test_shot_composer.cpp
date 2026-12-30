@@ -15,6 +15,7 @@
 #include "ai/ScriptMatcher.h"
 #include "panels/characters/ShotComposer.h"
 #include "panels/characters/PuppetLibrary.h"
+#include "panels/library/LibraryImport.h"
 #include "../gpu/IndexedVideoFixture.h"
 #include "../support/StallGuard.h"
 
@@ -1262,6 +1263,62 @@ TEST_F(ShotComposerUITest, CharacterFilterUsesCustomPuppetsRestingFace)
     const QImage portrait = items.first()->icon().pixmap(96, 96).toImage();
     ASSERT_FALSE(portrait.isNull());
     EXPECT_EQ(portrait.pixelColor(48, 48), QColor(Qt::cyan));
+}
+
+TEST_F(ShotComposerUITest, LibraryPicturesAreReadBehindTheWindow)
+{
+    const QString originalDir = QDir::currentPath();
+    const auto restoreDir = qScopeGuard([&] { QDir::setCurrent(originalDir); });
+    ASSERT_TRUE(QDir::setCurrent(m_presetsDir.path()));
+    ASSERT_TRUE(QDir().mkpath("assets/backgrounds/Set"));
+    QImage picture(3840, 2160, QImage::Format_RGB32);
+    picture.fill(Qt::red);
+    ASSERT_TRUE(picture.save("assets/backgrounds/wall.png"));
+    picture.fill(Qt::blue);
+    ASSERT_TRUE(picture.save("assets/backgrounds/Set/sky.bmp"));
+
+    const auto shown = [](const QListWidget* list, const QString& name) {
+        const auto items = list->findItems(name, Qt::MatchExactly);
+        return items.size() == 1 ? items[0]->icon().pixmap(280).toImage() : QImage();
+    };
+    const auto color = [&](const QListWidget* list, const QString& name) {
+        const QImage icon = shown(list, name);
+        return icon.isNull() ? QColor() : icon.pixelColor(icon.rect().center());
+    };
+    auto* backgrounds = m_panel->backgroundLibrary();
+    m_panel->refreshBackgroundLibrary();
+    ASSERT_EQ(backgrounds->count(), 3);   // with the folder's heading
+    EXPECT_EQ(color(backgrounds, "wall").alpha(), 0) << "the window waited for the picture";
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return color(backgrounds, "wall") == QColor(Qt::red) && color(backgrounds, "sky") == QColor(Qt::blue);
+    }));
+    EXPECT_EQ(shown(backgrounds, "wall").width(), 280);
+
+    m_panel->refreshBackgroundLibrary();
+    EXPECT_EQ(color(backgrounds, "wall"), QColor(Qt::red)) << "read again, though it is known";
+    picture.fill(Qt::green);
+    ASSERT_TRUE(picture.save("assets/backgrounds/wall.png"));
+    m_panel->refreshBackgroundLibrary();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return color(backgrounds, "wall") == QColor(Qt::green); }));
+
+    PuppetManifest puppet;
+    puppet.folderName = puppet.displayName = "Actor";
+    puppet.variantOrder << "Default/Idle";
+    puppet.variants["Default/Idle"].faces[0] = "assets/backgrounds/wall.png";
+    ASSERT_TRUE(puppetlib::save(puppet));
+    emit library::changes().filesChanged({QDir().absoluteFilePath("assets/png_characters/Actor/puppet.json")});
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return color(m_panel->puppetLibrary(), "Actor\n(puppet)") == QColor(Qt::green);
+    }));
+
+#ifdef ROUNDTABLE_HAS_FFMPEG
+    ASSERT_TRUE(QDir().mkpath("assets/videos"));
+    ASSERT_TRUE(rt_test::writeIndexedVideo("assets/videos/clip.mp4"));
+    emit library::changes().filesChanged({QDir().absoluteFilePath("assets/videos/clip.mp4")});
+    ASSERT_EQ(m_panel->videoLibrary()->count(), 1);
+    EXPECT_EQ(color(m_panel->videoLibrary(), "clip").alpha(), 0) << "the window waited for the video";
+    ASSERT_TRUE(QTest::qWaitFor([&] { return color(m_panel->videoLibrary(), "clip").alpha() == 255; }));
+#endif
 }
 
 TEST_F(ShotComposerUITest, NoMoveIsSavedPerPuppet)

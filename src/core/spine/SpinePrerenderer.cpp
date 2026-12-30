@@ -59,35 +59,34 @@ PrerenderResult SpinePrerenderer::render(const PrerenderJob& job,
     return renderCPU(job, std::move(progress));
 }
 
-// ─── GPU rendering path (SpineRenderer + Vulkan readback) ───────────────────
+// ─── What both rendering paths start with ───────────────────────────────────
 
-PrerenderResult SpinePrerenderer::renderGPU(const PrerenderJob& job,
-                                             PrerenderProgressFn progress)
+/// Loads the character, starts its animation and measures the room it takes
+/// over the whole of it. False: `result.error` says why not.
+static bool prepareCharacter(const std::string& assetsDir, const PrerenderJob& job,
+                             SpineEngine& engine, PrerenderResult& result,
+                             float& bx, float& by, float& bw, float& bh)
 {
-    PrerenderResult result;
-    result.outputPath = job.outputPath;
-
     // ── 1. Load skeleton ────────────────────────────────────────────────
-    SpineEngine engine;
-    auto paths = SpineEngine::resolvePaths(m_assetsDir, job.characterName,
+    auto paths = SpineEngine::resolvePaths(assetsDir, job.characterName,
                                             job.outfit, CharacterStance::Default);
     if (!paths.valid) {
         result.error = "Failed to resolve skeleton paths for " + job.characterName;
         spdlog::error("SpinePrerenderer: {}", result.error);
-        return result;
+        return false;
     }
 
     if (!engine.loadSkeleton(paths.skelPath, paths.atlasPath)) {
         result.error = "Failed to load skeleton: " + paths.skelPath;
         spdlog::error("SpinePrerenderer: {}", result.error);
-        return result;
+        return false;
     }
 
     // ── 2. Set animation and get duration ───────────────────────────────
     if (!engine.animation().hasAnimation(job.animationName)) {
         result.error = "Animation not found: " + job.animationName;
         spdlog::error("SpinePrerenderer: {}", result.error);
-        return result;
+        return false;
     }
 
     engine.animation().setBodyAnimation(job.animationName, false); // non-looping for render
@@ -111,7 +110,7 @@ PrerenderResult SpinePrerenderer::renderGPU(const PrerenderJob& job,
         // Some animations (talk_end) have 0 duration — skip silently
         result.error = "Animation has zero duration: " + job.animationName;
         spdlog::warn("SpinePrerenderer: {}", result.error);
-        return result;
+        return false;
     }
 
     result.duration = animDuration;
@@ -132,7 +131,6 @@ PrerenderResult SpinePrerenderer::renderGPU(const PrerenderJob& job,
                 ? (static_cast<float>(s) / static_cast<float>(samples)) * animDuration
                 : 0.0f;
             engine.evaluateAtTime(t, job.isTalking ? t : 0.0f);
-            float bx, by, bw, bh;
             engine.getBounds(bx, by, bw, bh);
             if (bx < envMinX)       envMinX = bx;
             if (by < envMinY)       envMinY = by;
@@ -140,16 +138,31 @@ PrerenderResult SpinePrerenderer::renderGPU(const PrerenderJob& job,
             if (by + bh > envMaxY)  envMaxY = by + bh;
         }
     }
-    float bx = envMinX;
-    float by = envMinY;
-    float bw = envMaxX - envMinX;
-    float bh = envMaxY - envMinY;
+    bx = envMinX;
+    by = envMinY;
+    bw = envMaxX - envMinX;
+    bh = envMaxY - envMinY;
 
     if (bw < 1.0f || bh < 1.0f) {
         result.error = "Degenerate skeleton bounds";
         spdlog::error("SpinePrerenderer: {}", result.error);
-        return result;
+        return false;
     }
+    return true;
+}
+
+// ─── GPU rendering path (SpineRenderer + Vulkan readback) ───────────────────
+
+PrerenderResult SpinePrerenderer::renderGPU(const PrerenderJob& job,
+                                             PrerenderProgressFn progress)
+{
+    PrerenderResult result;
+    result.outputPath = job.outputPath;
+
+    SpineEngine engine;
+    float bx, by, bw, bh;
+    if (!prepareCharacter(m_assetsDir, job, engine, result, bx, by, bw, bh)) return result;
+    const float animDuration = result.duration;
 
     spdlog::info("SpinePrerenderer: envelope bounds x={:.0f} y={:.0f} w={:.0f} h={:.0f} (sampled)",
                  bx, by, bw, bh);
@@ -553,82 +566,9 @@ PrerenderResult SpinePrerenderer::renderCPU(const PrerenderJob& job,
     PrerenderResult result;
     result.outputPath = job.outputPath;
 
-    // ── 1. Load skeleton ────────────────────────────────────────────────
     SpineEngine engine;
-    auto paths = SpineEngine::resolvePaths(m_assetsDir, job.characterName,
-                                            job.outfit, CharacterStance::Default);
-    if (!paths.valid) {
-        result.error = "Failed to resolve skeleton paths for " + job.characterName;
-        spdlog::error("SpinePrerenderer: {}", result.error);
-        return result;
-    }
-
-    if (!engine.loadSkeleton(paths.skelPath, paths.atlasPath)) {
-        result.error = "Failed to load skeleton: " + paths.skelPath;
-        spdlog::error("SpinePrerenderer: {}", result.error);
-        return result;
-    }
-
-    // ── 2. Set animation and get duration ───────────────────────────────
-    if (!engine.animation().hasAnimation(job.animationName)) {
-        result.error = "Animation not found: " + job.animationName;
-        spdlog::error("SpinePrerenderer: {}", result.error);
-        return result;
-    }
-
-    engine.animation().setBodyAnimation(job.animationName, false);
-
-    // If rendering a talking variant, start the talk track
-    if (job.isTalking) {
-        engine.animation().startTalking();
-    }
-
-    auto animInfos = engine.animation().listAnimations();
-    float animDuration = 0.0f;
-    for (const auto& ai : animInfos) {
-        if (ai.name == job.animationName) {
-            animDuration = ai.duration;
-            break;
-        }
-    }
-
-    if (animDuration <= 0.0f) {
-        result.error = "Animation has zero duration: " + job.animationName;
-        spdlog::warn("SpinePrerenderer: {}", result.error);
-        return result;
-    }
-
-    result.duration = animDuration;
-    result.frameCount = static_cast<int64_t>(std::ceil(animDuration * job.fps));
-    if (result.frameCount < 1) result.frameCount = 1;
-
-    // ── 3. Determine render dimensions from envelope bounds ─────────────
-    // Sample bounds across the ENTIRE animation (same as GPU path).
-    float envMinX =  1e9f, envMinY =  1e9f;
-    float envMaxX = -1e9f, envMaxY = -1e9f;
-    {
-        const int samples = std::max(30, static_cast<int>(animDuration * 30.0f));
-        for (int s = 0; s <= samples; ++s) {
-            float t = (animDuration > 0.0f)
-                ? (static_cast<float>(s) / static_cast<float>(samples)) * animDuration
-                : 0.0f;
-            engine.evaluateAtTime(t, job.isTalking ? t : 0.0f);
-            float bx2, by2, bw2, bh2;
-            engine.getBounds(bx2, by2, bw2, bh2);
-            if (bx2 < envMinX)        envMinX = bx2;
-            if (by2 < envMinY)        envMinY = by2;
-            if (bx2 + bw2 > envMaxX)  envMaxX = bx2 + bw2;
-            if (by2 + bh2 > envMaxY)  envMaxY = by2 + bh2;
-        }
-    }
-    float bx = envMinX;
-    float by = envMinY;
-    float bw = envMaxX - envMinX;
-    float bh = envMaxY - envMinY;
-    if (bw < 1.0f || bh < 1.0f) {
-        result.error = "Degenerate skeleton bounds";
-        return result;
-    }
+    float bx, by, bw, bh;
+    if (!prepareCharacter(m_assetsDir, job, engine, result, bx, by, bw, bh)) return result;
 
     uint32_t renderW = static_cast<uint32_t>(std::ceil(bw * (1.0f / job.paddingFactor)));
     uint32_t renderH = static_cast<uint32_t>(std::ceil(bh * (1.0f / job.paddingFactor)));

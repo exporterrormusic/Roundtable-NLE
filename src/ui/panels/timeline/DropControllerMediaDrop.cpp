@@ -3,9 +3,12 @@
 
 #include <volk.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <set>
+#include <string>
+#include <utility>
 
 #include "panels/timeline/DropController.h"
 #include "panels/timeline/TimelineWorkspace.h"
@@ -74,6 +77,7 @@
 #include "spine/ModelManager.h"
 #endif
 
+#include <QDir>
 #include <QDockWidget>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -111,6 +115,156 @@ static size_t topVideoInsertIndex(Timeline* tl)
     }
     return 0;
 }
+
+namespace {
+
+/// Height of the first real track, 0 if there is none. New tracks take it
+/// over: Track's own 80 px tower over collapsed neighbours, and as the first
+/// track one would make rebuildTracks() scale every divider with it.
+float neighbourTrackHeight(const Timeline& timeline)
+{
+    for (size_t i = 0; i < timeline.trackCount(); ++i) {
+        const Track* track = timeline.track(i);
+        if (track && !track->isDivider() && track->height() >= 1.0f) return track->height();
+    }
+    return 0.0f;
+}
+
+/// A new track for what was dropped. Video goes on top if it was dropped
+/// above all video.
+Track* addDropTrack(Timeline& timeline, bool audio, bool aboveVideo)
+{
+    const float height = neighbourTrackHeight(timeline);
+    if (!audio && aboveVideo) {
+        auto track = std::make_unique<Track>(TrackType::Video, "");
+        if (height >= 1.0f) track->setHeight(height);
+        return timeline.insertTrack(topVideoInsertIndex(&timeline), std::move(track));
+    }
+    Track* track = audio ? timeline.addAudioTrack("A1") : timeline.addVideoTrack("V1");
+    if (track && height >= 1.0f) track->setHeight(height);
+    return track;
+}
+
+/// No sequence is open: offers to make one that suits this file.
+void offerSequenceFor(TimelineWorkspace* ws, const QString& filePath,
+                      int64_t atTick, size_t trackIndex)
+{
+    uint32_t fileW = 0, fileH = 0;
+    double fileFps = 30.0;
+    if (ws->mediaPool()) {
+        uint64_t h = ws->mediaPool()->open(filePath.toStdString());
+        if (h != 0) {
+            const auto info = ws->mediaPool()->getInfo(h);
+            if (info) {
+                fileW = info->width;
+                fileH = info->height;
+                if (info->fps > 0.0) fileFps = info->fps;
+            }
+        }
+    }
+    QString resolutionStr = (fileW > 0 && fileH > 0)
+        ? QString("%1 x %2").arg(fileW).arg(fileH)
+        : QString("Unknown");
+    QString fpsStr = QString::number(fileFps, 'f', 2);
+    auto result = QMessageBox::question(
+        ws->timelinePanel(), "Create Sequence",
+        QString("No sequence is open.\n\n"
+                "Do you want to create a new sequence with this media?\n\n"
+                "File: %1\n"
+                "Resolution: %2\n"
+                "Frame rate: %3 fps\n\n"
+                "A new project will be created automatically.")
+            .arg(QFileInfo(filePath).fileName())
+            .arg(resolutionStr).arg(fpsStr),
+        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes);
+    if (result == QMessageBox::Yes)
+        emit ws->requestNewProjectForMedia(filePath, atTick, trackIndex);
+}
+
+/// A pre-rendered video of a character. A clip made from one knows its
+/// character, and can switch between the silent and the talking version.
+struct CharacterVideo
+{
+    std::string name;       ///< empty: an ordinary file
+    std::string outfit, animation;
+    std::string mutePath, talkPath;
+    bool  talking{false};
+    float posX{0.0f}, posY{0.0f}, scale{1.0f}, opacity{1.0f};
+
+    void applyTo(VideoClip& clip) const
+    {
+        if (name.empty()) return;
+        clip.setCharacterName(name);
+        clip.setVideoMutePath(mutePath);
+        clip.setVideoTalkPath(talkPath);
+        clip.setOutfit(outfit);
+        clip.setAnimationName(animation);
+        clip.setTalking(talking);
+        clip.positionX().setDefaultValue(posX);
+        clip.positionY().setDefaultValue(posY);
+        clip.scaleX().setDefaultValue(scale);
+        clip.scaleY().setDefaultValue(scale);
+        clip.opacity().setDefaultValue(opacity);
+    }
+};
+
+CharacterVideo recogniseCharacterVideo(const QString& filePath, ShotPresetManager* presets)
+{
+    CharacterVideo out;
+    const auto& known = videoCharacterFiles();
+    if (const auto it = known.find(QFileInfo(filePath).fileName().toLower().toStdString());
+        it != known.end()) {
+        out.name     = it->second.charName;
+        out.mutePath = it->second.mutePath;
+        out.talkPath = it->second.talkPath;
+    } else {
+        // AnimationVideoCache keeps its files under
+        // assets/converted/{format}/{character}/{outfit}/{animation}[_talk].ext
+        const std::string path = QDir::fromNativeSeparators(filePath).toStdString();
+        const std::string root = "assets/converted/", talk = "_talk";
+        if (size_t at = path.find(root); at != std::string::npos) {
+            at += root.size();
+            const auto nextFolder = [&path, &at]() -> std::string {
+                const size_t slash = path.find('/', at);
+                if (slash == std::string::npos || slash == at) return {};
+                const size_t from = std::exchange(at, slash + 1);
+                return path.substr(from, slash - from);
+            };
+            if (!nextFolder().empty()) out.name = nextFolder();
+            if (!out.name.empty()) out.outfit = nextFolder();
+            if (!out.outfit.empty()) {
+                const std::string folder = path.substr(0, at), file = path.substr(at);
+                const size_t dot = std::min(file.rfind('.'), file.size());
+                std::string stem = file.substr(0, dot);
+                const std::string extension = file.substr(dot);
+                out.talking = stem.size() > talk.size() && stem.ends_with(talk);
+                if (out.talking) stem.resize(stem.size() - talk.size());
+                out.animation = stem;
+                out.mutePath  = folder + stem + extension;
+                out.talkPath  = folder + stem + talk + extension;
+            }
+        }
+    }
+
+    // It stands where its default shot puts it.
+    if (out.name.empty() || !presets) return out;
+    if (auto preset = presets->load(out.name + " (Default)")) {
+        for (int i = 0; i < preset->characterCount(); ++i) {
+            const auto* ch = preset->character(i);
+            if (!ch || ch->characterName != out.name || !ch->isVideoCharacter()) continue;
+            constexpr float kWidth = 1920.0f, kHeight = 1080.0f;
+            out.posX    = (ch->posX - 0.5f) * kWidth;
+            out.posY    = (ch->posY - 0.5f) * kHeight;
+            out.scale   = ch->scale;
+            out.opacity = ch->opacity;
+            out.talking = ch->isTalking;
+            break;
+        }
+    }
+    return out;
+}
+
+} // namespace
 
 // ── Multi-stream audio drop (Premiere-style) ────────────────────────────────
 // A multicam/broadcast file (e.g. an 8-track MXF) carries several discrete
@@ -192,14 +346,7 @@ void createAudioStreamSiblings(Timeline* tl, const std::string& path,
                                std::vector<AudioStreamSibling>& out)
 {
     if (!tl) return;
-    // Match a created track's height to the existing tracks so the new ones
-    // don't tower over their neighbours (Track's default is 80px).
-    float refTrackHeight = 0.0f;
-    for (size_t ri = 0; ri < tl->trackCount(); ++ri) {
-        Track* tr = tl->track(ri);
-        if (!tr || tr->isDivider()) continue;
-        if (tr->height() >= 1.0f) { refTrackHeight = tr->height(); break; }
-    }
+    const float height = neighbourTrackHeight(*tl);
     for (int i = 1; i < streamCount; ++i) {
         const size_t targetIdx = baseAudioTkIdx + static_cast<size_t>(i);
         Track* t = nullptr;
@@ -213,7 +360,7 @@ void createAudioStreamSiblings(Timeline* tl, const std::string& path,
             // rebuildTracks renumber pass corrects it to its final position —
             // i.e. normal A1/A2/A3… naming, never a hardcoded guess.
             t = tl->addAudioTrack("");
-            if (t && refTrackHeight >= 1.0f) t->setHeight(refTrackHeight);
+            if (t && height >= 1.0f) t->setHeight(height);
             created = true;
         }
         if (!t) continue;
@@ -282,36 +429,7 @@ void DropController::wireMediaDropSignals()
                     emit m_ws->requestNewProjectForMedia(QString(), atTick, trackIndex);
                     return;
                 }
-                uint32_t fileW = 0, fileH = 0;
-                double fileFps = 30.0;
-                if (m_ws->mediaPool()) {
-                    uint64_t h = m_ws->mediaPool()->open(filePath.toStdString());
-                    if (h != 0) {
-                        const auto info = m_ws->mediaPool()->getInfo(h);
-                        if (info) {
-                            fileW = info->width;
-                            fileH = info->height;
-                            if (info->fps > 0.0) fileFps = info->fps;
-                        }
-                    }
-                }
-                QString resolutionStr = (fileW > 0 && fileH > 0)
-                    ? QString("%1 x %2").arg(fileW).arg(fileH)
-                    : QString("Unknown");
-                QString fpsStr = QString::number(fileFps, 'f', 2);
-                auto result = QMessageBox::question(
-                    m_ws->timelinePanel(), "Create Sequence",
-                    QString("No sequence is open.\n\n"
-                            "Do you want to create a new sequence with this media?\n\n"
-                            "File: %1\n"
-                            "Resolution: %2\n"
-                            "Frame rate: %3 fps\n\n"
-                            "A new project will be created automatically.")
-                        .arg(QFileInfo(filePath).fileName())
-                        .arg(resolutionStr).arg(fpsStr),
-                    QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes);
-                if (result == QMessageBox::Yes)
-                    emit m_ws->requestNewProjectForMedia(filePath, atTick, trackIndex);
+                offerSequenceFor(m_ws, filePath, atTick, trackIndex);
                 return;
             }
 
@@ -422,106 +540,12 @@ void DropController::wireMediaDropSignals()
                 : QFileInfo(filePath).baseName().toStdString();
             std::string path  = filePath.toStdString();
 
-            // Detect video character files so the clip gets full metadata
-            std::string vcCharName, vcMutePath, vcTalkPath;
-            std::string vcOutfit, vcAnimName;
-            float vcPosX = 0.0f, vcPosY = 0.0f, vcScale = 1.0f, vcOpacity = 1.0f;
-            bool vcIsTalking = false;
-            bool isCharacterClip = false;
-            {
-                std::string lowerName = QFileInfo(filePath).fileName().toLower().toStdString();
-                const auto& vcTable = videoCharacterFiles();
-                auto vcIt = vcTable.find(lowerName);
-                if (vcIt != vcTable.end()) {
-                    vcCharName = vcIt->second.charName;
-                    vcMutePath = vcIt->second.mutePath;
-                    vcTalkPath = vcIt->second.talkPath;
-                    // For character/animation clips, label = "CHARACTER - ANIMATION"
-                    label = vcCharName;
-                    isCharacterClip = true;
-                }
-
-                // Fallback: detect character from AnimationVideoCache path.
-                // Cache files live under assets/converted/{format}/{charName}/{outfit}/{anim}.ext
-                if (vcCharName.empty()) {
-                    std::string generic = std::filesystem::path(path).generic_string();
-                    const std::string marker = "assets/converted/";
-                    auto pos = generic.find(marker);
-                    if (pos != std::string::npos) {
-                        std::string rest = generic.substr(pos + marker.size());
-                        // rest = "{format}/{charName}/{outfit}/{anim}.ext"
-                        auto slash1 = rest.find('/');
-                        if (slash1 != std::string::npos && slash1 > 0) {
-                            std::string fmtName = rest.substr(0, slash1);
-                            std::string afterFmt = rest.substr(slash1 + 1);
-                            auto slash2 = afterFmt.find('/');
-                            if (slash2 != std::string::npos && slash2 > 0) {
-                                vcCharName = afterFmt.substr(0, slash2);
-                                std::string afterChar = afterFmt.substr(slash2 + 1);
-                                auto slash3 = afterChar.find('/');
-                                if (slash3 != std::string::npos && slash3 > 0) {
-                                    vcOutfit = afterChar.substr(0, slash3);
-                                    std::string fileName = afterChar.substr(slash3 + 1);
-                                    // Remove extension to get animation name
-                                auto dotPos = fileName.rfind('.');
-                                std::string stem = (dotPos != std::string::npos)
-                                    ? fileName.substr(0, dotPos) : fileName;
-                                std::string extStr = (dotPos != std::string::npos)
-                                    ? fileName.substr(dotPos) : "";
-                                // Detect _talk suffix
-                                const std::string talkSuffix = "_talk";
-                                if (stem.size() > talkSuffix.size() &&
-                                    stem.compare(stem.size() - talkSuffix.size(),
-                                                 talkSuffix.size(), talkSuffix) == 0) {
-                                    // Dragged file is the talk variant
-                                    std::string baseStem = stem.substr(0, stem.size() - talkSuffix.size());
-                                    vcAnimName = baseStem;
-                                    vcIsTalking = true;
-                                    std::string prefix = generic.substr(0, pos) + marker
-                                        + fmtName + "/" + vcCharName + "/" + vcOutfit + "/";
-                                    vcMutePath = prefix + baseStem + extStr;
-                                    vcTalkPath = prefix + stem + extStr;
-                                } else {
-                                    vcAnimName = stem;
-                                    std::string prefix = generic.substr(0, pos) + marker
-                                        + fmtName + "/" + vcCharName + "/" + vcOutfit + "/";
-                                    vcMutePath = prefix + stem + extStr;
-                                    vcTalkPath = prefix + stem + talkSuffix + extStr;
-                                }
-                                // For character/animation clips, label = "CHARACTER - ANIMATION"
-                                label = vcCharName + " - " + vcAnimName;
-                                isCharacterClip = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Load the default shot preset to get character transform
-                if (!vcCharName.empty() && m_ws->shotPresetManager()) {
-                    std::string presetName = vcCharName + " (Default)";
-                    auto preset = m_ws->shotPresetManager()->load(presetName);
-                    if (preset) {
-                        for (int ci2 = 0; ci2 < preset->characterCount(); ++ci2) {
-                            auto* ch = preset->character(ci2);
-                            if (!ch || ch->characterName != vcCharName || !ch->isVideoCharacter())
-                                continue;
-                            constexpr float cW = 1920.0f, cH = 1080.0f;
-                            vcPosX    = (ch->posX - 0.5f) * cW;
-                            vcPosY    = (ch->posY - 0.5f) * cH;
-                            vcScale   = ch->scale;
-                            vcOpacity = ch->opacity;
-                            vcIsTalking = ch->isTalking;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // For all other (non-character) clips, label is always the original filename (no extension)
-            if (!isCharacterClip) {
-                label = QFileInfo(QString::fromStdString(path)).baseName().toStdString();
-            }
+            const CharacterVideo character =
+                recogniseCharacterVideo(filePath, m_ws->shotPresetManager());
+            const bool isCharacterClip = !character.mutePath.empty();
+            if (isCharacterClip)
+                label = character.animation.empty()
+                    ? character.name : character.name + " - " + character.animation;
             // Default length (stills, characters) in WHOLE frames so the
             // clip ends on the frame grid at NTSC rates; the drag ghost
             // uses the same value (TimelinePanel::mediaDropDuration).
@@ -736,14 +760,13 @@ void DropController::wireMediaDropSignals()
                     /* execute / redo */
                     [this, isAudio, isSpineAnimDrop, mediaHasAudio, path, label, atTick, dur, sourceFps,
                      srcW, srcH, srcRotation,
-                     needsNewTrack, needsNewAudioTrack, forceGhostVideoTrack, forceGhostAudioTrack,
+                     needsNewTrack, needsNewAudioTrack, forceGhostVideoTrack,
                      clipId, createdTk, tkIdx, overlapCmd,
                       audioClipId, audioCreatedTk, audioTkIdx, audioOverlapCmd,
                       audioStreamCount, audioSiblings,
                       primaryTargetTrack, audioTargetTrack, dropApplied,
                       refreshAfter,
-                     vcCharName, vcMutePath, vcTalkPath, vcOutfit, vcAnimName,
-                      vcPosX, vcPosY, vcScale, vcOpacity, vcIsTalking,
+                     character,
                       spineCharName, spineOutfit, spineStanceInt, spineAnimName]() {
                         *dropApplied = false;
                         if (!compoundDropTargetsUnlocked(
@@ -763,43 +786,8 @@ void DropController::wireMediaDropSignals()
                         }
                         // Create track if needed
                         if (needsNewTrack && *tkIdx == SIZE_MAX) {
-                            // Snapshot the current "standard" track height
-                            // BEFORE creating the new track so we can match
-                            // it. Otherwise the new track keeps Track's
-                            // default 80px, which (a) towers over collapsed
-                            // existing tracks, and (b) becomes the first
-                            // non-divider track when inserted at index 0,
-                            // making rebuildTracks recompute dividerHeight
-                            // from it and scale every divider with it.
-                            float refTrackHeight = 0.0f;
-                            for (size_t ri = 0; ri < m_ws->timeline()->trackCount(); ++ri) {
-                                Track* tr = m_ws->timeline()->track(ri);
-                                if (!tr || tr->isDivider()) continue;
-                                float h = tr->height();
-                                if (h >= 1.0f) { refTrackHeight = h; break; }
-                            }
-
-                            Track* t = nullptr;
-                            if (!isAudio && forceGhostVideoTrack) {
-                                auto newTrack = std::make_unique<Track>(TrackType::Video, "");
-                                if (refTrackHeight >= 1.0f)
-                                    newTrack->setHeight(refTrackHeight);
-                                t = m_ws->timeline()->insertTrack(
-                                    topVideoInsertIndex(m_ws->timeline()), std::move(newTrack));
-                            } else if (isAudio && forceGhostAudioTrack) {
-                                t = m_ws->timeline()->addAudioTrack("A1");
-                                if (t && refTrackHeight >= 1.0f)
-                                    t->setHeight(refTrackHeight);
-                            } else {
-                                t = isAudio ? m_ws->timeline()->addAudioTrack("A1")
-                                            : m_ws->timeline()->addVideoTrack("V1");
-                                if (t && refTrackHeight >= 1.0f)
-                                    t->setHeight(refTrackHeight);
-                            }
-                            // Find the index of the newly added track
-                            for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                                if (m_ws->timeline()->track(i) == t) { *tkIdx = i; break; }
-                            }
+                            *tkIdx = indexOfTrack(m_ws->timeline(),
+                                addDropTrack(*m_ws->timeline(), isAudio, forceGhostVideoTrack));
                             *createdTk = true;
                         }
                         Track* track = m_ws->timeline()->track(*tkIdx);
@@ -842,19 +830,7 @@ void DropController::wireMediaDropSignals()
                                 vc->setSourceResolution(srcW, srcH);
                             vc->setSourceRotation(srcRotation);
                             vc->setLabel(label);
-                            if (!vcCharName.empty()) {
-                                vc->setCharacterName(vcCharName);
-                                vc->setVideoMutePath(vcMutePath);
-                                vc->setVideoTalkPath(vcTalkPath);
-                                vc->setOutfit(vcOutfit);
-                                vc->setAnimationName(vcAnimName);
-                                vc->setTalking(vcIsTalking);
-                                vc->positionX().setDefaultValue(vcPosX);
-                                vc->positionY().setDefaultValue(vcPosY);
-                                vc->scaleX().setDefaultValue(vcScale);
-                                vc->scaleY().setDefaultValue(vcScale);
-                                vc->opacity().setDefaultValue(vcOpacity);
-                            }
+                            character.applyTo(*vc);
                             clip = std::move(vc);
                         }
                         *clipId = clip->id();
@@ -909,22 +885,8 @@ void DropController::wireMediaDropSignals()
                                 if (*audioTkIdx == SIZE_MAX) return;
                             }
                             if (needsNewAudioTrack && *audioTkIdx == SIZE_MAX) {
-                                // Snapshot existing track height before adding,
-                                // so the companion audio track doesn't tower
-                                // over its neighbours.
-                                float refTrackHeight = 0.0f;
-                                for (size_t ri = 0; ri < m_ws->timeline()->trackCount(); ++ri) {
-                                    Track* tr = m_ws->timeline()->track(ri);
-                                    if (!tr || tr->isDivider()) continue;
-                                    float h = tr->height();
-                                    if (h >= 1.0f) { refTrackHeight = h; break; }
-                                }
-                                Track* at = m_ws->timeline()->addAudioTrack("A1");
-                                if (at && refTrackHeight >= 1.0f)
-                                    at->setHeight(refTrackHeight);
-                                for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                                    if (m_ws->timeline()->track(i) == at) { *audioTkIdx = i; break; }
-                                }
+                                *audioTkIdx = indexOfTrack(m_ws->timeline(),
+                                    addDropTrack(*m_ws->timeline(), /*audio=*/true, /*aboveVideo=*/false));
                                 *audioCreatedTk = true;
                             } else if (*audioTkIdx != SIZE_MAX) {
                                 // Re-validate audio track index — a new video track may have been
@@ -1037,36 +999,8 @@ void DropController::wireMediaDropSignals()
                 Track* track = nullptr;
                 bool trackStructureChanged = false;
                 if (needsNewTrack) {
-                    // Snapshot height of an existing real track so the new
-                    // one doesn't tower over its neighbours and drag the
-                    // divider heights up with it via rebuildTracks'
-                    // dividerHeight = refTrackHeight * 0.25 rule.
-                    float refTrackHeight = 0.0f;
-                    for (size_t ri = 0; ri < m_ws->timeline()->trackCount(); ++ri) {
-                        Track* tr = m_ws->timeline()->track(ri);
-                        if (!tr || tr->isDivider()) continue;
-                        float h = tr->height();
-                        if (h >= 1.0f) { refTrackHeight = h; break; }
-                    }
-                    if (!isAudio && forceGhostVideoTrack) {
-                        auto newTrack = std::make_unique<Track>(TrackType::Video, "");
-                        if (refTrackHeight >= 1.0f)
-                            newTrack->setHeight(refTrackHeight);
-                        track = m_ws->timeline()->insertTrack(
-                            topVideoInsertIndex(m_ws->timeline()), std::move(newTrack));
-                        trackStructureChanged = true;
-                    } else if (isAudio && forceGhostAudioTrack) {
-                        track = m_ws->timeline()->addAudioTrack("A1");
-                        if (track && refTrackHeight >= 1.0f)
-                            track->setHeight(refTrackHeight);
-                        trackStructureChanged = true;
-                    } else {
-                        track = isAudio ? m_ws->timeline()->addAudioTrack("A1")
-                                        : m_ws->timeline()->addVideoTrack("V1");
-                        if (track && refTrackHeight >= 1.0f)
-                            track->setHeight(refTrackHeight);
-                        trackStructureChanged = true;
-                    }
+                    track = addDropTrack(*m_ws->timeline(), isAudio, forceGhostVideoTrack);
+                    trackStructureChanged = true;
                 }
                 else
                     track = primaryTargetTrack;
@@ -1091,19 +1025,7 @@ void DropController::wireMediaDropSignals()
                         vc->setSourceResolution(srcW, srcH);
                     vc->setSourceRotation(srcRotation);
                     vc->setLabel(label);
-                    if (!vcCharName.empty()) {
-                        vc->setCharacterName(vcCharName);
-                        vc->setVideoMutePath(vcMutePath);
-                        vc->setVideoTalkPath(vcTalkPath);
-                        vc->setOutfit(vcOutfit);
-                        vc->setAnimationName(vcAnimName);
-                        vc->setTalking(vcIsTalking);
-                        vc->positionX().setDefaultValue(vcPosX);
-                        vc->positionY().setDefaultValue(vcPosY);
-                        vc->scaleX().setDefaultValue(vcScale);
-                        vc->scaleY().setDefaultValue(vcScale);
-                        vc->opacity().setDefaultValue(vcOpacity);
-                    }
+                    character.applyTo(*vc);
                     clip = std::move(vc);
                 }
                 uint64_t cid = clip->id();
@@ -1125,19 +1047,7 @@ void DropController::wireMediaDropSignals()
                 if (mediaHasAudio) {
                     Track* audioTrack = audioTargetTrack;
                     if (!audioTrack) {
-                        // Snapshot height before creating, so the new audio
-                        // track matches the existing standard track height
-                        // instead of using Track's default 80px.
-                        float refTrackHeight = 0.0f;
-                        for (size_t ri = 0; ri < m_ws->timeline()->trackCount(); ++ri) {
-                            Track* tr = m_ws->timeline()->track(ri);
-                            if (!tr || tr->isDivider()) continue;
-                            float h = tr->height();
-                            if (h >= 1.0f) { refTrackHeight = h; break; }
-                        }
-                        audioTrack = m_ws->timeline()->addAudioTrack("A1");
-                        if (audioTrack && refTrackHeight >= 1.0f)
-                            audioTrack->setHeight(refTrackHeight);
+                        audioTrack = addDropTrack(*m_ws->timeline(), /*audio=*/true, /*aboveVideo=*/false);
                         trackStructureChanged = true;
                     }
                     if (audioTrack) {
@@ -1227,92 +1137,9 @@ void DropController::wireMediaDropSignals()
                          "sourceDur={} ({:.3f}s) mediaHasAudio={}",
                          path, dur, dur/48000.0, sourceDur, sourceDur/48000.0, mediaHasAudio);
 
-            // Detect video character files
-            std::string vcCharName2, vcMutePath2, vcTalkPath2;
-            std::string vcOutfit2, vcAnimName2;
-            float vcPosX2 = 0.0f, vcPosY2 = 0.0f, vcScale2 = 1.0f, vcOpacity2 = 1.0f;
-            bool vcIsTalking2 = false;
-            {
-                std::string lowerName = QFileInfo(filePath).fileName().toLower().toStdString();
-                const auto& vcTable = videoCharacterFiles();
-                auto vcIt = vcTable.find(lowerName);
-                if (vcIt != vcTable.end()) {
-                    vcCharName2 = vcIt->second.charName;
-                    vcMutePath2 = vcIt->second.mutePath;
-                    vcTalkPath2 = vcIt->second.talkPath;
-                    label = vcCharName2;
-                }
-
-                // Fallback: detect character from AnimationVideoCache path.
-                // Cache files live under assets/converted/{format}/{charName}/{outfit}/{anim}.ext
-                if (vcCharName2.empty()) {
-                    std::string generic = std::filesystem::path(path).generic_string();
-                    const std::string marker = "assets/converted/";
-                    auto pos = generic.find(marker);
-                    if (pos != std::string::npos) {
-                        std::string rest = generic.substr(pos + marker.size());
-                        // rest = "{format}/{charName}/{outfit}/{anim}.ext"
-                        auto slash1 = rest.find('/');
-                        if (slash1 != std::string::npos && slash1 > 0) {
-                            std::string fmtName = rest.substr(0, slash1);
-                            std::string afterFmt = rest.substr(slash1 + 1);
-                            auto slash2 = afterFmt.find('/');
-                            if (slash2 != std::string::npos && slash2 > 0) {
-                                vcCharName2 = afterFmt.substr(0, slash2);
-                                label = vcCharName2;
-                                std::string afterChar = afterFmt.substr(slash2 + 1);
-                                auto slash3 = afterChar.find('/');
-                                if (slash3 != std::string::npos && slash3 > 0) {
-                                    vcOutfit2 = afterChar.substr(0, slash3);
-                                    std::string fileName = afterChar.substr(slash3 + 1);
-                                auto dotPos = fileName.rfind('.');
-                                std::string stem = (dotPos != std::string::npos)
-                                    ? fileName.substr(0, dotPos) : fileName;
-                                std::string extStr = (dotPos != std::string::npos)
-                                    ? fileName.substr(dotPos) : "";
-                                const std::string talkSuffix = "_talk";
-                                if (stem.size() > talkSuffix.size() &&
-                                    stem.compare(stem.size() - talkSuffix.size(),
-                                                 talkSuffix.size(), talkSuffix) == 0) {
-                                    std::string baseStem = stem.substr(0, stem.size() - talkSuffix.size());
-                                    vcAnimName2 = baseStem;
-                                    vcIsTalking2 = true;
-                                    std::string prefix = generic.substr(0, pos) + marker
-                                        + fmtName + "/" + vcCharName2 + "/" + vcOutfit2 + "/";
-                                    vcMutePath2 = prefix + baseStem + extStr;
-                                    vcTalkPath2 = prefix + stem + extStr;
-                                } else {
-                                    vcAnimName2 = stem;
-                                    std::string prefix = generic.substr(0, pos) + marker
-                                        + fmtName + "/" + vcCharName2 + "/" + vcOutfit2 + "/";
-                                    vcMutePath2 = prefix + stem + extStr;
-                                    vcTalkPath2 = prefix + stem + talkSuffix + extStr;
-                                }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (!vcCharName2.empty() && m_ws->shotPresetManager()) {
-                    std::string presetName = vcCharName2 + " (Default)";
-                    auto preset = m_ws->shotPresetManager()->load(presetName);
-                    if (preset) {
-                        for (int ci2 = 0; ci2 < preset->characterCount(); ++ci2) {
-                            auto* ch = preset->character(ci2);
-                            if (!ch || ch->characterName != vcCharName2 || !ch->isVideoCharacter())
-                                continue;
-                            constexpr float cW = 1920.0f, cH = 1080.0f;
-                            vcPosX2    = (ch->posX - 0.5f) * cW;
-                            vcPosY2    = (ch->posY - 0.5f) * cH;
-                            vcScale2   = ch->scale;
-                            vcOpacity2 = ch->opacity;
-                            vcIsTalking2 = ch->isTalking;
-                            break;
-                        }
-                    }
-                }
-            }
+            const CharacterVideo character =
+                recogniseCharacterVideo(filePath, m_ws->shotPresetManager());
+            if (!character.name.empty()) label = character.name;
 
             size_t targetTrackIdx = SIZE_MAX;
             bool needsNewTrack = false;
@@ -1428,14 +1255,13 @@ void DropController::wireMediaDropSignals()
                     /* execute / redo */
                     [this, isAudio, mediaHasAudio, path, label, atTick, dur, sourceDur, sourceIn, sourceFps,
                      sourceWidth, sourceHeight, sourceRotation,
-                     needsNewTrack, needsNewAudioTrack2, forceGhostVideoTrack, forceGhostAudioTrack,
+                     needsNewTrack, needsNewAudioTrack2, forceGhostVideoTrack,
                      clipId, createdTk, tkIdx, overlapCmd2,
                       audioClipId2, audioCreatedTk2, audioTkIdx2, audioOverlapCmd2,
                       audioStreamCount2, audioSiblings2,
                       primaryTargetTrack2, audioTargetTrack2, dropApplied2,
                       refreshAfter,
-                     vcCharName2, vcMutePath2, vcTalkPath2, vcOutfit2, vcAnimName2,
-                      vcPosX2, vcPosY2, vcScale2, vcOpacity2, vcIsTalking2]() {
+                     character]() {
                         *dropApplied2 = false;
                         if (!compoundDropTargetsUnlocked(
                                 m_ws->timeline(), primaryTargetTrack2,
@@ -1453,35 +1279,8 @@ void DropController::wireMediaDropSignals()
                             if (*audioTkIdx2 == SIZE_MAX) return;
                         }
                         if (needsNewTrack && *tkIdx == SIZE_MAX) {
-                            // Match the existing standard track height —
-                            // see comment in the mediaDropped variant.
-                            float refTrackHeight = 0.0f;
-                            for (size_t ri = 0; ri < m_ws->timeline()->trackCount(); ++ri) {
-                                Track* tr = m_ws->timeline()->track(ri);
-                                if (!tr || tr->isDivider()) continue;
-                                float h = tr->height();
-                                if (h >= 1.0f) { refTrackHeight = h; break; }
-                            }
-                            Track* t = nullptr;
-                            if (!isAudio && forceGhostVideoTrack) {
-                                auto newTrack = std::make_unique<Track>(TrackType::Video, "");
-                                if (refTrackHeight >= 1.0f)
-                                    newTrack->setHeight(refTrackHeight);
-                                t = m_ws->timeline()->insertTrack(
-                                    topVideoInsertIndex(m_ws->timeline()), std::move(newTrack));
-                            } else if (isAudio && forceGhostAudioTrack) {
-                                t = m_ws->timeline()->addAudioTrack("A1");
-                                if (t && refTrackHeight >= 1.0f)
-                                    t->setHeight(refTrackHeight);
-                            } else {
-                                t = isAudio ? m_ws->timeline()->addAudioTrack("A1")
-                                            : m_ws->timeline()->addVideoTrack("V1");
-                                if (t && refTrackHeight >= 1.0f)
-                                    t->setHeight(refTrackHeight);
-                            }
-                            for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                                if (m_ws->timeline()->track(i) == t) { *tkIdx = i; break; }
-                            }
+                            *tkIdx = indexOfTrack(m_ws->timeline(),
+                                addDropTrack(*m_ws->timeline(), isAudio, forceGhostVideoTrack));
                             *createdTk = true;
                         }
                         Track* track = m_ws->timeline()->track(*tkIdx);
@@ -1511,19 +1310,7 @@ void DropController::wireMediaDropSignals()
                                 vc->setSourceMetadata(
                                     sourceWidth, sourceHeight, sourceRotation);
                             vc->setLabel(label);
-                            if (!vcCharName2.empty()) {
-                                vc->setCharacterName(vcCharName2);
-                                vc->setVideoMutePath(vcMutePath2);
-                                vc->setVideoTalkPath(vcTalkPath2);
-                                vc->setOutfit(vcOutfit2);
-                                vc->setAnimationName(vcAnimName2);
-                                vc->setTalking(vcIsTalking2);
-                                vc->positionX().setDefaultValue(vcPosX2);
-                                vc->positionY().setDefaultValue(vcPosY2);
-                                vc->scaleX().setDefaultValue(vcScale2);
-                                vc->scaleY().setDefaultValue(vcScale2);
-                                vc->opacity().setDefaultValue(vcOpacity2);
-                            }
+                            character.applyTo(*vc);
                             clip = std::move(vc);
                         }
                         *clipId = clip->id();
@@ -1561,21 +1348,8 @@ void DropController::wireMediaDropSignals()
                                 if (*audioTkIdx2 == SIZE_MAX) return;
                             }
                             if (needsNewAudioTrack2 && *audioTkIdx2 == SIZE_MAX) {
-                                // Match existing track height — see comment
-                                // in the mediaDropped variant.
-                                float refTrackHeight = 0.0f;
-                                for (size_t ri = 0; ri < m_ws->timeline()->trackCount(); ++ri) {
-                                    Track* tr = m_ws->timeline()->track(ri);
-                                    if (!tr || tr->isDivider()) continue;
-                                    float h = tr->height();
-                                    if (h >= 1.0f) { refTrackHeight = h; break; }
-                                }
-                                Track* at = m_ws->timeline()->addAudioTrack("A1");
-                                if (at && refTrackHeight >= 1.0f)
-                                    at->setHeight(refTrackHeight);
-                                for (size_t i = 0; i < m_ws->timeline()->trackCount(); ++i) {
-                                    if (m_ws->timeline()->track(i) == at) { *audioTkIdx2 = i; break; }
-                                }
+                                *audioTkIdx2 = indexOfTrack(m_ws->timeline(),
+                                    addDropTrack(*m_ws->timeline(), /*audio=*/true, /*aboveVideo=*/false));
                                 *audioCreatedTk2 = true;
                             } else if (*audioTkIdx2 != SIZE_MAX) {
                                 // Re-validate audio track index — a new video track may have been
@@ -1681,36 +1455,7 @@ void DropController::wireMediaDropSignals()
 
             // If no project or no sequences exist, prompt to create one
             if (!m_ws->project() || m_ws->project()->sequenceCount() == 0) {
-                uint32_t fileW = 0, fileH = 0;
-                double fileFps = 30.0;
-                if (m_ws->mediaPool()) {
-                    uint64_t h = m_ws->mediaPool()->open(filePath.toStdString());
-                    if (h != 0) {
-                        const auto info = m_ws->mediaPool()->getInfo(h);
-                        if (info) {
-                            fileW = info->width;
-                            fileH = info->height;
-                            if (info->fps > 0.0) fileFps = info->fps;
-                        }
-                    }
-                }
-                QString resolutionStr = (fileW > 0 && fileH > 0)
-                    ? QString("%1 x %2").arg(fileW).arg(fileH)
-                    : QString("Unknown");
-                QString fpsStr = QString::number(fileFps, 'f', 2);
-                auto result = QMessageBox::question(
-                    m_ws->timelinePanel(), "Create Sequence",
-                    QString("No sequence is open.\n\n"
-                            "Do you want to create a new sequence with this media?\n\n"
-                            "File: %1\n"
-                            "Resolution: %2\n"
-                            "Frame rate: %3 fps\n\n"
-                            "A new project will be created automatically.")
-                        .arg(QFileInfo(filePath).fileName())
-                        .arg(resolutionStr).arg(fpsStr),
-                    QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes);
-                if (result == QMessageBox::Yes)
-                    emit m_ws->requestNewProjectForMedia(filePath, atTick, trackIndex);
+                offerSequenceFor(m_ws, filePath, atTick, trackIndex);
                 return;
             }
 

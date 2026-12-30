@@ -2,8 +2,8 @@
  * MediaPoolPrefetchConvertGpu.cpp — GPU-resident prefetch conversion.
  *
  * Implements MediaPool::convertDecodedToCacheGpu: the GPU-resident
- * sibling of convertDecodedToCache.  Routes NV12 / YUV420P → BGRA
- * through Nv12Converter into a per-frame pooled VkImage so the
+ * sibling of convertDecodedToCache.  Converts decoded YUV pictures to
+ * BGRA through Nv12Converter into a per-frame pooled VkImage so the
  * compositor can sample without a CPU bounce.
  *
  * Lives in its own TU so the rest of core/media stays Vulkan-free.
@@ -35,6 +35,7 @@
 #include <volk.h>
 
 #include <algorithm>
+#include <array>
 #include <set>
 #include <utility>
 #include <vector>
@@ -71,20 +72,9 @@ WorkerGpuState::~WorkerGpuState()
     const bool deviceLost = GpuContext::get().gpuState() != GpuState::Healthy;
     if (device != VK_NULL_HANDLE) {
         for (auto& p : pending) {
-            if (p.fence != VK_NULL_HANDLE) {
-                if (!deviceLost)
-                    vkWaitForFences(device, 1, &p.fence, VK_TRUE, UINT64_MAX);
-                vkDestroyFence(device, p.fence, nullptr);
-            }
-            if (p.cmdBuf != VK_NULL_HANDLE) {
-                cmdPool.freeBuffer(p.cmdBuf);
-            }
-            for (auto& s : p.staging) s.destroy();
-            // Return the shared CUDA buffer to its interop pool, if
-            // this submission used the zero-copy path.
-            if (p.sharedAlloc && p.interop) {
-                p.interop->free(std::move(p.sharedAlloc));
-            }
+            if (p.fence != VK_NULL_HANDLE && !deviceLost)
+                vkWaitForFences(device, 1, &p.fence, VK_TRUE, UINT64_MAX);
+            release(p);
         }
     }
     pending.clear();
@@ -148,26 +138,28 @@ void WorkerGpuState::pollAndCleanup()
             // a cmd buffer the driver thinks is still in use.
             break;
         }
-        vkDestroyFence(device, front.fence, nullptr);
-        if (front.cmdBuf != VK_NULL_HANDLE) {
-            cmdPool.freeBuffer(front.cmdBuf);
-        }
-        for (auto& s : front.staging) s.destroy();
-        // Return the shared CUDA buffer to its interop pool now that
-        // the GPU is done reading from it.
-        if (front.sharedAlloc && front.interop) {
-            front.interop->free(std::move(front.sharedAlloc));
-        }
+        release(front);
         pending.pop_front();
     }
+}
+
+void WorkerGpuState::release(PendingSubmit& submit)
+{
+    if (submit.fence != VK_NULL_HANDLE)
+        vkDestroyFence(device, submit.fence, nullptr);
+    if (submit.cmdBuf != VK_NULL_HANDLE)
+        cmdPool.freeBuffer(submit.cmdBuf);
+    // The shared CUDA buffer goes back to its interop pool.
+    if (submit.sharedAlloc && submit.interop)
+        submit.interop->free(std::move(submit.sharedAlloc));
+    submit = {};
 }
 
 // ─────────────────────────────────────────────────────────────────────────
 // WorkerGpuState::ensureNv12Converter — lazy-create the per-worker
 // converter on first GPU-eligible frame.  The converter owns its own
 // input/output textures and descriptor sets, so multiple workers can
-// pipeline submissions on the compute queue without contending on a
-// shared apiMutex.
+// pipeline submissions on the compute queue without contending for one.
 // ─────────────────────────────────────────────────────────────────────────
 std::shared_ptr<Nv12Converter> WorkerGpuState::ensureNv12Converter(
     uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH)
@@ -193,18 +185,7 @@ std::shared_ptr<Nv12Converter> WorkerGpuState::ensureNv12Converter(
             item->shutdown(GpuTeardownMode::SessionScoped);
             delete item;
         });
-    Nv12ConverterConfig cfg;
-    cfg.width        = srcW;
-    cfg.height       = srcH;
-    cfg.outputWidth  = dstW;
-    cfg.outputHeight = dstH;
-    if (!converter->init(ctx.device(), ctx.allocator(),
-                         cmdPool, ctx.computeQueue(), cfg)) {
-        spdlog::warn("WorkerGpuState::ensureNv12Converter: init failed for "
-                     "{}x{} -> {}x{} — falling back to CPU path",
-                     srcW, srcH, dstW, dstH);
-        return nullptr;
-    }
+    converter->init(ctx.device(), ctx.allocator(), cmdPool, ctx.computeQueue());
 
     auto result = converter;
     const size_t srcBytes = estimatedGpuImageBytes(srcW, srcH, 2, 2);
@@ -230,6 +211,32 @@ std::shared_ptr<Nv12Converter> WorkerGpuState::ensureNv12Converter(
 // ─────────────────────────────────────────────────────────────────────────
 #define gWorkerStep ::rt::setLastWorkerStep
 
+#ifdef ROUNDTABLE_HAS_FFMPEG
+/// Points the planes of a picture that lies in GpuPictureMemory at the buffer
+/// there, so that they need no copying. The result keeps the decoder from
+/// reusing that memory. Null: the picture lies elsewhere, copy it.
+static std::shared_ptr<void> readInPlace(Nv12Converter::Picture& picture,
+                                         const DecodedFrame& decoded,
+                                         GpuPictureMemory& memory)
+{
+    if (!decoded.avFrame) return nullptr;
+    std::array<GpuPictureMemory::Location, 4> where{};
+    for (size_t i = 0; i < where.size(); ++i) {
+        if (!picture.planes[i].data) continue;
+        where[i] = memory.find(picture.planes[i].data);
+        if (where[i].buffer == VK_NULL_HANDLE) return nullptr;
+    }
+    AVFrame* const reference = av_frame_clone(decoded.avFrame);
+    if (!reference) return nullptr;
+    std::shared_ptr<void> hold(reference, [](AVFrame* frame) { av_frame_free(&frame); });
+    for (size_t i = 0; i < where.size(); ++i) {
+        picture.planes[i].buffer = where[i].buffer;
+        picture.planes[i].offset = where[i].offset;
+    }
+    return hold;
+}
+#endif
+
 // ─────────────────────────────────────────────────────────────────────────
 // MediaPool::convertDecodedToCacheGpu
 // ─────────────────────────────────────────────────────────────────────────
@@ -249,16 +256,14 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     if (!m_prefetchTexPool)                            return nullptr;
     if (prefetchTimelineSem() == 0)                    return nullptr;
 
-    // ── Colourspace gate (Phase 4.1) ────────────────────────────────────
-    // The convert shaders (nv12/yuv420p/p010/yuva444p12) hardcode the BT.709
-    // matrix + studio-swing range + SDR transfer.  Sources tagged otherwise —
-    // BT.601 SD, full-range JPEG, BT.2020/HDR — must take the CPU sws_scale
-    // path, which honours the source's actual matrix/range (see
-    // ConvertDecodedFrame.cpp).  Bailing here also keeps a clip's frames from
-    // mixing a GPU-709 frame with a CPU-601 frame in the same cache, which
-    // would flicker.  resolveColorConversion is the SAME decision the CPU
-    // path makes, so the GPU/CPU split is clean per-clip.
-    if (!resolveColorConversion(task.info).isGpuShaderDefault)
+    // ── Pixel format ────────────────────────────────────────────────────
+    // What no shader handles (RGB, mostly) takes the CPU sws_scale path, see
+    // ConvertDecodedFrame.cpp.  Both get the matrix and range from
+    // resolveColorConversion, so a clip's frames never mix two colourspaces
+    // in one cache, which would flicker.
+    const ColorConversion color = resolveColorConversion(task.info);
+    Nv12Converter::Picture picture;
+    if (!decoded.isHardware && !Nv12Converter::describe(decoded, color, picture))
         return nullptr;   // → caller falls back to convertDecodedToCache (CPU)
 
     // Packed-alpha sources (Wells and other video characters) used to bail
@@ -274,10 +279,6 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     // the GpuTexCache lookup correctly reports isPacked=true to the
     // compositor.
 
-    // Non-blocking sweep of completed prior submissions.  Frees their
-    // fence + staging + cmd buffer so we don't accumulate them.  Each
-    // entry walks at most once across two prefetch calls.
-    wgs.pollAndCleanup();
 
     // ── Backpressure: cap in-flight submissions per worker ─────────────
     //
@@ -302,17 +303,17 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     // interactive work. Cap=1 is the measured conservative limit: at most one
     // submission per worker owns staging/CUDA resources while preserving more
     // than enough aggregate cache-fill throughput for playback.
+    //
+    // Nv12Converter now counts on it: the next conversion reuses its textures
+    // and its staging buffer.
     gWorkerStep("convertDecodedToCacheGpu/backpressure-wait");
-    constexpr size_t kMaxPendingPerWorker = 1;
-    while (wgs.pending.size() >= kMaxPendingPerWorker) {
+    while (!wgs.pending.empty()) {
         auto& oldest = wgs.pending.front();
-        if (oldest.fence == VK_NULL_HANDLE) {
-            wgs.pending.pop_front();
-            continue;
-        }
         constexpr uint64_t kBackpressureWaitNs = 1'500'000'000ull;
-        const VkResult waitResult = vkWaitForFences(
-            ctx.vkDevice(), 1, &oldest.fence, VK_TRUE, kBackpressureWaitNs);
+        const VkResult waitResult = oldest.fence == VK_NULL_HANDLE
+            ? VK_SUCCESS
+            : vkWaitForFences(ctx.vkDevice(), 1, &oldest.fence, VK_TRUE,
+                              kBackpressureWaitNs);
         if (waitResult != VK_SUCCESS) {
             spdlog::warn("GPU prefetch backpressure wait failed/timed out (vk={}); "
                          "using CPU conversion for this frame",
@@ -321,16 +322,17 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
                 ctx.signalDeviceLost();
             return nullptr;
         }
-        vkDestroyFence(ctx.vkDevice(), oldest.fence, nullptr);
-        if (oldest.cmdBuf != VK_NULL_HANDLE) {
-            wgs.cmdPool.freeBuffer(oldest.cmdBuf);
-        }
-        for (auto& s : oldest.staging) s.destroy();
-        if (oldest.sharedAlloc && oldest.interop) {
-            oldest.interop->free(std::move(oldest.sharedAlloc));
-        }
+        wgs.release(oldest);
         wgs.pending.pop_front();
     }
+
+    // Everything this frame's submission will hold on to. Until it is
+    // submitted, a failure frees it.
+    WorkerGpuState::PendingSubmit work;
+    const auto giveUp = [&]() -> std::shared_ptr<CachedFrame> {
+        wgs.release(work);
+        return nullptr;
+    };
 
     // ── UPGRADE_PLAN A: zero-copy preflight ─────────────────────────────
     // If we have an NVDEC hardware frame (data lives in CUDA-owned GPU
@@ -340,11 +342,9 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     // the CUDA side and signals an external timeline semaphore that the
     // compute submit waits on (pNext = VkTimelineSemaphoreSubmitInfo).
     //
-    // On any failure the path falls through to the legacy
-    // transferHardwareFrame + recordConvertScaled flow without
-    // affecting the original logic — including the case where CUDA
+    // On any failure the path falls through to transferHardwareFrame and
+    // an upload from CPU memory — including the case where CUDA
     // isn't compiled in, where cudaVulkanInterop() returns nullptr.
-    std::unique_ptr<SharedAllocation> zeroCopyAlloc;
     CudaVulkanInterop* interop = nullptr;
     const uint32_t hwW = decoded.width;
     const uint32_t hwH = decoded.height;
@@ -367,10 +367,6 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
         }
     }
 #endif
-    // Tracks which buffer layout zeroCopyAlloc holds, when ZC succeeds.
-    // Needed below so the dispatch picks recordConvertFromBufferScaled vs
-    // recordConvertP010FromBufferScaled.
-    bool zcIsP010 = false;
 
     // One-shot per-(handle, reason) FAILURE diagnostic.  Logs at warn
     // level so it survives the warn+ filter.  Tracks failures only (not
@@ -473,8 +469,8 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
                                          hwIsP010 ? "P010" : "NV12");
                         interop->free(std::move(alloc));
                     } else {
-                        zeroCopyAlloc = std::move(alloc);
-                        zcIsP010 = hwIsP010;
+                        work.sharedAlloc = std::move(alloc);
+                        work.interop     = interop;
                     }
                 }
             }
@@ -482,62 +478,37 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
         }
     }
 
-    // Hardware → CPU transfer (fallback when zero-copy did not fire).
-    // Same step the CPU path takes (NVDEC surfaces aren't directly
-    // accessible to Nv12Converter without the interop bridge above).
-    gWorkerStep("convertDecodedToCacheGpu/hw-transfer");
-    if (!zeroCopyAlloc && decoded.isHardware) {
+    const bool zeroCopy = work.sharedAlloc != nullptr;
+    if (zeroCopy) {
+        // The planes the interop copied into the shared buffer: Y, then the
+        // interleaved UV, both tightly packed.
+        const auto buffer   = reinterpret_cast<VkBuffer>(work.sharedAlloc->vulkanBuffer);
+        const auto rowBytes = static_cast<int>(hwW * (hwIsP010 ? 2 : 1));
+        picture.layout = hwIsP010 ? Nv12Converter::Layout::P010 : Nv12Converter::Layout::Nv12;
+        picture.width  = hwW;
+        picture.height = hwH;
+        picture.color  = color;
+        picture.planes[0] = {nullptr, rowBytes, buffer, 0};
+        picture.planes[1] = {nullptr, rowBytes, buffer,
+                             static_cast<VkDeviceSize>(rowBytes) * hwH};
+    } else if (decoded.isHardware) {
+        // Hardware → CPU transfer (fallback when zero-copy did not fire).
+        // Same step the CPU path takes (NVDEC surfaces aren't directly
+        // accessible to Nv12Converter without the interop bridge above).
+        gWorkerStep("convertDecodedToCacheGpu/hw-transfer");
         DecodedFrame cpuFrame;
         if (!state.decoder->transferHardwareFrame(decoded, cpuFrame))
             return nullptr;
         decoded = std::move(cpuFrame);
-    }
-    if (!zeroCopyAlloc &&
-        (!decoded.data[0] || decoded.width == 0 || decoded.height == 0))
-        return nullptr;
-
+        if (!Nv12Converter::describe(decoded, color, picture)) return nullptr;
+    } else {
 #ifdef ROUNDTABLE_HAS_FFMPEG
-    // Zero-copy always produces NV12 in the shared buffer (per
-    // copyNv12FromCuda's contract).  The legacy fallback paths read
-    // decoded.rawFormat / decoded.format as before.
-    AVPixelFormat srcFmt = AV_PIX_FMT_NV12;
-    if (!zeroCopyAlloc) {
-        srcFmt = AV_PIX_FMT_NONE;
-        if (decoded.rawFormat >= 0) {
-            srcFmt = static_cast<AVPixelFormat>(decoded.rawFormat);
-        } else {
-            switch (decoded.format) {
-                case PixelFormat::YUV420P: srcFmt = AV_PIX_FMT_YUV420P; break;
-                case PixelFormat::NV12:    srcFmt = AV_PIX_FMT_NV12;    break;
-                default:                   return nullptr;
-            }
-        }
-        // Accept P010 / P016 (10/16-bit NV12) on top
-        // of the original NV12 + YUV420P GPU paths.  Bail out for anything
-        // else and let the CPU sws_scale path handle it.
-        const bool acceptedFmt =
-            (srcFmt == AV_PIX_FMT_NV12)    ||
-            (srcFmt == AV_PIX_FMT_YUV420P) ||
-            (srcFmt == AV_PIX_FMT_P010LE)  ||
-            (srcFmt == AV_PIX_FMT_P016LE)  ||
-            (srcFmt == AV_PIX_FMT_YUVA444P12LE);  // ProRes 4444 (4:4:4 + alpha)
-        if (!acceptedFmt)
-            return nullptr;
-        // ProRes 4444 needs all four planes (Y, U, V, A).
-        if (srcFmt == AV_PIX_FMT_YUVA444P12LE &&
-            (!decoded.data[0] || !decoded.data[1] ||
-             !decoded.data[2] || !decoded.data[3]))
-            return nullptr;
-    }
-#else
-    return nullptr;
+        work.pictureHold = readInPlace(picture, decoded, *m_pictureMemory);
 #endif
+    }
 
-    // For zero-copy, decoded is still the (hardware) original frame and
-    // its width/height come from NVDEC.  For the CPU path, decoded has
-    // been transferred and width/height likewise reflect the source.
-    const int srcW = static_cast<int>(zeroCopyAlloc ? hwW : decoded.width);
-    const int srcH = static_cast<int>(zeroCopyAlloc ? hwH : decoded.height);
+    const int srcW = static_cast<int>(picture.width);
+    const int srcH = static_cast<int>(picture.height);
 
     // Match the CPU conversion path so cached CPU/GPU frames never alternate
     // dimensions. Full is native; reduced tiers divide both source axes.
@@ -546,17 +517,18 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     const auto tierSize = resolutionTierDimensions(srcW, srcH, decodeTier);
     const int dstW = tierSize.width;
     const int dstH = tierSize.height;
-    if (dstW > 16384 || dstH > 16384) return nullptr;
+    if (dstW > 16384 || dstH > 16384) return giveUp();
 
-    // ── Acquire this worker's OWN Nv12Converter sized for dst.
-    //    Per-worker instance — no shared apiMutex,
+    // ── Acquire this worker's OWN Nv12Converter for these sizes.
+    //    Per-worker instance — no lock,
     //    no inline wait, no cross-worker serialisation.  Multiple
     //    workers pipeline freely on the compute queue. ──────────────────
     gWorkerStep("convertDecodedToCacheGpu/ensure-converter");
     auto conv = wgs.ensureNv12Converter(
         static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH),
         static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH));
-    if (!conv || !conv->isInitialized()) return nullptr;
+    if (!conv) return giveUp();
+    work.converterHold = conv;   // its images live until the fence signals
 
     // ── Acquire a pooled destination texture (BGRA, concurrent sharing
     //    so compute writes + graphics reads need no queue-ownership
@@ -579,105 +551,19 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
                                     VK_FORMAT_B8G8R8A8_UNORM,
                                     kDstUsage,
                                     std::move(concurrent));
-    if (!dstTex) return nullptr;
+    if (!dstTex) return giveUp();
+    work.dstHold = dstTex;   // not back to the pool before the fence signals
 
-    // ── Per-worker converter means no shared mutable state across
-    //    workers — no apiMutex lock needed, no inline fence wait
-    //    needed.  Each worker's converter is touched only by its own
-    //    thread, so descriptor updates + texture uploads can pipeline
-    //    freely on the compute queue.
-    //
     // ── Open per-worker command buffer.  beginSingleTime allocates + ────
     //    begins with ONE_TIME_SUBMIT flag set.  ─────────────────────────
     VkCommandBuffer cmd = wgs.cmdPool.beginSingleTime();
-    if (cmd == VK_NULL_HANDLE) return nullptr;
+    if (cmd == VK_NULL_HANDLE) return giveUp();
+    work.cmdBuf = cmd;
 
-    std::vector<Texture::StagingCleanup> stagingOut;
-
-    // ── Record convert into cmd.  Five paths:                       ──
-    //    - zero-copy NV12: read 8-bit NV12 from the shared VkBuffer the
-    //                  interop populated (no CPU staging, no per-plane upload).
-    //    - zero-copy P010: read 16-bit P010 from the shared VkBuffer
-    //                  (HEVC 10-bit / AV1 10-bit zero-copy).
-    //                  UV plane lives at offset W*H*2 (twice NV12's offset
-    //                  because each sample is 2 bytes).
-    //    - NV12 CPU:  upload 8-bit Y/UV planes from CPU, run NV12 shader.
-    //    - P010 CPU:  upload 16-bit Y/UV planes from CPU, run P010 shader.
-    //    - YUV420P:   upload Y/U/V planes from CPU, run YUV420P shader.
-    bool recordOk = false;
-    if (zeroCopyAlloc) {
-        if (zcIsP010) {
-            gWorkerStep("convertDecodedToCacheGpu/record-zc-p010");
-            const VkDeviceSize uvOffset = static_cast<VkDeviceSize>(srcW) * srcH * 2;
-            recordOk = conv->recordConvertP010FromBufferScaled(
-                cmd,
-                reinterpret_cast<VkBuffer>(zeroCopyAlloc->vulkanBuffer),
-                static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH),
-                static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH),
-                /*yOffset=*/  0,
-                /*uvOffset=*/ uvOffset);
-        } else {
-            gWorkerStep("convertDecodedToCacheGpu/record-zc-nv12");
-            const VkDeviceSize uvOffset = static_cast<VkDeviceSize>(srcW) * srcH;
-            recordOk = conv->recordConvertFromBufferScaled(
-                cmd,
-                reinterpret_cast<VkBuffer>(zeroCopyAlloc->vulkanBuffer),
-                static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH),
-                static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH),
-                /*yOffset=*/  0,
-                /*uvOffset=*/ uvOffset);
-        }
-    } else if (srcFmt == AV_PIX_FMT_NV12) {
-        gWorkerStep("convertDecodedToCacheGpu/record-cpu-nv12");
-        recordOk = conv->recordConvertScaled(
-            cmd,
-            decoded.data[0], decoded.linesize[0],
-            decoded.data[1], decoded.linesize[1],
-            static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH),
-            static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH),
-            stagingOut);
-    } else if (srcFmt == AV_PIX_FMT_P010LE || srcFmt == AV_PIX_FMT_P016LE) {
-        gWorkerStep("convertDecodedToCacheGpu/record-cpu-p010");
-        recordOk = conv->recordConvertP010Scaled(
-            cmd,
-            decoded.data[0], decoded.linesize[0],
-            decoded.data[1], decoded.linesize[1],
-            static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH),
-            static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH),
-            stagingOut);
-    } else if (srcFmt == AV_PIX_FMT_YUVA444P12LE) {
-        // ProRes 4444 — per-worker converter + per-worker cmd buffer, so the
-        // 4-plane upload + convert is thread-safe (unlike the shared-pool path
-        // that crashed).  Real alpha, full 4:4:4 chroma, GPU-resident output.
-        gWorkerStep("convertDecodedToCacheGpu/record-cpu-yuva444p12");
-        recordOk = conv->recordConvertYuva444p12Scaled(
-            cmd,
-            decoded.data[0], decoded.linesize[0],
-            decoded.data[1], decoded.linesize[1],
-            decoded.data[2], decoded.linesize[2],
-            decoded.data[3], decoded.linesize[3],
-            static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH),
-            static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH),
-            stagingOut);
-    } else {
-        gWorkerStep("convertDecodedToCacheGpu/record-cpu-yuv420p");
-        recordOk = conv->recordConvertYuv420pScaled(
-            cmd,
-            decoded.data[0], decoded.linesize[0],
-            decoded.data[1], decoded.linesize[1],
-            decoded.data[2], decoded.linesize[2],
-            static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH),
-            static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH),
-            stagingOut);
-    }
-    if (!recordOk) {
-        vkEndCommandBuffer(cmd);
-        wgs.cmdPool.freeBuffer(cmd);
-        for (auto& s : stagingOut) s.destroy();
-        if (zeroCopyAlloc && interop)
-            interop->free(std::move(zeroCopyAlloc));
-        return nullptr;
-    }
+    gWorkerStep("convertDecodedToCacheGpu/record");
+    if (!conv->record(cmd, picture, static_cast<uint32_t>(dstW),
+                      static_cast<uint32_t>(dstH), Nv12Converter::Output::Bgra8))
+        return giveUp();
 
     // ── Transition dstTex UNDEFINED → TRANSFER_DST_OPTIMAL.
     //    oldLayout=UNDEFINED discards the previous contents — correct
@@ -711,8 +597,9 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
         region.extent         = {static_cast<uint32_t>(dstW),
                                  static_cast<uint32_t>(dstH), 1};
         vkCmdCopyImage(cmd,
-            conv->outputTexture().image(), VK_IMAGE_LAYOUT_GENERAL,
-            dstTex->image(),                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            conv->outputTexture(Nv12Converter::Output::Bgra8).image(),
+            VK_IMAGE_LAYOUT_GENERAL,
+            dstTex->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &region);
     }
 
@@ -748,31 +635,21 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     // SHADER_READ_ONLY_OPTIMAL as oldLayout) — do not use the tracker.
 
     gWorkerStep("convertDecodedToCacheGpu/end-cmd-buffer");
-    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-        wgs.cmdPool.freeBuffer(cmd);
-        for (auto& s : stagingOut) s.destroy();
-        if (zeroCopyAlloc && interop)
-            interop->free(std::move(zeroCopyAlloc));
-        return nullptr;
-    }
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return giveUp();
 
     gWorkerStep("convertDecodedToCacheGpu/submit");
 
-    // ── Per-call fence for deferred CPU-side cleanup of staging
-    //    buffers + cmd buffer. NOT used for compositor ordering: the
+    // ── Per-call fence for deferred CPU-side cleanup of
+    //    `work`. NOT used for compositor ordering: the
     //    compositor submits on the graphics queue and waits on the producer
     //    timeline semaphore instead. See WorkerGpuState::pending in
     //    MediaPoolPrefetchGpu.h.
     gWorkerStep("convertDecodedToCacheGpu/submit/create-fence");
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    if (vkCreateFence(ctx.vkDevice(), &fci, nullptr, &fence) != VK_SUCCESS) {
-        wgs.cmdPool.freeBuffer(cmd);
-        for (auto& s : stagingOut) s.destroy();
-        if (zeroCopyAlloc && interop)
-            interop->free(std::move(zeroCopyAlloc));
-        return nullptr;
+    if (vkCreateFence(ctx.vkDevice(), &fci, nullptr, &work.fence) != VK_SUCCESS) {
+        work.fence = VK_NULL_HANDLE;
+        return giveUp();
     }
 
     // ── Build VkTimelineSemaphoreSubmitInfo for both wait (ZC) and signal
@@ -788,9 +665,10 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
 
     gWorkerStep("convertDecodedToCacheGpu/submit/wait-semaphore");
     VkSemaphore           waitSem   = VK_NULL_HANDLE;
-    VkPipelineStageFlags  waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    // The first thing to read what CUDA wrote is a buffer-to-image copy.
+    VkPipelineStageFlags  waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     uint64_t              waitValue = 0;
-    if (zeroCopyAlloc && interop) {
+    if (zeroCopy) {
         waitSem   = reinterpret_cast<VkSemaphore>(interop->vkSemaphore());
         waitValue = interop->lastSignalValue();
         tlInfo.waitSemaphoreValueCount = 1;
@@ -823,20 +701,19 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     GpuSubmission sub{};
     sub.cmd             = cmd;
     sub.queue           = GpuQueueKind::Compute;
-    sub.completionFence = fence;
-    sub.tag             = zeroCopyAlloc ? "prefetch-zerocopy"
-                                        : "prefetch-decode-convert";
+    sub.completionFence = work.fence;
+    sub.tag             = zeroCopy ? "prefetch-zerocopy"
+                                   : "prefetch-decode-convert";
 
     // Attach pNext only when at least one timeline operation is present.
     // VkTimelineSemaphoreSubmitInfo with both counts at zero would still
     // be valid but it's cleaner to skip the chain in the trivial case.
     const bool needTimelineInfo =
-        (zeroCopyAlloc && waitSem != VK_NULL_HANDLE) ||
-        (prefetchSignalSem != VK_NULL_HANDLE);
+        waitSem != VK_NULL_HANDLE || prefetchSignalSem != VK_NULL_HANDLE;
     if (needTimelineInfo) {
         sub.pNext = &tlInfo;
     }
-    if (zeroCopyAlloc && waitSem != VK_NULL_HANDLE) {
+    if (waitSem != VK_NULL_HANDLE) {
         sub.waitSemaphores     = &waitSem;
         sub.waitStages         = &waitStage;
         sub.waitSemaphoreCount = 1;
@@ -852,12 +729,7 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     if (sr != VK_SUCCESS) {
         spdlog::warn("convertDecodedToCacheGpu: submit failed vk={} handle={} frame={}",
                      static_cast<int>(sr), task.handle, frameNumber);
-        vkDestroyFence(ctx.vkDevice(), fence, nullptr);
-        wgs.cmdPool.freeBuffer(cmd);
-        for (auto& s : stagingOut) s.destroy();
-        if (zeroCopyAlloc && interop)
-            interop->free(std::move(zeroCopyAlloc));
-        return nullptr;
+        return giveUp();
     }
 
     // ── Cross-queue visibility (UPGRADE_PLAN Path C optimisation) ───────
@@ -872,27 +744,13 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     // could not be created, so every returned GPU-resident frame has a valid
     // producer signal for the graphics-queue wait.
 
-    // Deferred cleanup: with the fence already signalled above, the
-    // first pollAndCleanup pass on the next worker iteration will
-    // reclaim these resources immediately — no GPU work outstanding.
-    // We still push to wgs.pending rather than freeing inline so the
-    // per-worker resource recycling stays in one place.
+    // Deferred cleanup: the next pollAndCleanup after the fence has
+    // signalled frees all this.
     gWorkerStep("convertDecodedToCacheGpu/submit/push-pending");
-    WorkerGpuState::PendingSubmit p;
-    p.fence       = fence;
-    p.cmdBuf      = cmd;
-    p.staging     = std::move(stagingOut);
-    p.sharedAlloc = std::move(zeroCopyAlloc);
-    p.interop     = interop;
-    p.dstHold     = dstTex;  // keep the dst texture alive until fence signals
-    p.converterHold = conv;  // descriptor/images live through fence completion
-    wgs.pending.push_back(std::move(p));
+    wgs.pending.push_back(std::move(work));
 
-    // Increment telemetry based on which path won.  zeroCopyAlloc has
-    // been moved into the pending entry, so check the path indirectly
-    // via whether interop was set up for this call.
-    const bool wasZeroCopy = (wgs.pending.back().sharedAlloc != nullptr);
-    if (wasZeroCopy) {
+    // Increment telemetry based on which path won.
+    if (zeroCopy) {
         m_perf.zeroCopyDecoded.fetch_add(1, std::memory_order_relaxed);
     } else {
         m_perf.gpuResidentDecoded.fetch_add(1, std::memory_order_relaxed);
@@ -916,10 +774,9 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     cached->isKeyframe      = decoded.isKeyframe;
     cached->timestamp       = decoded.timestamp;
     cached->pinned          = (task.info.frameCount <= 1);
-    cached->isLoopFrame     = task.isLoop;
     cached->gpuReady        = true;
-    cached->origin          = wasZeroCopy ? ConverterOrigin::GpuZeroCopy
-                                          : ConverterOrigin::GpuShader;
+    cached->origin          = zeroCopy ? ConverterOrigin::GpuZeroCopy
+                                       : ConverterOrigin::GpuShader;
     cached->gpuImageView    = reinterpret_cast<uint64_t>(dstTex->imageView());
     cached->gpuSampler      = reinterpret_cast<uint64_t>(dstTex->sampler());
     cached->gpuTextureOwner = dstTex;   // shared_ptr — co-owned with the cache
@@ -936,14 +793,57 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCacheGpu(
     // gpuTextureOwner if needed.  GpuContext::readbackTexture is
     // thread-safe.
     cached->lazyReadback = [texOwner = dstTex](std::vector<uint8_t>& outPixels) {
-        if (!texOwner) return false;
-        const uint32_t w = texOwner->width();
-        const uint32_t h = texOwner->height();
-        return GpuContext::get().readbackTexture(
-            const_cast<Texture*>(texOwner.get()), w, h, outPixels);
+        return texOwner && GpuContext::get().readbackTexture(
+            const_cast<Texture*>(texOwner.get()), outPixels);
     };
 
     return cached;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// MediaPool::convertDecodedToRgba16f — see header.
+// ─────────────────────────────────────────────────────────────────────────
+std::shared_ptr<CachedFrame> MediaPool::convertDecodedToRgba16f(
+    PrefetchDecoderState& state, const PrefetchTask& task,
+    DecodedFrame& decoded, WorkerGpuState* wgs)
+{
+    if (!wgs || !wgs->ready() || !GpuContext::get().isOperational()) return nullptr;
+    if (decoded.isHardware) {
+        DecodedFrame cpuFrame;
+        if (!state.decoder->transferHardwareFrame(decoded, cpuFrame)) return nullptr;
+        decoded = std::move(cpuFrame);
+    }
+    Nv12Converter::Picture picture;
+    if (!Nv12Converter::describe(decoded, resolveColorConversion(task.info), picture))
+        return nullptr;
+#ifdef ROUNDTABLE_HAS_FFMPEG
+    const auto pictureHold = readInPlace(picture, decoded, *m_pictureMemory);
+#endif
+    const auto converter = wgs->ensureNv12Converter(
+        picture.width, picture.height, picture.width, picture.height);
+    if (!converter) return nullptr;
+
+    auto pool = m_pixelPool;
+    auto frame = std::shared_ptr<CachedFrame>(new CachedFrame, [pool](CachedFrame* f) {
+        pool->recycle(std::move(f->rgba16f));
+        delete f;
+    });
+    frame->mediaId       = task.handle;
+    frame->frameNumber   = task.frameNumber;
+    frame->width         = picture.width;
+    frame->height        = picture.height;
+    frame->tier          = task.tier;
+    frame->isKeyframe    = decoded.isKeyframe;
+    frame->timestamp     = decoded.timestamp;
+    frame->origin        = ConverterOrigin::GpuShader;
+    frame->depth         = 16;
+    frame->rgba16fStride = picture.width * 8;
+    frame->rgba16f       = pool->acquire(
+        static_cast<size_t>(frame->rgba16fStride) * frame->height);
+    if (!converter->convertAndReadback(picture, picture.width, picture.height,
+                                       Nv12Converter::Output::Rgba16f, frame->rgba16f))
+        return nullptr;
+    return frame;
 }
 
 // ─────────────────────────────────────────────────────────────────────────

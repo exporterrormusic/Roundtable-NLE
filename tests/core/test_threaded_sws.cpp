@@ -89,10 +89,10 @@ struct Image {
 
 /// Convert `src` to `dstFmt` with the given thread count and colourspace.
 bool convert(const Image& src, Image& dst, int threads, int flags,
-             int colorspace, int srcRange)
+             int colorspace, int srcRange, const double* params = nullptr)
 {
     SwsContext* ctx = createSwsContext(src.w, src.h, src.fmt, dst.w, dst.h, dst.fmt,
-                                       flags, threads);
+                                       flags, threads, params);
     if (!ctx) return false;
     if (colorspace >= 0) {
         const int* t = sws_getCoefficients(colorspace);
@@ -107,7 +107,13 @@ bool convert(const Image& src, Image& dst, int threads, int flags,
 struct Case {
     const char* name;
     int srcFmt, dstFmt, flags, colorspace, srcRange;
+    const double* params = nullptr;
 };
+
+/// The scalers of convertDecodedToBgra.
+constexpr double kLinear[2] = {0.45, 0.225};
+constexpr int kSameSize = SWS_BICUBIC | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+constexpr int kSmaller  = SWS_AREA | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
 
 } // namespace
 
@@ -116,10 +122,10 @@ TEST(ThreadedSws, MatchesSingleThreadedOutput)
     constexpr int kW = 1920, kH = 1080;
     const Case cases[] = {
         // Decode side (convertDecodedToBgra): every matrix/range it sets.
-        {"nv12 709 limited",     AV_PIX_FMT_NV12,        AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, SWS_CS_ITU709, 0},
-        {"yuv420p 601 full",     AV_PIX_FMT_YUV420P,     AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, SWS_CS_ITU601, 1},
-        {"yuv422p10 709",        AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, SWS_CS_ITU709, 0},
-        {"p010 2020",            AV_PIX_FMT_P010LE,      AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, SWS_CS_BT2020, 0},
+        {"nv12 709 limited",     AV_PIX_FMT_NV12,        AV_PIX_FMT_BGRA, kSameSize, SWS_CS_ITU709, 0, kLinear},
+        {"yuv420p 601 full",     AV_PIX_FMT_YUV420P,     AV_PIX_FMT_BGRA, kSameSize, SWS_CS_ITU601, 1, kLinear},
+        {"yuv422p10 709",        AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_BGRA, kSameSize, SWS_CS_ITU709, 0, kLinear},
+        {"p010 2020",            AV_PIX_FMT_P010LE,      AV_PIX_FMT_BGRA, kSameSize, SWS_CS_BT2020, 0, kLinear},
         // Encode side (FfmpegEncoderBase): BGRA → each encoder format.
         {"bgra -> yuv420p",      AV_PIX_FMT_BGRA, AV_PIX_FMT_YUV420P,     SWS_BILINEAR, -1, 0},
         {"bgra -> yuv422p10",    AV_PIX_FMT_BGRA, AV_PIX_FMT_YUV422P10LE, SWS_BILINEAR, -1, 0},
@@ -131,22 +137,25 @@ TEST(ThreadedSws, MatchesSingleThreadedOutput)
         ASSERT_TRUE(src.data[0]) << c.name;
         src.fill();
         Image single(kW, kH, c.dstFmt), threaded(kW, kH, c.dstFmt);
-        ASSERT_TRUE(convert(src, single, 1, c.flags, c.colorspace, c.srcRange)) << c.name;
-        ASSERT_TRUE(convert(src, threaded, 8, c.flags, c.colorspace, c.srcRange)) << c.name;
+        ASSERT_TRUE(convert(src, single, 1, c.flags, c.colorspace, c.srcRange, c.params)) << c.name;
+        ASSERT_TRUE(convert(src, threaded, 8, c.flags, c.colorspace, c.srcRange, c.params)) << c.name;
         EXPECT_TRUE(threaded.sameAs(single)) << c.name;
     }
 }
 
 TEST(ThreadedSws, Downscale)
 {
-    // The tier convert also resizes (Full → Half); slice threads must not
-    // change filtered rows at the slice seams.
+    // The tier convert also resizes (Full → Half, Quarter); slice threads must
+    // not change filtered rows at the slice seams.
     Image src(1920, 1080, AV_PIX_FMT_NV12);
     src.fill();
-    Image single(960, 540, AV_PIX_FMT_BGRA), threaded(960, 540, AV_PIX_FMT_BGRA);
-    ASSERT_TRUE(convert(src, single, 1, SWS_FAST_BILINEAR, SWS_CS_ITU709, 0));
-    ASSERT_TRUE(convert(src, threaded, 8, SWS_FAST_BILINEAR, SWS_CS_ITU709, 0));
-    EXPECT_TRUE(threaded.sameAs(single));
+    for (const int divisor : {2, 4}) {
+        Image single(1920 / divisor, 1080 / divisor, AV_PIX_FMT_BGRA);
+        Image threaded(1920 / divisor, 1080 / divisor, AV_PIX_FMT_BGRA);
+        ASSERT_TRUE(convert(src, single, 1, kSmaller, SWS_CS_ITU709, 0));
+        ASSERT_TRUE(convert(src, threaded, 8, kSmaller, SWS_CS_ITU709, 0));
+        EXPECT_TRUE(threaded.sameAs(single)) << "1/" << divisor;
+    }
 }
 
 TEST(ThreadedSws, FourKBgraToYuvSpeed)

@@ -134,25 +134,12 @@ uint64_t CompositeService::resolveVideoClipHandle(
             handle = 0;
         }
     } else {
-        // Prefer .mp4 packed-alpha (NVDEC hw decode) over .mov/.webm
-        // (software decode).  Try .mp4 FIRST before the original path
-        // so we never open a slow ProRes when a fast HEVC exists.
+        // The clip's own file, always. An .mp4 of the same name next to a
+        // .mov is a different file (a draft, a delivery copy): opening it
+        // first put it into exports in place of the original.
         namespace fs = std::filesystem;
         fs::path p(mediaPath);
-        if (p.extension() == ".mov" || p.extension() == ".webm") {
-            fs::path mp4Path = fs::path(mediaPath).replace_extension(".mp4");
-            if (fs::exists(mp4Path))
-                handle = m_mediaPool->open(mp4Path);
-            if (handle == 0) {
-                fs::path mp4InVideos = fs::path("assets") / "videos" / mp4Path.filename();
-                if (fs::exists(mp4InVideos))
-                    handle = m_mediaPool->open(mp4InVideos);
-            }
-        }
-
-        // Fall back to original path
-        if (handle == 0)
-            handle = m_mediaPool->open(mediaPath);
+        handle = m_mediaPool->open(mediaPath);
 
         // If that fails, try resolving common search paths
         if (handle == 0) {

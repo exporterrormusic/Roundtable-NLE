@@ -35,12 +35,6 @@ namespace {
 constexpr uint64_t kFnvOffset = 1469598103934665603ull;
 constexpr uint64_t kFnvPrime  = 1099511628211ull;
 
-// Bump to force every cached segment to re-render after the hash algorithm
-// or its coverage changes (old keys can never collide with new ones).
-// v2: nested-sequence inner config now folds in.
-// v4: transition offset and parameters (wipe softness) fold in.
-// v5: transition peers, loaded LUT content and watched source revisions.
-constexpr uint32_t kHashVersion = 5;
 
 // Until the watch scan completes, use a session-local revision for unknown
 // files. An unresolved source cannot hit a persistent entry from a previous
@@ -244,7 +238,7 @@ uint64_t configHash(const Timeline& timeline, int64_t tick, const SequenceLookup
                     uint32_t flags, const SourceRevisions& sources, int64_t* nextChange)
 {
     BinaryWriter w;
-    w.writeU32(kHashVersion);
+    w.writeU32(kRenderStateHashVersion);
     w.writeU32(flags);
     std::vector<const Timeline*> ancestors;
     appendCompositeConfig(w, timeline, tick, &sequences, 0, ancestors, sources, nextChange);

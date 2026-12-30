@@ -67,6 +67,7 @@ class SpineEngine;
 class SpinePreviewWidget;
 class VideoDecoder;
 class AnimationVideoCache;
+class LibraryThumbnails;
 
 /// Shot Composer — three-panel editor for character shot compositions.
 class ShotComposer : public QWidget
@@ -87,10 +88,6 @@ public:
 
     /// Set the presets directory and scan for saved presets.
     void setPresetsDirectory(const std::filesystem::path& dir);
-
-    /// Ensure default shots exist for the given character names.
-    /// Creates a default shot preset for each character that doesn't already have one.
-    void ensureDefaultShotsForCharacters(const QStringList& characters);
 
     // ── Current shot ────────────────────────────────────────────────────
 
@@ -283,7 +280,6 @@ signals:
     void mediaRelinkRequested(const QString& oldPath, const QString& newPath);
 
 private slots:
-    void onShotListSelectionChanged();
     void onLayerListSelectionChanged();
     void onShotNameChanged(const QString& name);
     void onCharacterPropertyChanged();
@@ -330,6 +326,8 @@ private:
     int  addVideoLayer(const std::string& filename);
     void onVideoTimingChanged();
     QImage extractVideoThumbnail(const std::string& path);
+    /// A video's first picture. Any thread.
+    static QImage readFirstVideoFrame(const QString& path);
     void updatePreview();
     void setLibraryIconSize(int sz);
     QPixmap makeCharacterThumbnail(const std::string& charName, int sz);
@@ -454,6 +452,7 @@ private:
     QCheckBox*    m_namedOnlyCheck    = nullptr;
     QSlider*      m_iconZoomSlider    = nullptr;
     int           m_iconSize          = 120;  ///< Current thumbnail size in px
+    LibraryThumbnails* m_libraryThumbnails = nullptr;   ///< backgrounds, puppets, videos
     QPushButton*  m_newShotBtn        = nullptr;
     QPushButton*  m_migratePresetsBtn = nullptr;
     QPushButton*  m_saveShotBtn       = nullptr;

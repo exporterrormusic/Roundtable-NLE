@@ -127,33 +127,6 @@ void ShotComposer::loadDefaults()
         m_characterDefaults[it.key().toStdString()] = it.value().toString().toStdString();
 }
 
-void ShotComposer::ensureDefaultShotsForCharacters(const QStringList& characters)
-{
-    bool added = false;
-    for (const auto& charName : characters) {
-        std::string name = charName.toStdString();
-        // Check if a default shot already exists for this character
-        std::string defaultName = name + " (Default)";
-        if (m_presetManager.hasPreset(defaultName))
-            continue;
-
-        // Also check upper-case variant
-        std::string upperName = charName.toUpper().toStdString() + " (Default)";
-        if (m_presetManager.hasPreset(upperName))
-            continue;
-
-        // Create a default shot preset for this character
-        auto preset = ShotPreset::createDefault(name);
-        preset.setName(defaultName);
-        if (m_presetManager.saveNew(preset)) {
-            spdlog::info("ShotComposer: Created default shot for '{}'", name);
-            added = true;
-        }
-    }
-    if (added)
-        refreshShotList();
-}
-
 std::string ShotComposer::activeShowNamespace() const
 {
     const QString show = activeShowFilter();

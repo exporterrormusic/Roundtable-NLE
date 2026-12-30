@@ -7,10 +7,11 @@
  *   - forward skips (a fast clip);
  *   - backward jumps (a clip re-used later, a reversed clip), which reopen
  *     the frame-threaded export decoder instead of flushing it, and after
- *     enough of them fall back to slice threads.
+ *     enough of them in a row fall back to slice threads for a while.
  *
- * The fixture is a software-decoded MPEG-4 file, so the export decoder runs
- * on frame threads. Each frame's index is drawn as 7 black/white stripes.
+ * It runs on a software-decoded MPEG-4 file, whose export decoder uses frame
+ * threads, and on ProRes, whose export decoder uses slice threads and works one
+ * picture ahead. Each frame's index is drawn as black/white stripes.
  */
 #include <gtest/gtest.h>
 
@@ -34,16 +35,17 @@ namespace {
 
 using namespace rt_test;
 
-class ExportDecodeTest : public ::testing::Test
+/// The parameter is IndexedVideoOptions::proRes.
+class ExportDecodeTest : public ::testing::TestWithParam<AVPixelFormat>
 {
 protected:
     void SetUp() override
     {
-        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-        m_path = std::filesystem::temp_directory_path() /
-            (std::string("rt_export_decode_") + info->name() + ".mp4");
-        if (!writeIndexedVideo(m_path.string()))
-            GTEST_SKIP() << "no MPEG-4 encoder in this FFmpeg";
+        std::string name = ::testing::UnitTest::GetInstance()->current_test_info()->name();
+        std::replace(name.begin(), name.end(), '/', '_');
+        m_path = std::filesystem::temp_directory_path() / ("rt_export_decode_" + name + ".mp4");
+        if (!writeIndexedVideo(m_path.string(), {.proRes = GetParam()}))
+            GTEST_SKIP() << "no encoder for this in this FFmpeg";
         m_cache = std::make_shared<FrameCache>(256ull * 1024 * 1024);
         m_pool = std::make_unique<MediaPool>(m_cache);
         m_handle = m_pool->open(m_path);
@@ -69,9 +71,17 @@ protected:
     MediaHandle                m_handle{InvalidMedia};
 };
 
+INSTANTIATE_TEST_SUITE_P(Codecs, ExportDecodeTest,
+    ::testing::Values(AV_PIX_FMT_NONE, AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUVA444P10),
+    [](const auto& param) {
+        return param.param == AV_PIX_FMT_NONE        ? "Mpeg4"
+             : param.param == AV_PIX_FMT_YUV422P10   ? "ProRes422"
+                                                     : "ProRes4444";
+    });
+
 } // namespace
 
-TEST_F(ExportDecodeTest, InOrderWithRepeatsAndSkips)
+TEST_P(ExportDecodeTest, InOrderWithRepeatsAndSkips)
 {
     // 24p-in-30p cadence (every 4th source frame shown twice), then a 2x
     // stretch across the keyframe at 90.
@@ -93,7 +103,7 @@ TEST_F(ExportDecodeTest, InOrderWithRepeatsAndSkips)
     }
 }
 
-TEST_F(ExportDecodeTest, NeighbouringFramePairsDecodeEachPictureOnce)
+TEST_P(ExportDecodeTest, NeighbouringFramePairsDecodeEachPictureOnce)
 {
     // Optical Flow and Frame Blending ask for source frames N and N+1 on
     // every output frame, several times over when the clip is slowed down;
@@ -120,7 +130,7 @@ TEST_F(ExportDecodeTest, NeighbouringFramePairsDecodeEachPictureOnce)
     }
 }
 
-TEST_F(ExportDecodeTest, BackwardJumpsLandExactly)
+TEST_P(ExportDecodeTest, BackwardJumpsLandExactly)
 {
     // A clip re-used later in the edit, then a reversed run — well past the
     // number of reopens after which the decoder goes slice-threaded.
@@ -128,11 +138,12 @@ TEST_F(ExportDecodeTest, BackwardJumpsLandExactly)
         EXPECT_EQ(frameIndexOf(exact(target).get()), target) << "frame " << target;
     for (int target = 120; target >= 100; --target)
         EXPECT_EQ(frameIndexOf(exact(target).get()), target) << "reverse " << target;
-    for (int target = 101; target < 110; ++target)
+    // Long enough for it to go back to frame threads on the way.
+    for (int target = 101; target < 130; ++target)
         EXPECT_EQ(frameIndexOf(exact(target).get()), target) << "forward again " << target;
 }
 
-TEST_F(ExportDecodeTest, EveryPictureTimestampMatchesItsLabel)
+TEST_P(ExportDecodeTest, EveryPictureTimestampMatchesItsLabel)
 {
     // In order, forward skips and backward jumps: each picture's own
     // timestamp agrees with the frame it is labelled, and a clean CFR file
@@ -151,7 +162,7 @@ TEST_F(ExportDecodeTest, EveryPictureTimestampMatchesItsLabel)
     EXPECT_EQ(m_pool->m_perf.labelMismatches.load(), 0u);
 }
 
-TEST_F(ExportDecodeTest, ScrubDecoderLabelsMatchPictures)
+TEST_P(ExportDecodeTest, ScrubDecoderLabelsMatchPictures)
 {
     // The scrub decoder decodes on from its last picture (delta 1 and short
     // forward jumps) — the path the label check guards.
@@ -167,7 +178,7 @@ TEST_F(ExportDecodeTest, ScrubDecoderLabelsMatchPictures)
     EXPECT_EQ(m_pool->m_perf.labelMismatches.load(), 0u);
 }
 
-TEST_F(ExportDecodeTest, ReleasedDecodersReopen)
+TEST_P(ExportDecodeTest, ReleasedDecodersReopen)
 {
     EXPECT_EQ(frameIndexOf(exact(30).get()), 30);
     m_pool->releaseExportDecoders();
@@ -175,8 +186,14 @@ TEST_F(ExportDecodeTest, ReleasedDecodersReopen)
     EXPECT_EQ(frameIndexOf(exact(32).get()), 32);
 }
 
+TEST_P(ExportDecodeTest, TheLastFramesAreThere)
+{
+    // A decoder that works ahead runs into the end of the file first.
+    for (int target : {kFrames - 3, kFrames - 2, kFrames - 1, kFrames - 1, 0, 1})
+        EXPECT_EQ(frameIndexOf(exact(target).get()), target) << "frame " << target;
+}
 
-TEST_F(ExportDecodeTest, ExactPlaybackHitTopsUpDecodeAhead)
+TEST_P(ExportDecodeTest, ExactPlaybackHitTopsUpDecodeAhead)
 {
     // Steady playback reads exact cache hits. Those used to schedule
     // nothing, so the decode-ahead window drained and was refilled only
@@ -203,6 +220,95 @@ TEST_F(ExportDecodeTest, ExactPlaybackHitTopsUpDecodeAhead)
     EXPECT_TRUE(m_pool->isFrameCached(m_handle, 106, ResolutionTier::Full));
 }
 
+// A long-GOP file whose export decoder fell back to slice threads after a few
+// cuts stayed there, at a third of the speed, for the rest of the export.
+TEST(FrameThreadPolicy, OnlyAFileReadBackwardsLeavesFrameThreads)
+{
+    FrameThreadPolicy policy;
+    for (int clip = 0; clip < 50; ++clip) {
+        policy.noteSeek();
+        EXPECT_TRUE(policy.wanted()) << "clip " << clip;
+        for (int picture = 1; picture < 40; ++picture) policy.noteNext();
+        EXPECT_TRUE(policy.wanted()) << "in clip " << clip;
+    }
+    // A reversed clip.
+    int seeks = 0;
+    while (policy.wanted() && seeks < 100) {
+        policy.noteSeek();
+        ++seeks;
+    }
+    EXPECT_LE(seeks, 10);
+    policy.noteSeek();
+    EXPECT_FALSE(policy.wanted());
+    // The next clip runs forward again.
+    int pictures = 0;
+    while (!policy.wanted() && pictures < 100) {
+        policy.noteNext();
+        ++pictures;
+    }
+    EXPECT_LE(pictures, 15);
+    policy.noteSeek();
+    EXPECT_TRUE(policy.wanted());
+}
+
+/// frameIndexOf() for half floats, whose bit patterns sort like their values.
+static int deepIndexOf(const CachedFrame& frame)
+{
+    constexpr uint16_t kHalf = 0x3800;   // 0.5
+    const auto* row = reinterpret_cast<const uint16_t*>(
+        frame.rgba16f.data() + static_cast<size_t>(kH / 2) * frame.rgba16fStride);
+    int index = 0;
+    for (int bit = 0; bit < kBits; ++bit)
+        if (row[(bit * (kW / kBits) + kW / kBits / 2) * 4 + 1] > kHalf) index |= 1 << bit;
+    return index;
+}
+
+// A 10-bit export gets its pictures in half floats, from the decoder that also
+// delivers the 8-bit ones (for the part of a clip that has a title over it).
+TEST(ExportDecodeGpuTest, DeepColorFramesAreTheRequestedPictures)
+{
+    if (!GpuContext::get().init()) GTEST_SKIP() << "No Vulkan device";
+    const auto path = std::filesystem::temp_directory_path() / "rt_export_decode_deep.mov";
+    for (const AVPixelFormat proRes : {AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUVA444P10}) {
+        SCOPED_TRACE(proRes);
+        ASSERT_TRUE(writeIndexedVideo(path.string(), {.tagBt709 = true, .proRes = proRes}));
+        auto cache = std::make_shared<FrameCache>(256ull * 1024 * 1024);
+        MediaPool pool(cache);
+        pool.onGpuContextReady();
+        const MediaHandle handle = pool.open(path);
+        ASSERT_NE(handle, InvalidMedia);
+        std::shared_ptr<CachedFrame> previous;
+        for (int target : {0, 1, 1, 2, 40, 41, 130, 12, 12, 13, 90, 92, 94, kFrames - 1}) {
+            const auto frame = pool.getDeepColorFrame(handle, target);
+            ASSERT_TRUE(frame) << "frame " << target;
+            EXPECT_TRUE(frame->hasRgba16f());
+            EXPECT_TRUE(frame->pixels.empty());
+            EXPECT_EQ(frame->width, static_cast<uint32_t>(kW));
+            EXPECT_EQ(deepIndexOf(*frame), target);
+            if (previous && previous->frameNumber == target)
+                EXPECT_EQ(frame, previous) << "repeat " << target << " decoded again";
+            previous = frame;
+        }
+        for (int target = 60; target < 66; ++target) {
+            const bool deep = target % 2 == 0;
+            const auto frame = deep
+                ? pool.getDeepColorFrame(handle, target)
+                : pool.getFrame(handle, target, ResolutionTier::Full,
+                                /*scrubMode=*/true, /*forceExact=*/true, /*gpuConvert=*/true);
+            ASSERT_TRUE(frame) << "frame " << target;
+            EXPECT_EQ(frame->hasRgba16f(), deep);
+            if (!deep) ASSERT_TRUE(frame->ensurePixels());
+            EXPECT_EQ(deep ? deepIndexOf(*frame) : frameIndexOf(frame.get()), target);
+        }
+        EXPECT_FALSE(cache->contains(handle, 60, ResolutionTier::Full))
+            << "a frame without 8-bit pixels in the cache";
+        pool.releaseExportDecoders();
+    }
+    GpuContext::get().shutdown();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 // With a GPU, the export decoder converts on the GPU (the prefetch workers'
 // path) and waits for that work before returning: every frame — the first
 // one after open, a backward jump, a forward skip — reads back as exactly
@@ -211,8 +317,10 @@ TEST(ExportDecodeGpuTest, GpuConvertedExactFramesReadBackExactly)
 {
     if (!GpuContext::get().init()) GTEST_SKIP() << "No Vulkan device";
     const auto path = std::filesystem::temp_directory_path() / "rt_export_decode_gpu.mp4";
-    ASSERT_TRUE(writeIndexedVideo(path.string(), /*tagBt709=*/true));
-    {
+    for (const AVPixelFormat proRes :
+         {AV_PIX_FMT_NONE, AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUVA444P10}) {
+        SCOPED_TRACE(proRes);
+        ASSERT_TRUE(writeIndexedVideo(path.string(), {.tagBt709 = true, .proRes = proRes}));
         auto cache = std::make_shared<FrameCache>(256ull * 1024 * 1024);
         MediaPool pool(cache);
         pool.onGpuContextReady();

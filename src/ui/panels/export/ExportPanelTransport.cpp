@@ -34,6 +34,7 @@
 
 #include "audio/AudioEngine.h"
 #include "cache/FrameCache.h"
+#include "playback/AVSyncClock.h"
 #include "playback/PlaybackController.h"
 #include "project/Project.h"
 #include "timeline/Timeline.h"
@@ -60,6 +61,21 @@ RationalFrameRate exportPreviewFrameGrid(const QComboBox* fpsCombo)
 {
     const double fps = fpsCombo ? fpsCombo->currentData().toDouble() : 0.0;
     return canonicalFrameRate(fps > 0.0 ? fps : 30.0);
+}
+
+/// The frame scaled down to fit into `size`; null if there is none.
+QImage exportPreviewPicture(const CachedFrame* frame, const QSize& size)
+{
+    if (!frame || !frame->width || !frame->height) return {};
+    const uint32_t stride = frame->stride ? frame->stride : frame->width * 4;
+    if (stride < static_cast<uint64_t>(frame->width) * 4 ||
+        frame->pixels.size() < static_cast<size_t>(stride) * frame->height) return {};
+    const QImage full(frame->pixels.data(), static_cast<int>(frame->width),
+                      static_cast<int>(frame->height), static_cast<int>(stride),
+                      QImage::Format_ARGB32);
+    const QImage picture = full.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    // One that needed no scaling still points into the frame.
+    return picture.constBits() == full.constBits() ? full.copy() : picture;
 }
 
 } // namespace
@@ -100,24 +116,79 @@ void ExportPanel::onInOutChanged()
 
 // ── Transport control slots ─────────────────────────────────────────────────
 
-bool ExportPanel::renderPreviewFrame(int64_t tick, bool scrub)
+void ExportPanel::renderPreviewFrame(int64_t tick, bool reportEmpty)
 {
     if (!m_previewCallback || !m_previewImageLabel || !isVisible() ||
         QApplication::activeModalWidget() || m_destroying.load(std::memory_order_acquire))
-        return false;
-    const uint32_t width = m_widthSpin ? static_cast<uint32_t>(m_widthSpin->value()) : 1920;
-    const uint32_t height = m_heightSpin ? static_cast<uint32_t>(m_heightSpin->value()) : 1080;
-    auto frame = m_previewCallback(tick, width, height, scrub);
-    if (!frame || !frame->ensurePixels() || !frame->width || !frame->height) return false;
-    const uint32_t stride = frame->stride ? frame->stride : frame->width * 4;
-    if (stride < static_cast<uint64_t>(frame->width) * 4 ||
-        frame->pixels.size() < static_cast<size_t>(stride) * frame->height)
-        return false;
-    QImage img(frame->pixels.data(), static_cast<int>(frame->width),
-               static_cast<int>(frame->height), static_cast<int>(stride), QImage::Format_ARGB32);
-    m_previewImageLabel->setPixmap(QPixmap::fromImage(img).scaled(
-        m_previewImageLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    return true;
+        return;
+    QSize output(m_widthSpin ? m_widthSpin->value() : 1920,
+                 m_heightSpin ? m_heightSpin->value() : 1080);
+    if (m_playing) {
+        // Limit readback while following the clock. Use whole reductions to
+        // keep the aspect ratio exact and avoid reallocating on small resizes.
+        const QSize pane = m_previewImageLabel->size() * m_previewImageLabel->devicePixelRatioF();
+        const QSize visible = output.scaled(pane, Qt::KeepAspectRatio);
+        if (!visible.isEmpty()) {
+            while (output.width() % 2 == 0 && output.height() % 2 == 0 &&
+                   output.width() / 2 >= visible.width() &&
+                   output.height() / 2 >= visible.height())
+                output /= 2;
+        }
+    }
+    const auto width = static_cast<uint32_t>(output.width());
+    const auto height = static_cast<uint32_t>(output.height());
+    // The render reads the published edits, and only this thread publishes.
+    if (m_renderSnapshotProvider) (void)m_renderSnapshotProvider();
+    requestPreview([render = m_previewCallback, tick, width, height]()
+                       -> std::shared_ptr<const CachedFrame> {
+        // scrub=true: the exact picture, without the compositor's settle hold.
+        auto frame = render(tick, width, height, /*scrub=*/true);
+        if (frame) frame->ensurePixels();
+        return frame;
+    }, reportEmpty);
+}
+
+void ExportPanel::requestPreview(
+    std::function<std::shared_ptr<const CachedFrame>()> render, bool reportEmpty)
+{
+    m_previewPictures.request([this, render = std::move(render), reportEmpty,
+                               size = m_previewImageLabel->size()]() -> PictureThread::Show {
+        return [this, reportEmpty, picture = exportPreviewPicture(render().get(), size)] {
+            if (!picture.isNull())
+                m_previewImageLabel->setPixmap(QPixmap::fromImage(picture));
+            else if (reportEmpty && !QApplication::activeModalWidget())   // renders pause for those
+                m_previewImageLabel->setText(tr("No clips at playhead"));
+        };
+    });
+}
+
+void ExportPanel::stopPreview()
+{
+    m_previewPictures.stop();
+}
+
+void ExportPanel::stopPlayback()
+{
+    m_playing = false;
+    m_playbackTimer->stop();
+    m_playPauseBtn->setText(QStringLiteral("\u25B6")); // ▶
+
+    if (m_playbackController) {
+        m_playbackController->pause();
+        m_playbackController->setLoopEnabled(m_savedMainLoop);
+        if (m_savedMainFrameRate > 0.0) {
+            m_playbackController->setFrameRate(m_savedMainFrameRate);
+            m_savedMainFrameRate = 0.0;
+        }
+        if (m_savedMainPlayhead >= 0) {
+            m_playbackController->seekTo(m_savedMainPlayhead);
+            m_savedMainPlayhead = -1;
+        }
+    }
+
+    // Wake the Program Monitor's pipeline back up — it suspended
+    // itself on Play to avoid double-composite contention.
+    emit previewPlaybackToggled(false);
 }
 
 void ExportPanel::onPlayPause()
@@ -125,32 +196,9 @@ void ExportPanel::onPlayPause()
     if (!m_miniTimeline || (!m_timeline && !m_playing)) return;
 
     if (m_playing) {
-        // ── Pause ───────────────────────────────────────────────────
-        m_playing = false;
-        m_playbackTimer->stop();
-        m_playPauseBtn->setText(QStringLiteral("\u25B6")); // ▶
-
-        if (m_playbackController) {
-            m_playbackController->pause();
-
-            // Restore the shared transport's rate and the main timeline's
-            // playhead to what they were before export preview playback.
-            if (m_savedMainFrameRate > 0.0) {
-                m_playbackController->setFrameRate(m_savedMainFrameRate);
-                m_savedMainFrameRate = 0.0;
-            }
-            if (m_savedMainPlayhead >= 0) {
-                m_playbackController->seekTo(m_savedMainPlayhead);
-                m_savedMainPlayhead = -1;
-            }
-        }
-
+        stopPlayback();
         // Render one high-quality frame at current position
         if (m_timeline) renderPreviewFrame(m_miniTimeline->playhead());
-
-        // Wake the Program Monitor's pipeline back up — it suspended
-        // itself on Play to avoid double-composite contention.
-        emit previewPlaybackToggled(false);
     } else {
         // -- Play ---------------------------------------------------------
         m_playing = true;
@@ -164,8 +212,8 @@ void ExportPanel::onPlayPause()
         // Suspend the Program Monitor's playback pipeline BEFORE we
         // call m_playbackController->play().  The shared controller
         // drives the main FrameClock too; without suspension the
-        // FrameProducer thread would race the UI-thread renderPreview
-        // path on m_compositeMutex, doubling effective work and
+        // FrameProducer thread would race this preview's renders
+        // on m_compositeMutex, doubling effective work and
         // producing the choppy-video / smooth-audio symptom users see
         // on 60 fps ProRes preview playback.
         emit previewPlaybackToggled(true);
@@ -173,33 +221,38 @@ void ExportPanel::onPlayPause()
         const RationalFrameRate grid = exportPreviewFrameGrid(m_fpsCombo);
         const double fps = static_cast<double>(grid.numerator) / grid.denominator;
 
-        // Render the FIRST frame immediately so the user sees video
-        // without waiting for the timer to fire (~33ms delay).
-        // scrub=true so the compositor's settle-window hold is BYPASSED
-        // during real-time preview playback — otherwise every tick where
-        // a Full-tier decode isn't ready (typical at 30+fps in export
-        // preview) returns the prior last good composite and the preview
-        // appears frozen.  Accepting partial composites for one or two
-        // frames during a cold decoder warm-up is far better than the
-        // visible freeze the settle window produces here.
-        renderPreviewFrame(m_miniTimeline->playhead());
+        // The first frame, without waiting for the timer.
+        m_playbackStart = m_miniTimeline->playhead();
+        renderPreviewFrame(m_playbackStart);
 
         // Seek PlaybackController to mini-timeline position and play (audio)
         if (m_playbackController) {
             // The controller is shared with the main timeline: remember its
-            // rate so stopping the preview puts it back (it stayed at the
-            // export rate before).
+            // settings so stopping the preview puts them back.
             m_savedMainFrameRate = m_playbackController->frameRate();
+            m_savedMainLoop = m_playbackController->isLoopEnabled();
             m_playbackController->setFrameRate(fps);
-            m_playbackController->seekTo(m_miniTimeline->playhead());
+            m_playbackController->setLoopEnabled(false);
+            m_playbackController->seekTo(m_playbackStart);
             m_playbackController->play();
         }
+        m_playbackTime.start();
 
-        // Poll timer for visual preview updates (half the framerate to
-        // avoid overwhelming the compositor — audio is exact via PortAudio)
-        const int intervalMs = std::max(static_cast<int>(1000.0 / fps), 16);
-        m_playbackTimer->start(intervalMs);
+        // Looks twice per frame which one is due; that costs next to nothing.
+        m_playbackTimer->start(std::max(static_cast<int>(500.0 / fps), 4));
     }
+}
+
+int64_t ExportPanel::playbackPosition() const
+{
+    // Stopped by itself: at the end of the sequence.
+    if (m_playbackController && !m_playbackController->isPlaying())
+        return m_playbackController->currentTick();
+    // The sound's own clock keeps the picture with the sound. Without a sound
+    // device it stands still, and the time that has passed has to do.
+    const auto* sound = m_playbackController ? m_playbackController->syncClock() : nullptr;
+    if (sound && sound->isRunning()) return sound->currentTick();
+    return m_playbackStart + m_playbackTime.nsecsElapsed() * 48 / 1'000'000;
 }
 
 void ExportPanel::onPlaybackTick()
@@ -209,12 +262,6 @@ void ExportPanel::onPlaybackTick()
         return;
     }
 
-    // Use the mini-timeline's own playhead for independent frame stepping.
-    // This keeps the export preview's position separate from the main
-    // timeline (which we save/restore in onPlayPause).
-    const RationalFrameRate grid = exportPreviewFrameGrid(m_fpsCombo);
-    const int64_t tick = stepFrames(m_miniTimeline->playhead(), 1, grid);
-
     // Determine the end-of-range
     int64_t endTick = m_timeline->duration();
     if (m_rangeCombo && m_rangeCombo->currentIndex() == 1) {
@@ -222,25 +269,29 @@ void ExportPanel::onPlaybackTick()
         if (outPt > 0) endTick = outPt;
     }
 
-    if (tick >= endTick) {
+    // The transport stops by itself at the end of the sequence, parked on the
+    // start of a frame: that can be a little before the end.
+    const RationalFrameRate grid = exportPreviewFrameGrid(m_fpsCombo);
+    const bool stopped = m_playbackController && !m_playbackController->isPlaying();
+    const int64_t position = playbackPosition();
+    if (position >= endTick || (stopped && stepFrames(position, 1, grid) >= endTick)) {
         // Reached the end — stop playback
         m_miniTimeline->setPlayhead(endTick);
         // Pausing below renders the final frame once.
         onPlayPause();
         return;
     }
+    if (stopped) {
+        onPlayPause();
+        return;
+    }
 
+    const int64_t tick = std::max(frameStartAtOrBefore(position, grid), m_playbackStart);
+    if (tick == m_miniTimeline->playhead()) return;   // still the same frame
     m_miniTimeline->setPlayhead(tick);
 
-    // Render the preview at full output resolution.  scrub=true bypasses
-    // the compositor's settle-window hold so the preview actually advances
-    // each tick.  With scrub=false (the prior setting), every tick where a
-    // Full-tier decode wasn't ready re-returned the last good composite — at
-    // 30 fps real-time playback that is virtually every tick, so the
-    // preview window froze on the first frame while the timeline's audio
-    // played on.  forceFullResolution=true is preserved by the preview
-    // callback, so charVideoTier is still Full (the scrub-time Half
-    // override only fires when forceFullResolution is false).
+    // When a picture takes longer than a frame,
+    // the frames it missed are skipped, so the picture stays with the audio.
     static int s_tickCount = 0;
     if (++s_tickCount <= 5 || s_tickCount % 30 == 0) {
         spdlog::info("[EXPORT-PLAYBACK] tick={} endTick={} fps={}/{}",

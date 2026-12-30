@@ -53,6 +53,15 @@ struct MappedSourceFrame {
     double  position{0.0};
 };
 
+/// Does the clip show a mix of lowerFrame and upperFrame there (Frame
+/// Blending, Optical Flow)? If not, it shows the one picture `frame`.
+inline bool blendsNeighbours(const VideoClip& clip, const MappedSourceFrame& mapped)
+{
+    return clip.timeInterpolation() != TimeInterpolation::FrameSampling &&
+           mapped.blendPhase > 0.000001 &&
+           mapped.lowerFrame != mapped.upperFrame;
+}
+
 /// Source tick the clip shows at timeline `tick`, before the clamp at 0
 /// (negative = earlier than the media has; mapTickToSourceFrame shows frame 0).
 inline int64_t unclampedSourceTick(const VideoClip& clip, int64_t tick)

@@ -4,6 +4,7 @@
 
 #include "MediaPool.h"
 #include "cache/PrefetchTexturePool.h"
+#include "playback/GpuPictureMemory.h"
 
 #include <cstring>
 #include <algorithm>
@@ -12,8 +13,7 @@
 #include <chrono>
 
 #include "GpuContext.h"
-#include "Nv12Converter.h"
-#include "cuda/CudaVulkanInterop.h"
+#include "vulkan/Texture.h"   // PrefetchTexturePool owns some
 
 // volk provides Vulkan function pointers (VK_NO_PROTOTYPES is defined globally)
 #include <volk.h>
@@ -41,10 +41,8 @@ namespace rt {
 MediaPool::MediaPool(std::shared_ptr<FrameCache> cache)
     : m_cache(cache ? std::move(cache) : std::make_shared<FrameCache>())
     , m_pixelPool(std::make_shared<PixelBufferPool>())
+    , m_pictureMemory(std::make_shared<GpuPictureMemory>())
 {
-    // Configure the scheduler lookahead to match the existing prefetch window.
-    m_scheduler.setMaxLookahead(perfProfile().prefetchAheadFrames);
-
     // Try to allocate the GPU-resident texture pool here. In the typical App
     // startup MediaPool is constructed BEFORE
     // GpuContext::init() runs (App.cpp), so this branch is rarely taken

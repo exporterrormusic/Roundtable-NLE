@@ -4,6 +4,13 @@
 #include <cstdio>
 #include <mutex>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace rt {
 
 namespace {
@@ -34,6 +41,18 @@ uint64_t ThreadRegistry::add(std::string name)
     return id;
 }
 
+void ThreadRegistry::runsHere(uint64_t id) noexcept
+{
+#ifdef _WIN32
+    auto& state = registryState();
+    std::lock_guard lock(state.mutex);
+    for (Entry& e : state.entries)
+        if (e.id == id) e.osThread = GetCurrentThreadId();
+#else
+    (void)id;
+#endif
+}
+
 void ThreadRegistry::remove(uint64_t id) noexcept
 {
     if (id == 0) return;
@@ -51,16 +70,24 @@ std::vector<ThreadRegistry::Entry> ThreadRegistry::live()
     return state.entries;
 }
 
-std::string ThreadRegistry::describeLive(std::chrono::milliseconds lockWait)
+std::optional<std::vector<ThreadRegistry::Entry>> ThreadRegistry::tryLive(
+    std::chrono::milliseconds lockWait)
 {
     auto& state = registryState();
     std::unique_lock lock(state.mutex, std::defer_lock);
-    if (!lock.try_lock_for(lockWait)) return "(thread registry busy)";
-    if (state.entries.empty()) return "none";
+    if (!lock.try_lock_for(lockWait)) return std::nullopt;
+    return state.entries;
+}
+
+std::string ThreadRegistry::describeLive()
+{
+    const auto entries = tryLive();
+    if (!entries) return "(thread registry busy)";
+    if (entries->empty()) return "none";
 
     const auto now = std::chrono::steady_clock::now();
     std::string out;
-    for (const Entry& e : state.entries) {
+    for (const Entry& e : *entries) {
         const double seconds =
             std::chrono::duration<double>(now - e.started).count();
         char age[32];

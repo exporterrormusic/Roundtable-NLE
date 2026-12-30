@@ -363,7 +363,7 @@ Placeholder *scriptTools(MainWindow &mw, const QString &directory)
 {
     auto a = mw.audioSync();
     Toolbar tools(a, "AudioIconRail", "Script Sync",
-                  {"Script…", "Import media…", "Transcribe…", "Filter lines", "Voice Generator", "Settings"});
+                  {"Script…", "Import media…", "Transcribe…", "Voice Generator", "Settings"});
     asCommands(tools);
     tools.bar->insertStretch(4);
     delete tools.bar->takeAt(tools.bar->count() - 1);
@@ -424,9 +424,8 @@ Placeholder *scriptTools(MainWindow &mw, const QString &directory)
     QObject::connect(saveWidth, &QTimer::timeout, sources, [sources, widthKey] {
         rt::appSettings().setValue(widthKey, sources->width());
     });
-    QObject::connect(side, &QStackedWidget::currentChanged, drawer, [=](int mode) {
+    QObject::connect(side, &QStackedWidget::currentChanged, scroll, [scroll] {
         scroll->verticalScrollBar()->setValue(0);
-        column->setStretchFactor(drawer, mode == 3 ? 1 : 2);
     });
     auto index = side->indexOf(generator);
     auto voiceTools = new QStackedWidget;
@@ -435,7 +434,7 @@ Placeholder *scriptTools(MainWindow &mw, const QString &directory)
     voiceTools->addWidget(generator);
     voiceTools->addWidget(draft);
     side->insertWidget(index, voiceTools);
-    auto voice = tools.buttons[4];
+    auto voice = a->voiceGenerationButton();
     voice->setObjectName("VoiceTools");
     QObject::connect(voice, &QPushButton::pressed, a, [=] {
         if (!voice->isChecked())

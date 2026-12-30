@@ -903,10 +903,7 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
                     mapTickToSourceFrame(*videoClip, tick, mediaInfo.get());
                 const TimeInterpolation interpolation =
                     videoClip->timeInterpolation();
-                bool wantsTemporal =
-                    interpolation != TimeInterpolation::FrameSampling &&
-                    mapped.blendPhase > 0.000001 &&
-                    mapped.lowerFrame != mapped.upperFrame;
+                bool wantsTemporal = blendsNeighbours(*videoClip, mapped);
                 // Sampling uses Premiere's nearest-frame behavior.  Both
                 // temporal modes synthesize between floor/ceil endpoints.
                 int64_t frameNum = wantsTemporal
@@ -1206,12 +1203,17 @@ std::vector<LayerInfo> CompositeService::buildLayersForFrame(
                 layer.temporalPhase = temporalPhase;
                 layer.temporalDraft = policy.draftOpticalFlow;
                 layer.temporalFrame = temporalFrame;
-                // Resolve the second endpoint through uploadLayer(), even when
-                // it is already GPU resident.  That path promotes the shared
-                // texture into GpuTextureCache and pins it to the active
-                // submission slot; handing the raw descriptor straight to the
-                // graph here could let its CachedFrame owner disappear before
-                // the GPU fence signals.
+                // An export can have GPU-only endpoints with no upload cache.
+                // Keep temporalFrame attached: submitComposite waits on both
+                // producers and retains both frames until the slot fence signals.
+                if (temporalFrame->gpuReady && temporalFrame->gpuImageView &&
+                    temporalFrame->gpuSampler) {
+                    layer.temporalGpuTextureReady = true;
+                    layer.temporalGpuDescriptor = {
+                        reinterpret_cast<VkSampler>(temporalFrame->gpuSampler),
+                        reinterpret_cast<VkImageView>(temporalFrame->gpuImageView),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                }
             }
 
             if (!scrubMode && frame && frame->mediaId != 0)

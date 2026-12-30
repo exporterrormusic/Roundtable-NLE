@@ -10,6 +10,9 @@
 #include <functional>
 #include <thread>
 #include <vector>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace rt {
 
@@ -114,6 +117,78 @@ uint16_t quantizeA10(float alpha) noexcept
 
 namespace {
 
+#if defined(_M_X64) || defined(__SSE2__)
+// Four half words in the low lanes. Match halfToFloat, including its
+// handling of subnormal and non-finite input, without requiring F16C.
+inline __m128 expandHalf(__m128i h) noexcept
+{
+    const auto words = _mm_unpacklo_epi16(h, _mm_setzero_si128());
+    const auto exp = _mm_and_si128(words, _mm_set1_epi32(0x7c00));
+    const auto special = _mm_cmpeq_epi32(exp, _mm_set1_epi32(0x7c00));
+    const auto sign = _mm_slli_epi32(_mm_and_si128(words, _mm_set1_epi32(0x8000)), 16);
+    const auto value = _mm_add_epi32(_mm_slli_epi32(_mm_and_si128(words,
+        _mm_set1_epi32(0x7fff)), 13), _mm_set1_epi32(112 << 23));
+    const auto normal = _mm_andnot_si128(_mm_cmpeq_epi32(exp, _mm_setzero_si128()), value);
+    return _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(special, _mm_set1_epi32(0x3f800000)),
+        _mm_andnot_si128(special, _mm_or_si128(sign, normal))));
+}
+
+// All legal codes are positive. Truncate after adding half a code to
+// reproduce lround regardless of the thread's rounding mode.
+inline __m128i codes(__m128 value, float scale, float offset, float hi) noexcept
+{
+    auto scaled = _mm_add_ps(_mm_mul_ps(value, _mm_set1_ps(scale)), _mm_set1_ps(offset));
+    scaled = _mm_min_ps(_mm_max_ps(scaled, _mm_set1_ps(64.f)), _mm_set1_ps(hi));
+    return _mm_cvttps_epi32(_mm_add_ps(scaled, _mm_set1_ps(0.5f)));
+}
+
+inline __m128 luma4(__m128 r, __m128 g, __m128 b) noexcept
+{
+    return _mm_add_ps(_mm_add_ps(_mm_mul_ps(r, _mm_set1_ps(0.2126f)),
+                                 _mm_mul_ps(g, _mm_set1_ps(0.7152f))),
+                      _mm_mul_ps(b, _mm_set1_ps(0.0722f)));
+}
+
+inline __m128 pairs(__m128 a, __m128 b) noexcept
+{
+    return _mm_mul_ps(_mm_set1_ps(0.5f), _mm_add_ps(
+        _mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1))));
+}
+
+// ProRes 422: reuse each decoded RGB sample for both luma and chroma.
+// Eight pixels give eight Y values and four independent pairs for Cb/Cr.
+void pack422Row(const uint16_t* src, int width, uint16_t* y, uint16_t* u, uint16_t* v)
+{
+    for (int x = 0; x < width; x += 8) {
+        __m128 r[2], g[2], b[2];
+        __m128i yy[2];
+        for (int i = 0; i < 2; ++i) {
+            const auto* p = reinterpret_cast<const __m128i*>(src + 4 * (x + i * 4));
+            const auto a = _mm_loadu_si128(p);
+            const auto c = _mm_loadu_si128(p + 1);
+            const auto even = _mm_unpacklo_epi16(a, c);
+            const auto odd = _mm_unpackhi_epi16(a, c);
+            const auto rg = _mm_unpacklo_epi16(even, odd);
+            r[i] = expandHalf(rg);
+            g[i] = expandHalf(_mm_srli_si128(rg, 8));
+            b[i] = expandHalf(_mm_unpackhi_epi16(even, odd));
+            yy[i] = codes(luma4(r[i], g[i], b[i]), 876.f, 64.f, 940.f);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y + x), _mm_packs_epi32(yy[0], yy[1]));
+        const auto red = pairs(r[0], r[1]);
+        const auto blue = pairs(b[0], b[1]);
+        const auto luma = luma4(red, pairs(g[0], g[1]), blue);
+        const auto cb = _mm_div_ps(_mm_sub_ps(blue, luma), _mm_set1_ps(1.8556f));
+        const auto cr = _mm_div_ps(_mm_sub_ps(red, luma), _mm_set1_ps(1.5748f));
+        const auto uv = _mm_packs_epi32(codes(cb, 896.f, 512.f, 960.f),
+                                        codes(cr, 896.f, 512.f, 960.f));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(u + x / 2), uv);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(v + x / 2), _mm_srli_si128(uv, 8));
+    }
+}
+#endif
+
 /// Pack chroma rows [cy0, cy1) and the luma/alpha rows they cover. Each
 /// output sample depends only on its own source pixels, so bands are
 /// independent and the result does not depend on how rows are split.
@@ -129,6 +204,17 @@ void packBand(const uint16_t* srcRgba16f, int srcStrideBytes,
                         : static_cast<uint16_t>(q10 & 0x3FFu);
     };
 
+#if defined(_M_X64) || defined(__SSE2__)
+    if (target == PackTarget::YUV422P10LE && width % 8 == 0 && dst.y && dst.u && dst.v) {
+        for (int y = cy0; y < cy1; ++y) {
+            const auto* src = reinterpret_cast<const uint16_t*>(
+                reinterpret_cast<const uint8_t*>(srcRgba16f) + static_cast<size_t>(y) * srcStrideBytes);
+            pack422Row(src, width, rowPtr(dst.y, dst.yStride, y),
+                       rowPtr(dst.u, dst.uStride, y), rowPtr(dst.v, dst.vStride, y));
+        }
+        return;
+    }
+#endif
     const int y0 = cy0 * subY;
     const int y1 = std::min(cy1 * subY, height);
 

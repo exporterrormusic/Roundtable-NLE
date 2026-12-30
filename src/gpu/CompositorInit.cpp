@@ -208,13 +208,14 @@ bool Compositor::createOutputTexture()
     // through these so consecutive (and nested inner/outer) composites
     // never share a texture the presenter is still sampling.
     VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
+    if (!cmd) return false;
     for (uint32_t i = 0; i < kOutputRing; ++i)
     {
         auto tex = std::make_shared<Texture>();
         if (!tex->create(m_allocator->handle(), m_device->handle(), cfg))
         {
             spdlog::error("Compositor: Failed to create output ring texture {}", i);
-            m_cmdPool->endSingleTime(cmd, m_queue);
+            m_cmdPool->freeBuffer(cmd);
             for (auto& t : m_outputRing) t.reset();
             m_outputTexture.reset();
             return false;
@@ -222,7 +223,7 @@ bool Compositor::createOutputTexture()
         tex->transitionLayout(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         m_outputRing[i] = std::move(tex);
     }
-    m_cmdPool->endSingleTime(cmd, m_queue);
+    if (!m_cmdPool->endSingleTime(cmd, m_queue)) return false;
 
     m_outputRingIdx = 0;
     m_outputTexture = m_outputRing[0];
@@ -234,20 +235,7 @@ bool Compositor::createOutputTexture()
 
 bool Compositor::createComputePipeline()
 {
-    // Find shader
-    fs::path shaderPaths[] = {
-        fs::path(__FILE__).parent_path().parent_path().parent_path() / "build" / "shaders" / "composite.comp.spv",
-        fs::current_path() / "shaders" / "composite.comp.spv",
-        fs::current_path().parent_path() / "shaders" / "composite.comp.spv",
-        fs::current_path().parent_path() / "build" / "shaders" / "composite.comp.spv",
-    };
-
-    fs::path shaderPath;
-    for (auto& p : shaderPaths)
-    {
-        if (fs::exists(p)) { shaderPath = p; break; }
-    }
-
+    const fs::path shaderPath = findShader("composite.comp.spv");
     if (shaderPath.empty())
     {
         spdlog::error("Compositor: composite.comp.spv not found");

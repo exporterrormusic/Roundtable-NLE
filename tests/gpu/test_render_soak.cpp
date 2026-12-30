@@ -2,8 +2,9 @@
  * Production-context renderer soak test.
  *
  * The shared provider models live preview. RenderGpuResources models an
- * isolated export session. Both workers churn resolution generations while
- * submitting real compositor, effect, transition, Spine, and NV12 work.
+ * isolated export session, WorkerGpuState the decoder threads. Both workers
+ * churn resolution generations while submitting real compositor, effect,
+ * transition, Spine, and NV12 work.
  *
  * Set ROUNDTABLE_RENDER_SOAK_ROUNDS to increase the default two sweeps.
  * For synchronization validation in Release builds, also set:
@@ -21,6 +22,7 @@
 #include "SpineRenderer.h"
 #include "TransitionRenderer.h"
 #include "effects/EffectStack.h"
+#include "playback/MediaPoolPrefetchGpu.h"
 
 #include <algorithm>
 #include <array>
@@ -68,7 +70,7 @@ int soakRounds()
 }
 
 template <typename ResourceProvider>
-SweepResult runRenderSweep(ResourceProvider& resources, int round)
+SweepResult runRenderSweep(ResourceProvider& resources, rt::WorkerGpuState& decoder, int round)
 {
     // Five sizes exceed every three/four-entry render-helper cache. Keeping
     // dimensions small makes the normal regression run practical while still
@@ -138,16 +140,16 @@ SweepResult runRenderSweep(ResourceProvider& resources, int round)
         }
     }
 
-    // Nine converter sizes exceed both the shared (8) and isolated (6)
-    // generation limits. Each converter performs a real upload, dispatch, and
+    // Nine converter sizes exceed a decoder thread's limit of six
+    // generations. Each converter performs a real upload, dispatch, and
     // readback so eviction overlaps production-style converter use.
     constexpr std::array<Resolution, 9> kDecodeResolutions{{
         {32, 18}, {40, 22}, {48, 28}, {56, 32}, {64, 36},
         {72, 42}, {80, 46}, {88, 50}, {96, 54}
     }};
     for (const Resolution resolution : kDecodeResolutions) {
-        auto converter = resources.nv12Converter(
-            resolution.width, resolution.height);
+        auto converter = decoder.ensureNv12Converter(
+            resolution.width, resolution.height, resolution.width, resolution.height);
         if (!converter)
             return failed("NV12 converter creation", resolution);
 
@@ -156,12 +158,15 @@ SweepResult runRenderSweep(ResourceProvider& resources, int round)
         std::vector<uint8_t> uvPlane(
             static_cast<size_t>(resolution.width) * resolution.height / 2u,
             128u);
+        rt::Nv12Converter::Picture picture;
+        picture.width  = resolution.width;
+        picture.height = resolution.height;
+        picture.planes[0] = {yPlane.data(), static_cast<int>(resolution.width)};
+        picture.planes[1] = {uvPlane.data(), static_cast<int>(resolution.width)};
         std::vector<uint8_t> pixels;
-        if (!converter->convertAndReadbackNV12Scaled(
-                yPlane.data(), static_cast<int>(resolution.width),
-                uvPlane.data(), static_cast<int>(resolution.width),
-                resolution.width, resolution.height,
-                resolution.width, resolution.height, pixels) ||
+        if (!converter->convertAndReadback(
+                picture, resolution.width, resolution.height,
+                rt::Nv12Converter::Output::Bgra8, pixels) ||
             pixels.size() != static_cast<size_t>(resolution.width) *
                              resolution.height * 4u) {
             return failed("NV12 conversion", resolution);
@@ -173,7 +178,7 @@ SweepResult runRenderSweep(ResourceProvider& resources, int round)
 
 void expectWorkingSetWithinLimits(
     const rt::GpuGenerationWorkingSetStats& stats,
-    size_t nv12EntryLimit)
+    const rt::WorkerGpuState& decoder)
 {
     constexpr size_t kMiB = 1024ull * 1024ull;
     EXPECT_LE(stats.compositors.residentEntries, 3u);
@@ -186,7 +191,7 @@ void expectWorkingSetWithinLimits(
     EXPECT_LE(stats.spineRenderers.estimatedBytes, 768u * kMiB);
     EXPECT_LE(stats.transitionRenderers.residentEntries, 3u);
     EXPECT_LE(stats.transitionRenderers.estimatedBytes, 128u * kMiB);
-    EXPECT_LE(stats.nv12Converters.residentEntries, nv12EntryLimit);
+    EXPECT_LE(decoder.nv12Converters.stats().residentEntries, 6u);
 }
 
 } // namespace
@@ -205,6 +210,9 @@ TEST(RenderSoakTest, ConcurrentPreviewExportResolutionChurnStaysBounded)
 
     rt::RenderGpuResources isolatedExport;
     ASSERT_TRUE(isolatedExport.init());
+    rt::WorkerGpuState previewDecoder, exportDecoder;
+    ASSERT_TRUE(rt::initWorkerGpuState(previewDecoder, "soak preview"));
+    ASSERT_TRUE(rt::initWorkerGpuState(exportDecoder, "soak export"));
 
     const int rounds = soakRounds();
     const uint64_t deviceWaitsBefore =
@@ -215,13 +223,12 @@ TEST(RenderSoakTest, ConcurrentPreviewExportResolutionChurnStaysBounded)
     rt::MemoryStats warmWorkingSet{};
     rt::MemoryStats finalWorkingSet{};
     for (int round = 0; round < rounds; ++round) {
-        auto preview = std::async(std::launch::async, [&gpu, round] {
-            return runRenderSweep(gpu, round);
+        auto preview = std::async(std::launch::async, [&, round] {
+            return runRenderSweep(gpu, previewDecoder, round);
         });
-        auto exportRender = std::async(
-            std::launch::async, [&isolatedExport, round] {
-                return runRenderSweep(isolatedExport, round);
-            });
+        auto exportRender = std::async(std::launch::async, [&, round] {
+            return runRenderSweep(isolatedExport, exportDecoder, round);
+        });
 
         const SweepResult previewResult = preview.get();
         const SweepResult exportResult = exportRender.get();
@@ -233,9 +240,9 @@ TEST(RenderSoakTest, ConcurrentPreviewExportResolutionChurnStaysBounded)
             warmWorkingSet = current;
         finalWorkingSet = current;
 
-        expectWorkingSetWithinLimits(gpu.generationCacheStats(), 8u);
+        expectWorkingSetWithinLimits(gpu.generationCacheStats(), previewDecoder);
         expectWorkingSetWithinLimits(
-            isolatedExport.generationCacheStats(), 6u);
+            isolatedExport.generationCacheStats(), exportDecoder);
     }
 
     // The first sweep warms every lazy resource. Repeating the identical

@@ -4,32 +4,13 @@
 
 #include <volk.h>
 #include "RgbToNv12Converter.h"
-#include "PathUtils.h"
+#include "vulkan/Pipeline.h"
 
 #include <spdlog/spdlog.h>
-
-#include <filesystem>
-#include <fstream>
-#include <vector>
-
-namespace fs = std::filesystem;
 
 namespace rt {
 
 namespace {
-
-fs::path findShader(const char* name)
-{
-    fs::path candidates[] = {
-        fs::path(__FILE__).parent_path().parent_path().parent_path() / "build" / "shaders" / name,
-        fs::current_path() / "shaders" / name,
-        fs::current_path().parent_path() / "shaders" / name,
-        fs::current_path().parent_path() / "build" / "shaders" / name,
-    };
-    for (auto& p : candidates)
-        if (fs::exists(p)) return p;
-    return {};
-}
 
 struct PushConstants
 {
@@ -115,23 +96,8 @@ bool RgbToNv12Converter::init(VkDevice device)
         return false;
     }
 
-    const fs::path spvPath = findShader("rgb_to_nv12.comp.spv");
-    std::ifstream file(spvPath, std::ios::binary | std::ios::ate);
-    if (spvPath.empty() || !file.is_open()) {
-        spdlog::warn("RgbToNv12Converter: rgb_to_nv12.comp.spv not found");
-        shutdown();
-        return false;
-    }
-    std::vector<char> spirv(static_cast<size_t>(file.tellg()));
-    file.seekg(0);
-    file.read(spirv.data(), static_cast<std::streamsize>(spirv.size()));
-
-    VkShaderModuleCreateInfo smCI{};
-    smCI.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smCI.codeSize = spirv.size();
-    smCI.pCode    = reinterpret_cast<const uint32_t*>(spirv.data());
-    if (vkCreateShaderModule(m_device, &smCI, nullptr, &m_shader) != VK_SUCCESS) {
-        spdlog::error("RgbToNv12Converter: failed to create shader module");
+    m_shader = loadShaderModule(m_device, "rgb_to_nv12.comp.spv");
+    if (m_shader == VK_NULL_HANDLE) {
         shutdown();
         return false;
     }

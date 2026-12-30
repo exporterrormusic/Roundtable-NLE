@@ -129,6 +129,15 @@ bool Buffer::create(VmaAllocator allocator, VkDeviceSize size, BufferUsage usage
                                 VMA_ALLOCATION_CREATE_MAPPED_BIT;
         break;
 
+    case BufferUsage::StagingCached:
+        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        // Dedicated: freeing one gives its memory back at once.
+        allocCreateInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                                VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        break;
+
     case BufferUsage::Readback:
         bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -176,6 +185,7 @@ bool Buffer::create(VmaAllocator allocator, VkDeviceSize size, BufferUsage usage
     {
         spdlog::error("Failed to create buffer (size: {} bytes, VkResult: {})",
                       size, static_cast<int>(result));
+        destroy();   // or size() would claim memory that isn't there
         return false;
     }
 
@@ -241,6 +251,16 @@ void Buffer::unmap()
         m_mappedData = nullptr;
         m_explicitMapActive = false;
     }
+}
+
+// ── isHostCached ────────────────────────────────────────────────────────────
+
+bool Buffer::isHostCached() const noexcept
+{
+    if (!m_allocation) return false;
+    VkMemoryPropertyFlags properties = 0;
+    vmaGetAllocationMemoryProperties(m_allocator, m_allocation, &properties);
+    return (properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 }
 
 // ── upload ──────────────────────────────────────────────────────────────────

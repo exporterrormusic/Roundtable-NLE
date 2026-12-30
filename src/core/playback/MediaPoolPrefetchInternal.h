@@ -141,6 +141,36 @@ inline bool containsTaskKey(const std::deque<PrefetchTask>& queue,
         [&](const PrefetchTask& queued) { return sameTaskKey(queued, task); });
 }
 
+/// For a jump forward from the decoder's last picture to `target`: seek
+/// there (true), or decode on to it?
+/// `frameThreaded`: the decoder has the next few pictures under way already.
+/// `reopensToSeek`: a long-GOP decoder that must be reopened to seek.
+inline bool seekForForwardJump(const VideoStreamInfo& info, int64_t lastDecoded,
+                               int64_t target, bool frameThreaded,
+                               bool reopensToSeek) noexcept
+{
+    constexpr int64_t kMaxDecodeOn = 150;
+    constexpr int64_t kFrameThreadsUnderWay = 8;
+    const int64_t delta = target - lastDecoded;
+    if (delta <= 1) return false;
+    if (delta > kMaxDecodeOn) return true;
+    // All-intra: nothing in between is needed. Decoding it anyway made one
+    // scrub step on 4K ProRes 422 take up to five seconds.
+    if (info.allIntra)
+        return delta > (frameThreaded ? kFrameThreadsUnderWay : 1);
+    // AVC camera MXF commonly exposes no AVIndexEntry list, even though
+    // the demuxer can seek directly to a random access point. Avoid walking
+    // multiple GOPs on a large jump. Precise seek still verifies the PTS.
+    if (!info.keyframes && !reopensToSeek && !info.isVFR &&
+        info.containerFormat == "mxf" && info.codecName == "h264")
+        return delta > 32;
+    // Long GOP: worth it across a keyframe that is closer to the target.
+    // P-frame-only footage references EVERY picture, so decoding on costs
+    // the whole gap while a seek costs only keyframe..target.
+    return info.keyframes && !reopensToSeek &&
+           info.keyframes->seekBeatsDecodingOn(lastDecoded, target);
+}
+
 } // namespace prefetch_detail
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -258,6 +288,15 @@ inline int exportDecodeThreads() noexcept
 {
     const unsigned cores = std::thread::hardware_concurrency();
     return static_cast<int>(std::clamp(cores, 2u, 8u));
+}
+
+/// Slice threads for a decoder that delivers one all-intra picture at a time
+/// (a scrub step). Only one such decode runs at once, and a 4K ProRes picture
+/// takes a third of the time on 16 threads that it takes on two.
+inline int allIntraDecodeThreads() noexcept
+{
+    const unsigned cores = std::thread::hardware_concurrency();
+    return static_cast<int>(std::clamp(cores / 2, 2u, 16u));
 }
 
 /// Free a scrub/export slot's decoder state; call with slot.mutex held.

@@ -126,6 +126,22 @@ void ProjectPanel::rebuildTable()
         sb->setValue(prevScroll);
 }
 
+void ProjectPanel::refreshThumbnail(const QString& projectFile)
+{
+    // Just this cell: rebuildTable() reads the picture of every project.
+    const auto info = std::find_if(m_allProjects.cbegin(), m_allProjects.cend(), [&](const auto& p) {
+        return p.filePath.compare(projectFile, Qt::CaseInsensitive) == 0;
+    });
+    if (info == m_allProjects.cend()) return;
+    for (int row = 0; row < m_projectTable->rowCount(); ++row) {
+        const auto* item = m_projectTable->item(row, 1);
+        if (item && item->data(Qt::UserRole + 1).toString() == info->filePath)
+            m_projectTable->setCellWidget(row, 0,
+                createProjectThumb(*info, m_projectTable, this, {projectPixels(160), projectPixels(90)}));
+    }
+    if (m_sidePanelMode == SidePanelMode::Open) populateOpenList();
+}
+
 // =============================================================================
 // Selection helpers
 // =============================================================================

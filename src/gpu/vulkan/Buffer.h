@@ -28,6 +28,7 @@ enum class BufferUsage : uint8_t
     Uniform,         // Uniform buffer (host-visible, coherent)
     Storage,         // Storage buffer (device-local, compute r/w)
     Staging,         // Staging buffer (host-visible, for upload transfers)
+    StagingCached,   // Upload source the CPU reads back as well (system memory; see isHostCached)
     Readback,        // Readback buffer (host-visible, for GPU→CPU download)
     StorageReadback, // Readback buffer a compute shader writes directly (host-visible)
     IndirectDraw,    // Indirect draw commands
@@ -77,6 +78,9 @@ public:
     [[nodiscard]] VkDeviceSize   size()       const noexcept { return m_size; }
     [[nodiscard]] BufferUsage    usage()      const noexcept { return m_usage; }
     [[nodiscard]] bool           isMapped()   const noexcept { return m_mappedData != nullptr; }
+    /// CPU reads of the mapped memory go through its caches. Without that they
+    /// are some twenty times slower.
+    [[nodiscard]] bool           isHostCached() const noexcept;
 
     operator VkBuffer() const noexcept { return m_buffer; }
 

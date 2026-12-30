@@ -158,36 +158,6 @@ bool FrameCache::contains(uint64_t mediaId, int64_t frameNumber,
     return m_map.find(key) != m_map.end();
 }
 
-std::shared_ptr<CachedFrame> FrameCache::getNearestBefore(
-    uint64_t mediaId, int64_t preferFrame, ResolutionTier tier) const
-{
-    std::lock_guard lock(m_mutex);
-
-    // Scan the map for the best candidate.  This is O(N) in cache size
-    // but only runs on the rare miss path (SKIPPING-clip fallback), so
-    // the extra cost is paid only when we'd otherwise drop a layer.
-    std::shared_ptr<CachedFrame> bestBefore;
-    int64_t bestBeforeDist = INT64_MAX;
-    std::shared_ptr<CachedFrame> bestAny;
-    int64_t bestAnyDist = INT64_MAX;
-
-    for (const auto& [key, entry] : m_map) {
-        if (key.mediaId != mediaId || key.tier != tier) continue;
-        if (!entry.frame) continue;
-        if (entry.frame->pixels.empty() && !entry.frame->gpuReady) continue;
-        const int64_t dist = std::abs(key.frameNumber - preferFrame);
-        if (key.frameNumber <= preferFrame && dist < bestBeforeDist) {
-            bestBeforeDist = dist;
-            bestBefore = entry.frame;
-        }
-        if (dist < bestAnyDist) {
-            bestAnyDist = dist;
-            bestAny = entry.frame;
-        }
-    }
-    return bestBefore ? bestBefore : bestAny;
-}
-
 // ─── Bulk operations ────────────────────────────────────────────────────────
 
 void FrameCache::evictMedia(uint64_t mediaId)

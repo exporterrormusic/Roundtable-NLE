@@ -19,11 +19,13 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFrame>
+#include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
+#include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
 #include <QScrollBar>
@@ -40,8 +42,29 @@
 namespace rt {
 
 namespace {
+// One mouse-transparent overlay follows the active editor. Draw outside the
+// waveform so its edge handles and playhead stay visible and draggable.
+class MatchHighlight final : public QFrame
+{
+public:
+    static QColor color() { return QColor(86, 217, 255); }
+
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(color(), 4));
+        painter.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 6, 6);
+        if (auto* waveform = parentWidget()->findChild<MiniWaveformWidget*>()) {
+            const QRect bounds(waveform->mapTo(parentWidget(), QPoint()), waveform->size());
+            painter.setPen(QPen(color(), 2));
+            painter.drawRoundedRect(bounds.adjusted(-3, -3, 3, 3), 3, 3);
+        }
+    }
+};
+
 // Match-state colouring of one left-list row (card frame + number badge).
-void styleLeftCard(QFrame* cardWidget, QLabel* numLabel, int lineNumber, int matchState)
+void styleLeftCard(QFrame* cardWidget, int matchState, bool selected)
 {
     const auto& _tc = Theme::colors();
     QString numBg, cardBg, cardBorder, hoverBg, hoverBorder;
@@ -63,16 +86,18 @@ void styleLeftCard(QFrame* cardWidget, QLabel* numLabel, int lineNumber, int mat
         break;
     }
     cardWidget->setStyleSheet(
-        QString("QFrame#leftCard_%1 { background: %2; border: 1px solid %3; border-radius: %6px; }"
-                "QFrame#leftCard_%1:hover { background: %4; border: 1px solid %5; }")
-            .arg(lineNumber).arg(cardBg, cardBorder, hoverBg, hoverBorder).arg(Theme::metrics().radiusMd));
-    if (numLabel) {
+        QString("QFrame#%1 { background: %2; border: 1px solid %3; border-radius: %6px; }"
+                "QFrame#%1:hover { background: %4; border: 1px solid %5; }")
+            .arg(cardWidget->objectName(), cardBg, cardBorder, hoverBg, hoverBorder).arg(Theme::metrics().radiusMd));
+    if (auto* numLabel = cardWidget->findChild<QLabel*>("scriptRowNumber")) {
+        if (selected) numBg = MatchHighlight::color().name();
         numLabel->setStyleSheet(
             QString("QLabel { color: %2; font-size: %4px; font-weight: bold; "
                     "background: %1; border: none; "
                     "border-top-left-radius: %3px; border-bottom-left-radius: %3px; "
                     "padding: 4px 0px; }")
-                .arg(numBg, Theme::hex(_tc.textBright)).arg(Theme::metrics().radiusMd)
+                .arg(numBg, selected ? QStringLiteral("#071d28") : Theme::hex(_tc.textBright))
+                .arg(Theme::metrics().radiusMd)
                 .arg(Theme::typography().sizeSmall));
     }
     cardWidget->setProperty("matchState", matchState);
@@ -91,7 +116,7 @@ void AudioSync::populateLeftList()
         return;
     }
 
-    // Current character filter from MATCH side panel list
+    // Use the same character filter as the waveform cards.
     QString filterChar;
     bool filterUnmatched = false;
     if (m_charFilterList && m_charFilterList->currentRow() > 0) {
@@ -178,75 +203,35 @@ void AudioSync::buildLeftRow(size_t row, const std::unordered_map<int, int>& lin
     if (it != lineMatchState.end())
         matchState = it->second;
 
-    // Status icon
-    QString icon;
-    QString iconColor;
     const auto& _tc = Theme::colors();
-    switch (matchState) {
-    case 2:  icon = QStringLiteral("\u2713"); iconColor = Theme::hex(_tc.success); break;
-    case 1:  icon = "?"; iconColor = Theme::hex(_tc.warning); break;
-    default: icon = QStringLiteral("\u25CB"); iconColor = Theme::hex(_tc.textDisabled); break;
-    }
-
     QColor cc = characterColor(line.character);
     QString charName = QString::fromStdString(line.character);
     QString dialogueText = QString::fromStdString(line.dialogue);
 
-    // ── Build custom card widget: [ #N | CHAR | dialogue text ] ───
-    // Number box colored by match state
-    QString numBg;
-    switch (matchState) {
-    case 2:  numBg = Theme::hex(_tc.successBtnBg); break;
-    case 1:  numBg = Theme::hex(_tc.warning); break;
-    default: numBg = Theme::hex(_tc.error); break;
-    }
-
-    // Card background with subtle match tint
-    QString cardBg, cardBorder;
-    switch (matchState) {
-    case 2:  cardBg = Theme::hex(_tc.successBg); cardBorder = Theme::hex(_tc.success); break;
-    case 1:  cardBg = Theme::hex(_tc.warningBg); cardBorder = Theme::hex(_tc.warning); break;
-    default: cardBg = Theme::hex(_tc.errorBg); cardBorder = Theme::hex(_tc.error); break;
-    }
-
-    // Hover variant: slightly brighter background + border
-    QString hoverBg, hoverBorder;
-    switch (matchState) {
-    case 2:  hoverBg = Theme::hex(_tc.successBg.lighter(120)); hoverBorder = Theme::hex(_tc.success.lighter(120)); break;
-    case 1:  hoverBg = Theme::hex(_tc.warningBg.lighter(120)); hoverBorder = Theme::hex(_tc.warning.lighter(120)); break;
-    default: hoverBg = Theme::hex(_tc.surface3); hoverBorder = Theme::hex(_tc.border); break;
-    }
-
     auto* cardWidget = new QFrame;
-    cardWidget->setProperty("matchState", matchState);  // refreshLeftListStates()
     cardWidget->setObjectName(QString("leftCard_%1").arg(line.lineNumber));
-    cardWidget->setCursor(Qt::PointingHandCursor);
-    cardWidget->setStyleSheet(
-        QString("QFrame#leftCard_%1 { background: %2; border: 1px solid %3; border-radius: %6px; }"
-                "QFrame#leftCard_%1:hover { background: %4; border: 1px solid %5; }")
-            .arg(line.lineNumber).arg(cardBg, cardBorder, hoverBg, hoverBorder).arg(Theme::metrics().radiusMd));
-
+    cardWidget->setCursor(Qt::ArrowCursor);
     auto* rowLayout = new QHBoxLayout(cardWidget);
     rowLayout->setContentsMargins(0, 0, 0, 0);
     rowLayout->setSpacing(0);
 
-    // Number badge — colored by match state
     auto* numLabel = new QLabel(QString::number(displayIdx));
+    numLabel->setObjectName("scriptRowNumber");
     numLabel->setFixedWidth(36);
     numLabel->setAlignment(Qt::AlignCenter);
-    numLabel->setStyleSheet(
-        QString("QLabel { color: %2; font-size: %4px; font-weight: bold; "
-                "background: %1; border: none; "
-                "border-top-left-radius: %3px; border-bottom-left-radius: %3px; "
-                "padding: 4px 0px; }")
-            .arg(numBg, Theme::hex(_tc.textBright)).arg(Theme::metrics().radiusMd)
-            .arg(Theme::typography().sizeSmall));
     rowLayout->addWidget(numLabel);
+    styleLeftCard(cardWidget, matchState, false);
 
     // Character name tag — neutral bg, colored text
     if (session().script->isShotScript()) {
         // One announcer, so the tag shows the shot instead.
         rowLayout->addWidget(createShotTag(line, 80));
+        auto* marker = new QLabel(QStringLiteral("●"));
+        marker->setObjectName("individualFraming");
+        marker->setStyleSheet(QString("color:%1; background:transparent; border:none").arg(Theme::hex(_tc.warning)));
+        marker->setToolTip(tr("Framing · This line only"));
+        marker->setVisible(hasOwnFraming(line.lineNumber));
+        rowLayout->addWidget(marker);
     } else {
         auto* charLabel = new QLabel(charName);
         charLabel->setFixedWidth(80);
@@ -262,6 +247,10 @@ void AudioSync::buildLeftRow(size_t row, const std::unordered_map<int, int>& lin
     auto* textLabel = new QLabel(dialogueText);
     textLabel->setWordWrap(true);
     enableScriptTextCopy(textLabel, dialogueText);
+    // Keep drag-to-copy and the context menu, but route clicks and trim keys
+    // through the same selection logic as the rest of the script row.
+    textLabel->setCursor(Qt::ArrowCursor);
+    textLabel->installEventFilter(this);
     addGenerateVoiceAction(textLabel, line.lineNumber, charName, dialogueText,
                            QString::fromStdString(line.segment));
     textLabel->setStyleSheet(
@@ -304,8 +293,10 @@ void AudioSync::refreshLeftListStates()
 {
     if (!m_leftScriptList || !session().script) { populateLeftList(); return; }
 
-    // Filters change which rows exist when a state changes — full rebuild.
-    if (m_charFilterList && m_charFilterList->currentRow() > 0) {
+    // Only UNMATCHED changes row membership on edits. Keep the active
+    // character's row widgets, selection and keyboard focus while trimming.
+    if (m_charFilterList && m_charFilterList->currentItem() &&
+        m_charFilterList->currentItem()->data(Qt::UserRole) == "unmatched") {
         populateLeftList();
         return;
     }
@@ -317,7 +308,8 @@ void AudioSync::refreshLeftListStates()
         }
     }
     const int rows = m_leftScriptList->count();
-    if (rows != static_cast<int>(session().script->lines.size()) ||
+    if (m_leftBuild.script != session().script.get() ||
+        rows != static_cast<int>(m_leftBuild.lineIndices.size()) ||
         m_cardScriptLineNums.size() != static_cast<size_t>(rows)) {
         populateLeftList();
         return;
@@ -329,7 +321,9 @@ void AudioSync::refreshLeftListStates()
         auto* item = m_leftScriptList->item(r);
         auto* frame = qobject_cast<QFrame*>(m_leftScriptList->itemWidget(item));
         const int lineNumber = item ? item->data(Qt::UserRole).toInt() : -1;
-        if (lineNumber != session().script->lines[static_cast<size_t>(r)].lineNumber) {
+        const auto lineIndex = m_leftBuild.lineIndices[static_cast<size_t>(r)];
+        if (lineIndex >= session().script->lines.size() ||
+            lineNumber != session().script->lines[lineIndex].lineNumber) {
             populateLeftList();
             return;
         }
@@ -342,10 +336,7 @@ void AudioSync::refreshLeftListStates()
         auto it = lineMatchState.find(lineNumber);
         const int state = (it != lineMatchState.end()) ? it->second : 0;
         if (frame->property("matchState").toInt() == state) continue;
-        QLabel* numLabel = nullptr;
-        if (auto* lay = frame->layout(); lay && lay->count() > 0)
-            numLabel = qobject_cast<QLabel*>(lay->itemAt(0)->widget());
-        styleLeftCard(frame, numLabel, lineNumber, state);
+        styleLeftCard(frame, state, frame == m_selectedLeftCard);
     }
     updateSmartBar();
 }
@@ -373,9 +364,9 @@ void AudioSync::requestTakePreviewFrame(size_t clipIdx, double timeSec)
     auto it = m_takePreviewLabels.find(clipIdx);
     if (it == m_takePreviewLabels.end() || !it->second || clipIdx >= session().clips.size()) return;
     QPointer<VideoFrameView> view = it->second;
-    frameGrabber()->requestLive(view, session().clips[clipIdx].sourceFile, timeSec, view->requestSize(),
-                                [view](const QImage& image) {
-                                    if (view) view->setFrame(image);
+    frameGrabber()->requestLive(view, session().clips[clipIdx].sourceFile, timeSec, takeFrameSize(*view, clipIdx),
+                                [this, clipIdx, view](const QImage& image) {
+                                    if (view) view->setFrame(framedTake(clipIdx, image, view->requestSize()));
                                 }, VideoFrameGrabber::Playback);
 }
 
@@ -388,20 +379,33 @@ void AudioSync::scheduleCardRebuild(std::vector<int> lineNumbers)
 
 void AudioSync::setHighlightedCard(QWidget* card)
 {
+    if (m_selectedLeftCard) {
+        styleLeftCard(m_selectedLeftCard, m_selectedLeftCard->property("matchState").toInt(), false);
+        m_selectedLeftCard->setGraphicsEffect(nullptr);
+        m_selectedLeftCard = nullptr;
+    }
     m_highlightedCard = card;
     if (!card) {
         if (m_cardHighlight) m_cardHighlight->hide();
         return;
     }
+    const int number = card->property("cardIdx").toInt();
+    if (auto* item = m_leftScriptList->item(number - 1)) {
+        if (auto* frame = qobject_cast<QFrame*>(m_leftScriptList->itemWidget(item))) {
+            m_selectedLeftCard = frame;
+            styleLeftCard(frame, frame->property("matchState").toInt(), true);
+            auto* glow = new QGraphicsDropShadowEffect(frame);
+            glow->setBlurRadius(14);
+            glow->setColor(MatchHighlight::color());
+            glow->setOffset(0, 0);
+            frame->setGraphicsEffect(glow);
+        }
+    }
     if (!m_cardHighlight) {
-        m_cardHighlight = new QFrame;
+        m_cardHighlight = new MatchHighlight;
         m_cardHighlight->setObjectName("cardHighlightOverlay");
         m_cardHighlight->setAttribute(Qt::WA_TransparentForMouseEvents);
-        m_cardHighlight->setStyleSheet(
-            QString("QFrame#cardHighlightOverlay { background: transparent; "
-                    "border: 2px solid %1; border-radius: %2px; }")
-                .arg(Theme::hex(Theme::colors().accent))
-                .arg(Theme::metrics().radiusMd));
+        m_cardHighlight->setStyleSheet("background: transparent; border: none;");
     }
     // Reparent onto the card; its Resize events (card->installEventFilter(this))
     // keep the overlay's geometry in sync — see eventFilter().
@@ -409,6 +413,7 @@ void AudioSync::setHighlightedCard(QWidget* card)
     m_cardHighlight->setGeometry(card->rect());
     m_cardHighlight->raise();
     m_cardHighlight->show();
+    m_cardHighlight->update();
 }
 
 void AudioSync::styleTakeChip(QPushButton* chip, bool chosen, bool shown)
@@ -512,6 +517,9 @@ std::vector<ShowShot> AudioSync::showShots() const
     // A line repeated in the script ("Yeah." twice) is a separate shot: the
     // first keeps the plain key (saved projects), later ones get "#2", "#3".
     std::unordered_map<std::string, int> seenKeys;
+    std::unordered_map<int, const SyncClip*> confirmed;
+    for (const auto& clip : session().clips)
+        if (clip.matchState == 2) confirmed.try_emplace(clip.scriptLineNumber, &clip);
     for (const auto& line : session().script->lines) {
         ShowShot s;
         s.lineNumber = line.lineNumber;
@@ -521,12 +529,9 @@ std::vector<ShowShot> AudioSync::showShots() const
         s.shot       = effectiveShot(line);
         s.key        = ScriptMatcher::normalize(line.dialogue);
         if (const int n = ++seenKeys[s.key]; n > 1) s.key += " #" + std::to_string(n);
-        for (const auto& clip : session().clips) {
-            if (clip.scriptLineNumber == line.lineNumber && clip.matchState == 2) {
-                s.hasTake = true;
-                s.take = clip;
-                break;
-            }
+        if (auto it = confirmed.find(line.lineNumber); it != confirmed.end()) {
+            s.hasTake = true;
+            s.take = *it->second;
         }
         out.push_back(std::move(s));
     }

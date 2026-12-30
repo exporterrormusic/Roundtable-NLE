@@ -291,7 +291,7 @@ void MediaPool::loopPreDecodeWorker(
                 info, path,
                 SwsCacheRef{swsCtx, swsSrcW, swsSrcH, swsSrcFmt,
                             swsDstW, swsDstH},
-                /*pool=*/nullptr, *cached))
+                /*pool=*/nullptr, *cached, prefetchSoftwareDecodeThreads()))
         {
             continue;   // sws_getContext failed — skip this frame
         }
@@ -299,10 +299,7 @@ void MediaPool::loopPreDecodeWorker(
 
         if (cached->pinned && !cached->pixels.empty())
             computeBgraContentBounds(*cached);
-        if (!revision->publish([&] {
-            m_cache->put(cached);
-            if (m_diskCache) m_diskCache->putAsync(cached);
-        })) break;
+        if (!revision->publish([&] { m_cache->put(cached); })) break;
         m_perf.prefetchDeliveries.fetch_add(1, std::memory_order_relaxed);
         ++decoded_count;
 

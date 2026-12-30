@@ -851,11 +851,8 @@ void ShotComposer::setLibraryIconSize(int sz)
         list->setGridSize(gridSz);
     }
 
-    // Regenerate thumbnails at the new size
+    // The characters' thumbnails are made for one size; the others fit them all.
     refreshCharacterLibrary();
-    refreshBackgroundLibrary();
-    refreshVideoLibrary();
-    refreshPuppetLibrary();
 }
 
 

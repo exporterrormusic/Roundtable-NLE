@@ -3,6 +3,7 @@
  */
 
 #include "panels/export/ExportPanel.h"
+#include "ExportFileName.h"
 #include "panels/export/ExportMiniTimeline.h"
 #include "PathUtils.h"
 #include "FrameTime.h"
@@ -96,6 +97,7 @@ void ExportPanel::shutdownExportRendering()
     if (m_renderExecutor) m_renderExecutor->requestStop();
     if (m_pollTimer) m_pollTimer->stop();
     if (m_playbackTimer) m_playbackTimer->stop();
+    stopPreview();
 
     // Stop the render queue and join the worker thread so the process
     // can release the session before shared media/GPU dependencies disappear.
@@ -135,6 +137,7 @@ void ExportPanel::setTimeline(Timeline* timeline)
 
     if (timeline != m_timeline) m_rangeIn = m_rangeOut = -2;
     m_timeline = timeline;
+    if (!timeline) stopPreview();
 
     // Register as observer on new timeline so in/out point changes from
     // other panels (main timeline, Program Monitor) are reflected here.
@@ -159,7 +162,7 @@ void ExportPanel::setTimeline(Timeline* timeline)
         QString seqName = QString::fromStdString(timeline->name());
         if (!seqName.isEmpty())
             m_outputPath->setPlaceholderText(
-                tr("e.g. %1.mp4").arg(seqName));
+                tr("e.g. %1.mp4").arg(exportFileName(seqName)));
     }
 
     // Reflect any path change in the File Name / Location header fields.
@@ -189,8 +192,8 @@ void ExportPanel::setProject(Project* project)
     // Auto-fill a default output path from the sequence name if still empty
     if (m_outputPath && m_outputPath->text().isEmpty() && project && project->timeline()) {
         QString seqName = QString::fromStdString(project->timeline()->name());
-        QString projName = QString::fromStdString(project->name());
         if (!seqName.isEmpty()) {
+            seqName = exportFileName(seqName);
             // Prefer the last-used export directory (if it still exists)
             // over the project directory — this is what the user expects
             // and runs before showEvent(), which would otherwise be
@@ -238,13 +241,21 @@ void ExportPanel::syncMatchSequenceSettings()
     auto& settings = m_project->settings();
     m_widthSpin->setValue(static_cast<int>(settings.resolution().width));
     m_heightSpin->setValue(static_cast<int>(settings.resolution().height));
-    int seqFps = static_cast<int>(std::round(settings.frameRate()));
-    for (int i = 0; i < m_fpsCombo->count(); ++i) {
-        if (m_fpsCombo->itemData(i).toInt() == seqFps) {
-            m_fpsCombo->setCurrentIndex(i);
-            break;
-        }
+    selectFrameRate(settings.frameRate());
+}
+
+void ExportPanel::selectFrameRate(double fps)
+{
+    // Compared the way they are exported: 59.94 and 60 are different rates.
+    const auto wanted = canonicalFrameRate(fps);
+    int index = 0;
+    for (; index < m_fpsCombo->count(); ++index) {
+        const auto rate = canonicalFrameRate(m_fpsCombo->itemData(index).toDouble());
+        if (rate.numerator == wanted.numerator && rate.denominator == wanted.denominator) break;
     }
+    if (index == m_fpsCombo->count())
+        m_fpsCombo->addItem(QString::number(fps, 'g', 6), fps);
+    m_fpsCombo->setCurrentIndex(index);
 }
 
 void ExportPanel::setPreviewCallback(PreviewCallback cb)
@@ -337,6 +348,14 @@ void ExportPanel::applyInOutPointEdit(const std::string& description,
     }
 }
 
+void ExportPanel::hideEvent(QHideEvent* event)
+{
+    // Another page: its transport must not stay with the preview.
+    if (m_playing && !event->spontaneous() && !m_destroying.load(std::memory_order_acquire))
+        stopPlayback();
+    QWidget::hideEvent(event);
+}
+
 void ExportPanel::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
@@ -354,7 +373,7 @@ void ExportPanel::showEvent(QShowEvent* event)
     if (!lastDir.isEmpty() && QDir(lastDir).exists() && m_outputPath && m_timeline) {
         QString seqName = QString::fromStdString(m_timeline->name());
         if (!seqName.isEmpty()) {
-            QString preferredPath = lastDir + QStringLiteral("/") + seqName + QStringLiteral(".mp4");
+            QString preferredPath = lastDir + QStringLiteral("/") + exportFileName(seqName) + QStringLiteral(".mp4");
             // Only override if the current path is not a user-set absolute path
             QString cur = m_outputPath->text().trimmed();
             if (cur.isEmpty() || cur == m_outputPath->placeholderText()) {
@@ -559,8 +578,7 @@ void ExportPanel::refreshPreview()
         m_miniTimeline->setPlayhead(previewTick);
     }
 
-    if (!renderPreviewFrame(previewTick))
-        m_previewImageLabel->setText("No clips at playhead");
+    renderPreviewFrame(previewTick, /*reportEmpty=*/true);
 
     m_refreshing = false;
 }

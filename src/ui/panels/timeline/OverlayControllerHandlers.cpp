@@ -28,6 +28,7 @@
 #include "panels/project/ProjectBin.h"
 #include "panels/properties/PropertiesPanel.h"
 #include "panels/effects/EffectControlsPanel.h"
+#include "panels/effects/KeyframeEditTime.h"
 #include "panels/effects/GraphicsEditorPanel.h"
 #include "panels/effects/ColorGradingPanel.h"
 #include "panels/monitors/SourceMonitor.h"
@@ -86,6 +87,15 @@
 #include <spdlog/spdlog.h>
 
 namespace rt {
+
+static int64_t overlayEditTick(TimelineWorkspace* workspace, const Clip& clip)
+{
+    if (!workspace->playbackController()) return 0;
+    auto* timeline = workspace->timeline();
+    auto* track = timeline ? timeline->track(workspace->selection().trackIdx) : nullptr;
+    return keyframeEditTick(clip, timeline, clipVisibleLocalRange(track, clip),
+                            workspace->playbackController()->currentTick() - clip.timelineIn());
+}
 
 void OverlayController::wireTransformOverlaySignals()
 {
@@ -177,9 +187,7 @@ void OverlayController::onOverlayPositionChanged(float posX, float posY)
     if (m_ws->isDestroying()) return;
     if (!selectedTrackIsEditable()) return;
     if (!m_ws->selection().clip) return;
-    const int64_t relTick = m_ws->playbackController()
-        ? std::max<int64_t>(0, m_ws->playbackController()->currentTick() - m_ws->selection().clip->timelineIn())
-        : 0;
+    const int64_t relTick = overlayEditTick(m_ws, *m_ws->selection().clip);
     if (m_ws->selection().clip->clipType() == ClipType::Graphic && m_ws->selection().graphicLayerIdx >= 0) {
         auto* gc = static_cast<GraphicClip*>(m_ws->selection().clip);
         if (m_ws->selection().graphicLayerIdx < static_cast<int>(gc->layerCount())) {
@@ -242,9 +250,7 @@ void OverlayController::onOverlayScaleChanged(float scX, float scY)
     if (m_ws->isDestroying()) return;
     if (!selectedTrackIsEditable()) return;
     if (!m_ws->selection().clip) return;
-    const int64_t relTick = m_ws->playbackController()
-        ? std::max<int64_t>(0, m_ws->playbackController()->currentTick() - m_ws->selection().clip->timelineIn())
-        : 0;
+    const int64_t relTick = overlayEditTick(m_ws, *m_ws->selection().clip);
     if (m_ws->selection().clip->clipType() == ClipType::Graphic && m_ws->selection().graphicLayerIdx >= 0) {
         auto* gc = static_cast<GraphicClip*>(m_ws->selection().clip);
         if (m_ws->selection().graphicLayerIdx < static_cast<int>(gc->layerCount())) {
@@ -304,9 +310,7 @@ void OverlayController::onOverlayRotationChanged(float rot)
     if (m_ws->isDestroying()) return;
     if (!selectedTrackIsEditable()) return;
     if (!m_ws->selection().clip) return;
-    const int64_t relTick = m_ws->playbackController()
-        ? std::max<int64_t>(0, m_ws->playbackController()->currentTick() - m_ws->selection().clip->timelineIn())
-        : 0;
+    const int64_t relTick = overlayEditTick(m_ws, *m_ws->selection().clip);
     if (m_ws->selection().clip->clipType() == ClipType::Graphic && m_ws->selection().graphicLayerIdx >= 0) {
         auto* gc = static_cast<GraphicClip*>(m_ws->selection().clip);
         if (m_ws->selection().graphicLayerIdx < static_cast<int>(gc->layerCount())) {
@@ -330,9 +334,7 @@ void OverlayController::onOverlayAnchorChanged(float ax, float ay)
     if (m_ws->isDestroying()) return;
     if (!selectedTrackIsEditable()) return;
     if (!m_ws->selection().clip) return;
-    const int64_t relTick = m_ws->playbackController()
-        ? std::max<int64_t>(0, m_ws->playbackController()->currentTick() - m_ws->selection().clip->timelineIn())
-        : 0;
+    const int64_t relTick = overlayEditTick(m_ws, *m_ws->selection().clip);
     bool wroteLayer = false;
     if (m_ws->selection().clip->clipType() == ClipType::Graphic && m_ws->selection().graphicLayerIdx >= 0) {
         auto* gc = static_cast<GraphicClip*>(m_ws->selection().clip);
@@ -375,9 +377,7 @@ void OverlayController::onOverlayAnchorDragFinished(float oldX, float oldY,
                       && m_ws->selection().graphicLayerIdx < static_cast<int>(
                              static_cast<GraphicClip*>(clip)->layerCount());
     const int  layerIdx = m_ws->selection().graphicLayerIdx;
-    const int64_t relTick = m_ws->playbackController()
-        ? std::max<int64_t>(0, m_ws->playbackController()->currentTick() - clip->timelineIn())
-        : 0;
+    const int64_t relTick = overlayEditTick(m_ws, *clip);
     auto apply = [clip, toLayer, layerIdx, relTick](float ax, float ay) {
         if (toLayer) {
             auto* gc = static_cast<GraphicClip*>(clip);
@@ -482,9 +482,7 @@ void OverlayController::onOverlayDragFinished(
         if (m_ws->graphicsEditorPanel()) m_ws->graphicsEditorPanel()->refresh();
     }
     if (m_ws->selection().clip && m_ws->commandStack()) {
-        const int64_t relTick = m_ws->playbackController()
-            ? std::max<int64_t>(0, m_ws->playbackController()->currentTick() - m_ws->selection().clip->timelineIn())
-            : 0;
+        const int64_t relTick = overlayEditTick(m_ws, *m_ws->selection().clip);
         // Source scale old/new from the actual transform track (signed)
         // rather than the overlay-reported values. The overlay clamps
         // scale to a positive magnitude and its baseline can be stale

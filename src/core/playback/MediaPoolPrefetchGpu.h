@@ -13,18 +13,17 @@
 #pragma once
 
 #include "vulkan/CommandPool.h"
-#include "vulkan/Texture.h"   // Texture::StagingCleanup
 #include "GpuGenerationCache.h"
+#include "playback/GpuPictureMemory.h"
 
 #include <vulkan/vulkan_core.h>
 #include <deque>
 #include <memory>
-#include <unordered_map>
-#include <vector>
 
 namespace rt {
 
 class Nv12Converter;
+class Texture;
 class CudaVulkanInterop;
 struct SharedAllocation;
 
@@ -55,9 +54,8 @@ struct WorkerGpuState {
     /// single shared converter.  Lazy-created the first time the
     /// worker takes the GPU-resident decode path (so a worker that
     /// only ever sees CPU-fallback frames never allocates one).
-    // Source/destination generations. A worker may submit the next frame
-    // before the previous fence signals, so changing dimensions must select a
-    // different converter instead of resizing textures/descriptors in place.
+    // One per source/destination size, so that a worker going back and forth
+    // between two files doesn't recreate its textures each time.
     GpuGenerationCache<Nv12Converter> nv12Converters{
         {6, 256ull * 1024ull * 1024ull}};
 
@@ -78,9 +76,11 @@ struct WorkerGpuState {
     struct PendingSubmit {
         VkFence                              fence{VK_NULL_HANDLE};
         VkCommandBuffer                      cmdBuf{VK_NULL_HANDLE};
-        std::vector<Texture::StagingCleanup> staging;
         std::unique_ptr<SharedAllocation>    sharedAlloc;
         CudaVulkanInterop*                   interop{nullptr};
+        // The decoded picture the GPU reads straight from GpuPictureMemory;
+        // the decoder would write its next one there otherwise.
+        std::shared_ptr<void>                pictureHold;
         // Holds a ref to the per-frame dst Texture so it isn't returned
         // to PrefetchTexturePool by the CachedFrame's gpuTextureOwner
         // deleter before the GPU has finished writing to it.  Without
@@ -109,12 +109,15 @@ struct WorkerGpuState {
     }
 
     /// Non-blocking sweep: free resources for any pending submission
-    /// whose fence has signalled. Called at the start of every
-    /// convertDecodedToCacheGpu so the deque drains at the natural
-    /// rate of subsequent prefetch work. O(N) in completed entries
-    /// only; stops at the first not-yet-signalled fence (submit
+    /// whose fence has signalled. Prefetch workers do this every round,
+    /// so that an idle one doesn't keep a picture. O(N) in completed
+    /// entries only; stops at the first not-yet-signalled fence (submit
     /// order = signal order).
     void pollAndCleanup();
+
+    /// Free what one submission held on to. The GPU must be done with it, or
+    /// it was never submitted.
+    void release(PendingSubmit& submit);
 
     /// Blocking: wait for every pending submission and free its resources.
     /// The export decoder calls this before handing a GPU-converted frame

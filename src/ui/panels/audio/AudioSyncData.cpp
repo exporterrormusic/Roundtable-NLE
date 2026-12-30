@@ -64,7 +64,7 @@ void AudioSync::runAutoSyncImpl()
     if (!session().script || session().clips.empty()) return;
 
     // Optional character scope: when a specific character is selected in the
-    // MATCH-side filter list (not "All", not "UNMATCHED"), restrict the entire
+    // character column (not "ALL", not "UNMATCHED"), restrict the entire
     // sync to that character — match only its clips/lines and leave every other
     // character's matches and clip boundaries untouched.
     QString filterCharQt;

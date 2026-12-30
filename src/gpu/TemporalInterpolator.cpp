@@ -41,22 +41,6 @@ namespace rt {
 
 namespace {
 
-fs::path findShader(const char* fileName)
-{
-    const std::vector<fs::path> searchDirs = {
-        fs::path(__FILE__).parent_path().parent_path().parent_path() /
-            "build" / "shaders",
-        fs::current_path() / "shaders",
-        fs::current_path().parent_path() / "shaders",
-        fs::current_path().parent_path() / "build" / "shaders",
-        fs::path("shaders")
-    };
-    for (const auto& dir : searchDirs) {
-        const fs::path candidate = dir / fileName;
-        if (fs::exists(candidate)) return candidate;
-    }
-    return {};
-}
 
 struct ArenaLayout {
     uint32_t img0{0}, img1{0}, f0{0}, f1{0}, flow{0}, mask{0};

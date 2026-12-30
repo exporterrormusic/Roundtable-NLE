@@ -88,6 +88,7 @@
 #include <QVBoxLayout>
 #include <QPointer>
 #include <QElapsedTimer>
+#include <QImage>
 
 #include "audiosync/SyncClip.h"
 #include "ai/Transcriber.h"    // For TranscriptionResult
@@ -98,6 +99,7 @@
 #include "panels/audio/ShowSession.h"
 #include "panels/audio/TranscriptionRunner.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -119,6 +121,7 @@ class MiniWaveformWidget;
 struct Script;
 class ShotPresetManager;
 class Timeline;
+namespace talk { struct Options; }
 class VideoFrameGrabber;
 class VideoFrameView;
 struct ScriptLine;
@@ -357,6 +360,11 @@ public:
     [[nodiscard]] ShowPipelineState& pipeline() noexcept override { return m_sessions->writablePipeline(); }
     [[nodiscard]] const ShowPipelineState& pipeline() const noexcept override { return session().pipeline; }
 
+    /// Sync to Timeline lays out whole shots (picture, sound, background,
+    /// template) instead of sound clips: a shot-table script with at least one
+    /// picked video take, including ComfyUI-only episodes.
+    [[nodiscard]] bool usesShowAssembly() const;
+
     /// Return the subset of script characters that have no default shot configured.
     /// Always empty for shot-table scripts (their announcer is video, not a sprite).
     /// Characters are checked via ShotPresetManager::resolveDefaultShot.
@@ -365,7 +373,7 @@ public:
     /// Export confirmed clips to a Timeline as AudioClips (back-to-back).
     /// Ported from Python _export_timeline(). Returns number of clips exported.
     static constexpr int kExportBlockedByLockedTrack = -1;
-    int exportToTimeline(Timeline* timeline);
+    int exportToTimeline(Timeline* timeline, const talk::Options* layout = nullptr);
     [[nodiscard]] const QString& lastExportError() const noexcept { return m_lastExportError; }
 
     /// Derive a friendly display name from a URL / file path.
@@ -409,7 +417,6 @@ private slots:
     void onExportClicked();
     void onReExportClicked();
     void onTranscriptionProgress(float percent, const QString& status);
-    void onClipSelectionChanged();
 
 private:
     void setupUi();
@@ -444,7 +451,7 @@ private:
     void addToScriptHistory(const QString& url);
     void deleteScriptHistoryEntry(int index);
     void renameScriptHistoryEntry(int index);
-    void populateCharacterTabs();      // rebuild the MATCH character filter list
+    void populateCharacterTabs();      // rebuild the character filter column
     void clearTranscriptionForFile(size_t fileIndex);
     void clearAllTranscriptions();
     void setupScriptPage();
@@ -460,7 +467,7 @@ private:
                                      const std::string& rawContent);
     void closeInterClipGaps();
     void updateSmartBar();             // refresh smart bar label/actions
-    void showAudioSidePanel(int mode);  // 0=Script, 1=Import, 2=Transcribe, 3=Match, 4=Settings, 5=TTS
+    void showAudioSidePanel(int mode);  // 0=Script, 1=Import, 2=Transcribe, 4=Settings, 5=TTS
     void hideAudioSidePanel();
     void toggleAudioSidePanel(int mode);
     void scrollToCard(int scriptLineNumber);  // sync left→right
@@ -552,6 +559,8 @@ private:
 
     /// Remove an audio file and all associated clips / transcriptions.
     void removeFileFromSync(int fileIdx);
+
+    [[nodiscard]] std::vector<int> selectedAudioFileRows() const;
 
     /// Remove several audio files as one operation, then rebuild dependent UI once.
     void removeFilesFromSync(std::vector<int> fileIndices);
@@ -654,6 +663,45 @@ private:
     /// render as a red "SET SHOT" button; picked ones stay clickable.
     [[nodiscard]] QWidget* createShotTag(const ScriptLine& line, int width);
 
+    // ── Framing of recordings used as they are (AudioSyncShow.cpp) ──────
+    struct ShowView;
+    std::shared_ptr<ShowView> m_showView;             ///< replaced by every refreshShow()
+    std::string               m_showBackgroundPath;   ///< file m_showBackground comes from
+    QImage                    m_showBackground;
+    QWidget* m_looksBar{};
+    QPushButton *m_videoFraming{}, *m_looksBackground{}, *m_looksTemplate{};
+    bool hasOwnFraming(int line) const;
+    /// The line under a take's picture and its "Take options", for the card part `parent`.
+    void addPictureControls(QVBoxLayout* layout, QWidget* parent, VideoFrameView* preview, size_t clipIdx);
+    /// Bring them up to date in place.
+    void updatePictureControls(VideoFrameView* preview, size_t clipIdx);
+    void fillPictureControls(QLabel* label, QPushButton* options, VideoFrameView* preview, size_t clipIdx);
+    void changePictureSource(int line, bool recording, bool all);
+    [[nodiscard]] std::shared_ptr<ShowView> readShowView() const;
+    /// Re-read the show's framing settings; updates the looks bar and any
+    /// card whose picture or controls changed.
+    void refreshShow();
+    void scheduleShowRefresh();   ///< once, however many takes change now
+    bool m_showRefreshScheduled{false};
+    void loadShowBackground();
+    [[nodiscard]] QSize recordingSize(const std::string& path);
+    /// Row in the show of a take that is framed here, else -1.
+    [[nodiscard]] int framedShotOf(size_t clipIdx) const;
+    [[nodiscard]] QSize takeFrameSize(const VideoFrameView& view, size_t clipIdx) const;
+    /// A frame of the take as it looks on the timeline (unchanged if it is not framed here).
+    [[nodiscard]] QImage framedTake(size_t clipIdx, const QImage& image, QSize size);
+    void requestTakePoster(VideoFrameView* view, size_t clipIdx);
+    void refreshTakePosters();
+    [[nodiscard]] QWidget* createLooksBar();
+    void updateLooksBar();
+    [[nodiscard]] std::string framingTarget() const;
+    void updateFramingTarget();
+    void editVideoFraming(std::string file, std::optional<size_t> lineIndex = std::nullopt);
+    void chooseShowFile(bool background, bool clear = false, bool settings = false);
+    /// Change the show's settings as one undo step, for this script only.
+    void editShow(const std::string& description, std::function<void(ShowPipelineState&)> apply,
+                  std::function<void(ShowPipelineState&)> undo);
+
     // Transcription runs: the runner is created after m_transcriber and
     // destroyed first (~AudioSync resets it explicitly).
     std::unique_ptr<TranscriptionRunner> m_transcriptionRunner;
@@ -669,10 +717,9 @@ private:
     QPushButton*  m_scriptRailBtn{nullptr};
     QPushButton*  m_importRailBtn{nullptr};
     QPushButton*  m_transcribeRailBtn{nullptr};
-    QPushButton*  m_matchRailBtn{nullptr};
     QPushButton*  m_voiceRailBtn{nullptr};
     QPushButton*  m_audioSettingsRailBtn{nullptr};
-    int           m_audioSidePanelMode{-1};  // -1=None, 0=Script, 1=Import, 2=Transcribe, 3=Match, 4=Settings, 5=TTS
+    int           m_audioSidePanelMode{-1};  // -1=None, see showAudioSidePanel
 
     // Side Panel (inline expanding column)
     QWidget*        m_audioSidePanel{nullptr};
@@ -680,12 +727,11 @@ private:
     QWidget*        m_scriptPage{nullptr};
     QWidget*        m_importPage{nullptr};
     QWidget*        m_transcribePage{nullptr};
-    QWidget*        m_matchPage{nullptr};
-    QListWidget*    m_charFilterList{nullptr};
     QWidget*        m_audioSettingsPage{nullptr};
     QWidget*        m_voiceGenerationPage{nullptr};
 
     // Content area (match workspace + action bar)
+    QListWidget*  m_charFilterList{nullptr};
     QWidget*      m_audioContentArea{nullptr};
     QWidget*      m_audioActionBar{nullptr};
     QPushButton*  m_syncActionBtn{nullptr};

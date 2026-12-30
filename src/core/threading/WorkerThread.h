@@ -24,6 +24,8 @@
  *   - A UI media job whose result goes back to a widget (decode, probe,
  *     waveform, thumbnail): MediaTaskQueue (ui/MediaTaskQueue.h), with an
  *     owner id to cancel by, deduplicated by key.
+ *   - The pictures of a preview, of which only the newest matters:
+ *     PictureThread (ui/PictureThread.h).
  *   - A one-shot job the owner waits for (scan, parse, detection): a
  *     WorkerThread and join(). Work running on a thread you don't own
  *     (std::async, QThreadPool, a QThread worker): list it for its

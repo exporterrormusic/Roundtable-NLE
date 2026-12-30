@@ -11,8 +11,10 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
 }
 
+#include "decode/PlanarFormat.h"
 #include "decode/VideoDecoder.h"
 #include "PresentationTime.h"
 #include <spdlog/spdlog.h>
@@ -53,9 +55,21 @@ VideoDecoder::~VideoDecoder()
 
 // ---- Queries -----------------------------------------------------------------
 
+void VideoDecoder::setPictureMemory(std::shared_ptr<PictureMemory> memory)
+{
+    std::lock_guard lock(m_mutex);
+    // An open decoder still asks the old one.
+    if (!m_isOpen) m_pictureMemory = std::move(memory);
+}
+
 bool VideoDecoder::isHardwareAccelerated() const noexcept
 {
     return m_hwAccel;
+}
+
+bool VideoDecoder::isFrameThreaded() const noexcept
+{
+    return m_codecCtx && (m_codecCtx->active_thread_type & FF_THREAD_FRAME);
 }
 
 const std::string& VideoDecoder::lastError() const noexcept
@@ -82,14 +96,24 @@ double VideoDecoder::ptsToSeconds(int64_t pts) const noexcept
            m_info.timebaseNum / m_info.timebaseDen;
 }
 
-HbdPlaneFormat hbdPlaneFormat(const DecodedFrame& f) noexcept
+std::optional<PlanarFormat> planarYuv(int avPixelFormat) noexcept
 {
-    switch (f.rawFormat) {
-        case AV_PIX_FMT_P010LE:
-        case AV_PIX_FMT_P016LE:       return HbdPlaneFormat::P010;
-        case AV_PIX_FMT_YUVA444P12LE: return HbdPlaneFormat::Yuva444p12;
-        default:                      return HbdPlaneFormat::None;
+    const AVPixFmtDescriptor* d =
+        av_pix_fmt_desc_get(static_cast<AVPixelFormat>(avPixelFormat));
+    constexpr uint64_t kUnwanted = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BE |
+        AV_PIX_FMT_FLAG_FLOAT | AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_PAL |
+        AV_PIX_FMT_FLAG_BITSTREAM;
+    if (!d || !(d->flags & AV_PIX_FMT_FLAG_PLANAR) || (d->flags & kUnwanted) ||
+        d->nb_components < 3)
+        return std::nullopt;
+    for (int i = 0; i < d->nb_components; ++i) {
+        const AVComponentDescriptor& c = d->comp[i];
+        if (c.plane != i || c.step != (c.depth > 8 ? 2 : 1) || c.offset != 0 ||
+            c.shift != 0 || c.depth < 8 || c.depth != d->comp[0].depth)
+            return std::nullopt;
     }
+    return PlanarFormat{d->comp[0].depth, d->log2_chroma_w, d->log2_chroma_h,
+                        d->nb_components == 4};
 }
 
 } // namespace rt
@@ -98,6 +122,7 @@ HbdPlaneFormat hbdPlaneFormat(const DecodedFrame& f) noexcept
 
 // ---- Stub implementations when FFmpeg is not available -----------------------
 
+#include "decode/PlanarFormat.h"
 #include "decode/VideoDecoder.h"
 #include <spdlog/spdlog.h>
 
@@ -120,7 +145,10 @@ bool VideoDecoder::seek(double, SeekMode) { return false; }
 bool VideoDecoder::seekToFrame(int64_t, SeekMode) { return false; }
 bool VideoDecoder::advanceTo(double) { return false; }
 bool VideoDecoder::decodeNext(DecodedFrame&) { return false; }
+void VideoDecoder::startDecodeAhead() {}
+void VideoDecoder::setPictureMemory(std::shared_ptr<PictureMemory>) {}
 bool VideoDecoder::isHardwareAccelerated() const noexcept { return false; }
+bool VideoDecoder::isFrameThreaded() const noexcept { return false; }
 bool VideoDecoder::transferHardwareFrame(const DecodedFrame&, DecodedFrame&) { return false; }
 const std::string& VideoDecoder::lastError() const noexcept { return m_lastError; }
 int64_t VideoDecoder::secondsToFrame(double) const noexcept { return 0; }
@@ -130,7 +158,7 @@ double VideoDecoder::ptsToSeconds(int64_t) const noexcept { return 0.0; }
 void prewarmHardwareDecoders() {}
 void shutdownHardwareDecoders() noexcept {}
 
-HbdPlaneFormat hbdPlaneFormat(const DecodedFrame&) noexcept { return HbdPlaneFormat::None; }
+std::optional<PlanarFormat> planarYuv(int) noexcept { return std::nullopt; }
 
 } // namespace rt
 #endif // ROUNDTABLE_HAS_FFMPEG

@@ -127,28 +127,6 @@ VkCommandBuffer CommandPool::allocateBuffer()
     return buffer;
 }
 
-// ── allocateBuffers ─────────────────────────────────────────────────────────
-
-std::vector<VkCommandBuffer> CommandPool::allocateBuffers(uint32_t count)
-{
-    std::vector<VkCommandBuffer> buffers(count);
-
-    VkCommandBufferAllocateInfo allocInfo{};
-    allocInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.commandPool        = m_pool;
-    allocInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocInfo.commandBufferCount = count;
-
-    VkResult result = vkAllocateCommandBuffers(m_device, &allocInfo, buffers.data());
-    if (result != VK_SUCCESS)
-    {
-        spdlog::error("Failed to allocate {} command buffers", count);
-        return {};
-    }
-
-    return buffers;
-}
-
 // ── freeBuffer ──────────────────────────────────────────────────────────────
 
 void CommandPool::freeBuffer(VkCommandBuffer buffer)
@@ -175,29 +153,34 @@ VkCommandBuffer CommandPool::beginSingleTime()
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-    vkBeginCommandBuffer(buffer, &beginInfo);
+    if (vkBeginCommandBuffer(buffer, &beginInfo) != VK_SUCCESS) {
+        freeBuffer(buffer);
+        return VK_NULL_HANDLE;
+    }
     return buffer;
 }
 
 // ── Helper: submit, wait on fence, destroy fence, free buffer ────────────────
 
 /// Submit a command buffer through GpuScheduler, wait for completion,
-/// then destroy the fence and free the buffer.  Replaces duplicated
-/// fence boilerplate in both endSingleTime / endSingleTimeWithWait.
+/// then destroy the fence.
 ///
 /// P1 of CLAUDE_IMPROVEMENT_PLAN: this used to call vkQueueSubmit
 /// directly with an optional mutex guard.  Now it routes through
 /// GpuContext::scheduler().  The `mtx` parameter is preserved for
 /// backwards compatibility (callers may still pass it) but ignored:
 /// the scheduler owns queue mutex ordering globally.
-static void submitAndWait(VkDevice device, VkQueue queue,
+static bool submitAndWait(VkDevice device, VkQueue queue,
                            VkCommandBuffer buffer, VkSubmitInfo& submitInfo,
                            std::mutex* /*mtx*/)
 {
     VkFenceCreateInfo fenceInfo{};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence = VK_NULL_HANDLE;
-    vkCreateFence(device, &fenceInfo, nullptr, &fence);
+    if (vkCreateFence(device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
+        spdlog::error("CommandPool: could not create a one-shot fence");
+        return false;
+    }
 
     GpuSubmission sub{};
     sub.cmd                  = buffer;
@@ -211,18 +194,34 @@ static void submitAndWait(VkDevice device, VkQueue queue,
     sub.completionFence      = fence;
     sub.tag                  = "CommandPool::submitAndWait";
 
-    GpuContext::get().scheduler().submit(sub);
-
-    vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    // A failed submission leaves the fence unsignaled forever. A successful
+    // one must finish before the caller can release its temporary resources.
+    VkResult status = GpuContext::get().scheduler().submit(sub);
+    if (status == VK_SUCCESS) {
+        status = vkWaitForFences(device, 1, &fence, VK_TRUE, 1'500'000'000ull);
+        if (status == VK_TIMEOUT) {
+            spdlog::warn("CommandPool: one-shot GPU work still pending after 1500 ms");
+            status = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        }
+    }
+    if (status != VK_SUCCESS) {
+        spdlog::error("CommandPool: one-shot GPU work failed ({})", static_cast<int>(status));
+        if (status == VK_ERROR_DEVICE_LOST) GpuContext::get().signalDeviceLost();
+    }
     vkDestroyFence(device, fence, nullptr);
+    return status == VK_SUCCESS;
 }
 
 // ── endSingleTime ───────────────────────────────────────────────────────────
 
-void CommandPool::endSingleTime(VkCommandBuffer buffer, VkQueue queue,
+bool CommandPool::endSingleTime(VkCommandBuffer buffer, VkQueue queue,
                                  std::mutex* queueMutex)
 {
-    vkEndCommandBuffer(buffer);
+    if (!buffer) return false;
+    if (vkEndCommandBuffer(buffer) != VK_SUCCESS) {
+        freeBuffer(buffer);
+        return false;
+    }
 
     VkSubmitInfo submitInfo{};
     submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -230,38 +229,9 @@ void CommandPool::endSingleTime(VkCommandBuffer buffer, VkQueue queue,
     submitInfo.pCommandBuffers    = &buffer;
 
     std::mutex* mtx = queueMutex ? queueMutex : m_queueMutex;
-    submitAndWait(m_device, queue, buffer, submitInfo, mtx);
+    const bool completed = submitAndWait(m_device, queue, buffer, submitInfo, mtx);
     freeBuffer(buffer);
-}
-
-// ── endSingleTimeWithWait ───────────────────────────────────────────────────
-
-void CommandPool::endSingleTimeWithWait(VkCommandBuffer buffer, VkQueue queue,
-                                         VkSemaphore waitSemaphore,
-                                         uint64_t waitValue,
-                                         std::mutex* queueMutex)
-{
-    vkEndCommandBuffer(buffer);
-
-    VkTimelineSemaphoreSubmitInfo timelineInfo{};
-    timelineInfo.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-    timelineInfo.waitSemaphoreValueCount   = 1;
-    timelineInfo.pWaitSemaphoreValues      = &waitValue;
-
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.pNext                = &timelineInfo;
-    submitInfo.waitSemaphoreCount   = 1;
-    submitInfo.pWaitSemaphores      = &waitSemaphore;
-    submitInfo.pWaitDstStageMask    = &waitStage;
-    submitInfo.commandBufferCount   = 1;
-    submitInfo.pCommandBuffers      = &buffer;
-
-    std::mutex* mtx = queueMutex ? queueMutex : m_queueMutex;
-    submitAndWait(m_device, queue, buffer, submitInfo, mtx);
-    freeBuffer(buffer);
+    return completed;
 }
 
 } // namespace rt

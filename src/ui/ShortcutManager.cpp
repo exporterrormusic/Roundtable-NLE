@@ -96,15 +96,6 @@ std::vector<const ShortcutAction*> ShortcutManager::actionsInCategory(
     return result;
 }
 
-std::vector<QString> ShortcutManager::actionIds() const
-{
-    std::vector<QString> result;
-    result.reserve(m_actions.size());
-    for (const auto& [id, _] : m_actions)
-        result.push_back(id);
-    return result;
-}
-
 std::vector<QString> ShortcutManager::categories() const
 {
     std::set<QString> cats;

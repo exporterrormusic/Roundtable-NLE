@@ -7,6 +7,7 @@
 #include "cache/FrameCache.h"
 #include "decode/ConvertDecodedFrame.h"
 #include "decode/VideoDecoder.h"
+#include "panels/characters/ShotComposerInternal.h"   // unpackPackedAlpha
 
 #include <QCoreApplication>
 #include <QMetaObject>
@@ -168,6 +169,22 @@ double VideoFrameGrabber::knownFps(const std::string& path) const
     return it != m_fps.end() ? it->second : 0.0;
 }
 
+double VideoFrameGrabber::knownDuration(const std::string& path) const
+{
+    const auto key = mediaSourceKey(path);
+    std::lock_guard lock(m_mutex);
+    const auto it = m_durations.find(key);
+    return it == m_durations.end() ? 0.0 : it->second;
+}
+
+QSize VideoFrameGrabber::knownSize(const std::string& path) const
+{
+    const auto key = mediaSourceKey(path);
+    std::lock_guard lock(m_mutex);
+    const auto it = m_sizes.find(key);
+    return it == m_sizes.end() ? QSize{} : it->second;
+}
+
 std::string VideoFrameGrabber::stillKey(const std::string& path, double timeSec, QSize size)
 {
     char buf[64];
@@ -206,17 +223,20 @@ void VideoFrameGrabber::requestLive(QObject* receiver, const std::string& path, 
 {
     if (!receiver || !callback || path.empty() || size.isEmpty()) return;
     const auto sourceKey = mediaSourceKey(path);
-    if (sourceKey.empty()) return;
+    if (sourceKey.empty()) {
+        if (channel == Framing) callback({});
+        return;
+    }
     {
         std::lock_guard lock(m_mutex);
-        m_live[channel] = Request{receiver, path, timeSec, size, std::move(callback), {}, sourceKey};
+        m_live[channel] = Request{receiver, path, timeSec, size, std::move(callback), {}, sourceKey, channel == Framing};
     }
     m_cv.notify_one();
 }
 
 void VideoFrameGrabber::deliver(const Request& request, const QImage& image)
 {
-    if (image.isNull() || !QCoreApplication::instance()) return;
+    if ((image.isNull() && !request.reportFailure) || !QCoreApplication::instance()) return;
     QMetaObject::invokeMethod(QCoreApplication::instance(),
         [receiver = request.receiver, callback = request.callback, image,
          path = request.path, sourceKey = request.sourceKey]() {
@@ -265,7 +285,9 @@ void VideoFrameGrabber::workerLoop()
             std::lock_guard lock(m_mutex);
             if (m_stillCache.emplace(request.cacheKey, image).second) {
                 m_stillCacheOrder.push_back(request.cacheKey);
-                while (m_stillCacheOrder.size() > kMaxCachedStills) {
+                m_stillBytes += image.sizeInBytes();
+                while (m_stillCacheOrder.size() > kMaxCachedStills || m_stillBytes > 128 * 1024 * 1024) {
+                    m_stillBytes -= m_stillCache.at(m_stillCacheOrder.front()).sizeInBytes();
                     m_stillCache.erase(m_stillCacheOrder.front());
                     m_stillCacheOrder.pop_front();
                 }
@@ -300,9 +322,12 @@ QImage VideoFrameGrabber::decode(const Request& request)
             m_decoders.erase(request.path);
             return {};
         }
-        if (const double fps = fresh->decoder.info().fps; fps > 0.0) {
+        {
+            const auto& info = fresh->decoder.info();
             std::lock_guard lock(m_mutex);
-            m_fps[request.sourceKey] = fps;
+            if (info.fps > 0.0) m_fps[request.sourceKey] = info.fps;
+            m_durations[request.sourceKey] = info.duration;
+            m_sizes[request.sourceKey] = QSize(static_cast<int>(info.width), info.contentHeight(static_cast<int>(info.height)));
         }
         m_decoders[request.path] = std::move(fresh);
     }
@@ -329,10 +354,13 @@ QImage VideoFrameGrabber::decode(const Request& request)
 
         const int srcW = static_cast<int>(frame.width);
         const int srcH = static_cast<int>(frame.height);
+        // Packed alpha stacks the matte under the picture: fit the picture.
+        const int contentH = std::max(1, info.contentHeight(srcH));
         const double scale = std::min(static_cast<double>(request.size.width()) / srcW,
-                                      static_cast<double>(request.size.height()) / srcH);
+                                      static_cast<double>(request.size.height()) / contentH);
         const int dstW = std::max(2, static_cast<int>(std::lround(srcW * scale)) & ~1);
-        const int dstH = std::max(2, static_cast<int>(std::lround(srcH * scale)) & ~1);
+        const int dstH = std::max(2, static_cast<int>(std::lround(contentH * scale)) & ~1)
+                       * (info.packedAlpha ? 2 : 1);
 
         CachedFrame bgra;
         if (!convertDecodedToBgra(frame, resolveDecodedAvFormat(frame), dstW, dstH, info,
@@ -346,7 +374,9 @@ QImage VideoFrameGrabber::decode(const Request& request)
         // BGRA bytes == QImage ARGB32 on little-endian.
         QImage image(bgra.pixels.data(), static_cast<int>(bgra.width), static_cast<int>(bgra.height),
                      static_cast<qsizetype>(bgra.stride), QImage::Format_ARGB32);
-        QImage owned = image.copy();
+        QImage owned = info.packedAlpha && bgra.stride == bgra.width * 4
+            ? unpackPackedAlpha(bgra.pixels.data(), bgra.width, bgra.height)
+            : image.copy();
         s.store(ts, owned);
         return owned;
     };

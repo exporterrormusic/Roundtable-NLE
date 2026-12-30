@@ -26,7 +26,6 @@
 #include "playback/MediaPool.h"
 #include "playback/PlaybackController.h"
 #include "playback/PlaybackScheduler.h"
-#include "playback/EngineContracts.h"
 #include "timeline/Timeline.h"
 #include "timeline/Track.h"
 #include "timeline/Clip.h"
@@ -183,6 +182,7 @@ void ProjectController::installProject(std::unique_ptr<Project> project,
 
         // Release all media from the old project and clear the frame cache
         if (m_mw->mediaPool()) {
+            if (m_mw->exportPanel()) m_mw->exportPanel()->stopPreview();
             m_mw->mediaPool()->closeAll();
             m_mw->mediaPool()->clearFailedPaths();  // retry files that failed transiently
         }
@@ -205,6 +205,11 @@ void ProjectController::installProject(std::unique_ptr<Project> project,
 
             // Update workspace (TimelinePanel + compositeFrame + loadAudioSources)
             if (m_mw->timelineWorkspace()) {
+                // First the frame size: the monitor would draw a vertical or
+                // 4K sequence at the size of whatever was open before.
+                const auto size = projTimeline->settings().resolution();
+                if (auto* monitor = m_mw->programMonitor(); monitor && size.width && size.height)
+                    monitor->setOutputResolution(size.width, size.height);
                 m_mw->timelineWorkspace()->setTimeline(projTimeline);
                 // MUST set project BEFORE the export preview callback fires,
                 // otherwise CompositeService::m_project is null and nested
@@ -223,27 +228,6 @@ void ProjectController::installProject(std::unique_ptr<Project> project,
                 m_mw->exportPanel()->setProject(m_mw->currentProject());
                 if (m_mw->playbackController()) m_mw->exportPanel()->setPlaybackController(m_mw->playbackController());
                 if (m_mw->audioEngine()) m_mw->exportPanel()->setAudioEngine(m_mw->audioEngine());
-                m_mw->exportPanel()->setPreviewCallback(
-                    [this](int64_t tick, uint32_t w, uint32_t h, bool scrub)
-                        -> std::shared_ptr<CachedFrame> {
-                        if (m_mw->isDestroying()) return nullptr;
-                        if (m_mw->timelineWorkspace()) {
-                            RenderRequest request;
-                            request.type = RenderRequestType::Still;
-                            request.quality = RenderQuality::Full;
-                            request.exactness = RenderExactness::ExactRequired;
-                            request.timelineTick = tick;
-                            request.outputWidth = w;
-                            request.outputHeight = h;
-                            request.scrubMode = scrub;
-                            request.stillFrame = true;
-                            request.preferGpuOutput = false;
-                            request.forceFullResolution = true;
-                            request.caller = "ProjectController::exportPreview";
-                            return m_mw->timelineWorkspace()->compositeFrame(request);
-                        }
-                        return nullptr;
-                    });
             }
 
             spdlog::info("setCurrentProject: all subsystems wired to project timeline (tracks={})",

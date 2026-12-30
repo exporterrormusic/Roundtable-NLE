@@ -20,6 +20,7 @@
 #include "cache/FrameCache.h"
 #include "panels/monitors/ProgramMonitor.h"
 #include "panels/monitors/SourceMonitor.h"
+#include "panels/timeline/SnapshotSync.h"
 #include "playback/EngineContracts.h"
 #include "playback/MediaPool.h"
 #include "project/Project.h"
@@ -305,12 +306,12 @@ void TimelineWorkspace::loadSequenceInSourceMonitor(size_t seqIdx)
     SourceMonitor::SequenceFrameProvider provider =
         [this, findSequence](int64_t tick, uint32_t w, uint32_t h, bool scrub,
                        ResolutionTier tier, bool still)
-            -> std::shared_ptr<CachedFrame>
+            -> SourceMonitor::PictureJob
     {
-        if (m_destroying.load(std::memory_order_acquire)) return nullptr;
+        if (m_destroying.load(std::memory_order_acquire)) return {};
         auto* innerTimeline = findSequence();
-        if (!innerTimeline) return nullptr;
-        if (!m_compositeService) return nullptr;
+        if (!innerTimeline) return {};
+        if (!m_compositeService) return {};
 
         // Composite at the PROJECT resolution, not the (small) source
         // monitor viewport size. Compositing into a tiny canvas made
@@ -345,12 +346,17 @@ void TimelineWorkspace::loadSequenceInSourceMonitor(size_t seqIdx)
         request.targetSequenceIndex = m_sourceMonitor->sequenceIndex();
         request.targetSequenceId = innerTimeline->id();
         request.caller = "TimelineWorkspace::sequenceSourceMonitor";
-        // Use the isolated recursive path so this secondary consumer does
-        // not populate the program monitor's LRU or last-good frame.
-        auto frame = m_compositeService->compositeFrame(
-            request, /*isNestedRecursion=*/true);
-        if (frame) frame->ensurePixels();  // belt + suspenders
-        return frame;
+        // The render reads the published edits, and only this thread publishes.
+        if (m_snapshotSync->isDirty()) m_snapshotSync->publishNow();
+        return [service = m_compositeService.get(), request] {
+            // Use the isolated recursive path so this secondary consumer does
+            // not populate the program monitor's LRU or last-good frame.
+            const RenderResult result = service->renderFrame(
+                request, /*isNestedRecursion=*/true);
+            return SourceMonitor::Picture{
+                result.frame,
+                !result.isRetryable() && !result.diagnostics.provisionalSource};
+        };
     };
 
     m_sourceMonitor->loadSequence(seqIdx, name, dur, fps,

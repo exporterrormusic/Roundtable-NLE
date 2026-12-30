@@ -391,7 +391,13 @@ try
     // correct frame for the requested tick.  Never returns stale frames.
     // A recursive mutex keeps synchronous child-sequence evaluation inside
     // the same exclusive GPU transaction without releasing service state.
+    const auto lockStart = std::chrono::steady_clock::now();
     std::lock_guard lock(m_compositeMutex);
+    const auto lockMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - lockStart).count();
+    if (lockMs >= 100)
+        spdlog::warn("[COMPOSITE-LOCK] waited {} ms tick={} size={}x{} still={} scrub={}",
+                     lockMs, tick, outW, outH, stillMode, scrubMode);
 
     const ResolutionTier requestTier = policy.forceFullResolution
         ? ResolutionTier::Full

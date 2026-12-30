@@ -5,8 +5,10 @@
 // and refresh the thumbnail grid — no manual "Scan Folder" button needed.
 
 #include "panels/backgrounds/BackgroundDownloadPanel.h"
+#include "MediaTaskQueue.h"
 #include "Theme.h"
 
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileSystemWatcher>
@@ -16,6 +18,7 @@
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QPixmapCache>
+#include <QPointer>
 #include <QDateTime>
 #include <QSaveFile>
 #include <QFileInfo>
@@ -28,6 +31,29 @@ namespace rt {
 
 // Cache key prefix for QPixmapCache entries
 static const QString kCacheKeyPrefix = QStringLiteral("nikke_thumb_");
+
+/// The thumbnail stored in `stored`, if it was made from this `version` of the
+/// picture. Otherwise a new one, stored there for the next time. Decoding a
+/// folder of full-size pictures takes seconds: for a worker thread.
+static QImage loadThumbnail(const QString& picture, const QString& stored,
+                            const QString& version)
+{
+    if (QFileInfo::exists(stored)) {
+        const QImage image = QImageReader(stored, "png").read();
+        if (!image.isNull() && image.text("RoundtableSource") == version) return image;
+    }
+    QImageReader reader(picture);
+    reader.setScaledSize(QSize(192, 192));
+    reader.setAutoTransform(true);
+    QImage image = reader.read();
+    if (image.isNull()) return image;
+    image.setText("RoundtableSource", version);
+    if (QDir().mkpath(QFileInfo(stored).path())) {
+        QSaveFile file(stored);
+        if (file.open(QIODevice::WriteOnly) && image.save(&file, "PNG")) file.commit();
+    }
+    return image;
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // BackgroundGridWidget — custom list widget supporting drag + double-click
@@ -76,6 +102,7 @@ void BackgroundGridWidget::mouseDoubleClickEvent(QMouseEvent* event)
 
 BackgroundDownloadPanel::BackgroundDownloadPanel(QWidget* parent)
     : QWidget(parent)
+    , m_taskOwner(MediaTaskQueue::instance().createOwner())
 {
     setupUI();
     // No scanning, no file watcher, no timers — absolutely nothing
@@ -88,8 +115,7 @@ BackgroundDownloadPanel::~BackgroundDownloadPanel()
 {
     m_destroying.store(true, std::memory_order_release);
 
-    // Stop timers — prevents them firing during destruction
-    if (m_batchTimer) m_batchTimer->stop();
+    MediaTaskQueue::instance().cancelOwner(m_taskOwner);
     if (m_scanDebounce) m_scanDebounce->stop();
 }
 
@@ -123,8 +149,9 @@ void BackgroundDownloadPanel::lazyInit()
 
 void BackgroundDownloadPanel::startPopulateGrid()
 {
-    if (m_batchTimer) m_batchTimer->stop();
-    m_batchQueue.clear();
+    MediaTaskQueue::instance().cancelOwner(m_taskOwner);
+    ++m_populate;
+    m_loading = 0;
     m_backgroundGrid->clear();
     if (m_versions.isEmpty()) {
         setStatus(QStringLiteral("No backgrounds found yet"));
@@ -134,82 +161,72 @@ void BackgroundDownloadPanel::startPopulateGrid()
     const auto& tc = Theme::colors();
     QStringList names = m_versions.keys();
     names.sort();
-    m_batchTotal = names.size();
     const QDir dir(QString::fromLatin1(kTargetDir));
     for (const auto& name : names) {
         const auto path = dir.absoluteFilePath(name);
         auto* item = new QListWidgetItem(name);
         item->setData(Qt::UserRole, path);
+        item->setForeground(tc.textSecondary);
+        item->setToolTip(name);
+        m_backgroundGrid->addItem(item);
         QPixmap cached;
         const auto key = kCacheKeyPrefix + path + "|" + m_versions.value(name);
         if (QPixmapCache::find(key, &cached))
             item->setIcon(QIcon(cached));
-        else
-            m_batchQueue.append(m_backgroundGrid->count());
-        item->setForeground(tc.textSecondary);
-        item->setToolTip(name);
-        m_backgroundGrid->addItem(item);
+        else if (requestThumbnail(m_backgroundGrid->count() - 1, key))
+            ++m_loading;
     }
     onSearchChanged();
-    if (m_batchQueue.isEmpty()) {
+    if (m_loading > 0)
+        showLoadingStatus();
+    else
         emit backgroundsDownloaded();
-        return;
-    }
-    setStatus(QStringLiteral("Loading thumbnails: %1/%2\u2026")
-              .arg(m_batchTotal - m_batchQueue.size()).arg(m_batchTotal));
-    if (!m_batchTimer) {
-        m_batchTimer = new QTimer(this);
-        m_batchTimer->setInterval(kBatchIntervalMs);
-        connect(m_batchTimer, &QTimer::timeout, this, &BackgroundDownloadPanel::processBatch);
-    }
-    m_batchTimer->start();
 }
 
-void BackgroundDownloadPanel::processBatch()
+bool BackgroundDownloadPanel::requestThumbnail(int row, const QString& cacheKey)
 {
-    const QDir thumbnails(QString::fromLatin1(kTargetDir) + QStringLiteral("/.thumbnails"));
-    for (int i = 0; i < kBatchSize && !m_batchQueue.isEmpty(); ++i) {
-        auto* item = m_backgroundGrid->item(m_batchQueue.takeFirst());
-        if (!item) continue;
-        const auto path = item->data(Qt::UserRole).toString();
-        const auto version = m_versions.value(item->text());
-        const auto key = kCacheKeyPrefix + path + "|" + version;
-        QPixmap thumbnail;
-        // Another panel may have filled the cache since this batch was queued.
-        if (!QPixmapCache::find(key, &thumbnail)) {
-            const auto diskPath = thumbnails.filePath(item->text());
-            QImage image;
-            if (QFileInfo::exists(diskPath)) {
-                QImageReader stored(diskPath, "png");
-                image = stored.read();
-                if (image.text("RoundtableSource") != version) image = {};
-            }
-            if (image.isNull()) {
-                QImageReader reader(path);
-                reader.setScaledSize(QSize(192, 192));
-                reader.setAutoTransform(true);
-                image = reader.read();
-                if (image.isNull()) continue;
-                image.setText("RoundtableSource", version);
-                if (thumbnails.mkpath(".")) {
-                    QSaveFile file(diskPath);
-                    if (file.open(QIODevice::WriteOnly) && image.save(&file, "PNG")) file.commit();
-                }
-            }
-            thumbnail = QPixmap::fromImage(image);
-            QPixmapCache::insert(key, thumbnail);
-        }
-        item->setIcon(QIcon(thumbnail));
-    }
+    const auto* item = m_backgroundGrid->item(row);
+    const QString path    = item->data(Qt::UserRole).toString();
+    const QString version = m_versions.value(item->text());
+    const QString stored  = QFileInfo(path).dir().filePath(".thumbnails/" + item->text());
+    // Two of these panels exist. They share the work through the task's key.
+    return MediaTaskQueue::instance().submit<QImage>(
+        m_taskOwner, cacheKey.toStdString(), MediaTaskQueue::Priority::Background,
+        [path, stored, version](std::stop_token) {
+            return MediaTaskQueue::Result<QImage>::success(loadThumbnail(path, stored, version));
+        },
+        [self = QPointer<BackgroundDownloadPanel>(this), populate = m_populate, row,
+         cacheKey](MediaTaskQueue::Result<QImage> result) {
+            auto* app = QCoreApplication::instance();
+            if (!app) return;
+            QMetaObject::invokeMethod(app, [self, populate, row, cacheKey,
+                                            image = result.value ? *result.value : QImage()] {
+                if (self) self->onThumbnail(populate, row, cacheKey, image);
+            }, Qt::QueuedConnection);
+        });
+}
 
-    if (!m_batchQueue.isEmpty()) {
-        setStatus(QStringLiteral("Loading thumbnails: %1/%2\u2026")
-                  .arg(m_batchTotal - m_batchQueue.size()).arg(m_batchTotal));
+void BackgroundDownloadPanel::onThumbnail(uint64_t populate, int row,
+                                          const QString& cacheKey, const QImage& image)
+{
+    if (populate != m_populate) return;
+    if (!image.isNull()) {
+        const QPixmap thumbnail = QPixmap::fromImage(image);
+        QPixmapCache::insert(cacheKey, thumbnail);
+        m_backgroundGrid->item(row)->setIcon(QIcon(thumbnail));
+    }
+    if (--m_loading > 0) {
+        showLoadingStatus();
         return;
     }
-    m_batchTimer->stop();
     onSearchChanged();
-    if (!m_versions.isEmpty()) emit backgroundsDownloaded();
+    emit backgroundsDownloaded();
+}
+
+void BackgroundDownloadPanel::showLoadingStatus()
+{
+    const int total = m_backgroundGrid->count();
+    setStatus(QStringLiteral("Loading thumbnails: %1/%2\u2026").arg(total - m_loading).arg(total));
 }
 
 void BackgroundDownloadPanel::startWatching()

@@ -157,6 +157,24 @@ TEST_F(MediaWarmupTest, BoundaryPrefetchStartsAtZero)
     EXPECT_FALSE(m_cache->contains(handle, -1, rt::ResolutionTier::Full));
 }
 
+TEST_F(MediaWarmupTest, AFramePastAShortPlanIsQueuedAtOnce)
+{
+    const auto handle = m_pool->open(m_path);
+    ASSERT_NE(handle, rt::InvalidMedia);
+    const auto queued = [&] { return m_pool->m_perf.prefetchScheduled.load(); };
+    // A cut asks for a few pictures only.
+    m_pool->schedulePrefetch(handle, 0, 3, true, rt::ResolutionTier::Full);
+    const auto planned = queued();
+    EXPECT_EQ(planned, 3u);
+    // The next one is among them. The cooldown keeps playback, which asks
+    // again for every frame, from planning anew each time.
+    m_pool->schedulePrefetch(handle, 1, 16, true, rt::ResolutionTier::Full);
+    EXPECT_EQ(queued(), planned);
+    // This one isn't, so it can't wait for the cooldown.
+    m_pool->schedulePrefetch(handle, 12, 16, true, rt::ResolutionTier::Full);
+    EXPECT_GT(queued(), planned);
+}
+
 TEST_F(MediaWarmupTest, LiveReloadRebindsDiskAndMetadataEvenWithSameMtime)
 {
     using namespace std::chrono_literals;
@@ -181,6 +199,35 @@ TEST_F(MediaWarmupTest, LiveReloadRebindsDiskAndMetadataEvenWithSameMtime)
     const auto cached = disk->get(handle, 0);
     ASSERT_TRUE(cached);
     EXPECT_EQ(next->pixels, cached->pixels);
+    m_pool->closeAll();
+    m_pool->setDiskCache(nullptr);
+}
+
+TEST_F(MediaWarmupTest, OnlyScrubbedPicturesThatAreSlowToDecodeGoToDisk)
+{
+    using namespace std::chrono_literals;
+    QTemporaryDir scratch;
+    ASSERT_TRUE(scratch.isValid());
+    const auto proRes = scratch.filePath("prores.mov").toStdString();
+    ASSERT_TRUE(rt_test::writeIndexedVideo(proRes, {.proRes = AV_PIX_FMT_YUV422P10LE, .frames = 20}));
+    auto disk = std::make_shared<rt::DiskFrameCache>(scratch.path().toStdWString());
+    m_pool->setDiskCache(disk);
+    constexpr auto full = rt::ResolutionTier::Full;
+
+    const auto intra = m_pool->open(proRes);
+    ASSERT_TRUE(m_pool->getFrame(intra, 4, full, true));
+    const auto longGop = m_pool->open(m_path);
+    m_pool->schedulePrefetch(longGop, 60, 4, true, full);   // playback
+    for (int i = 0; i < 1000 && !m_cache->contains(longGop, 60, full); ++i)
+        std::this_thread::sleep_for(5ms);
+    ASSERT_TRUE(m_cache->contains(longGop, 60, full));
+    // The writer works in order: this one comes last.
+    ASSERT_TRUE(m_pool->getFrame(longGop, 20, full, true));
+    for (int i = 0; i < 1000 && !disk->contains(longGop, 20, full); ++i)
+        std::this_thread::sleep_for(5ms);
+    EXPECT_TRUE(disk->contains(longGop, 20, full));
+    EXPECT_FALSE(disk->contains(intra, 4, full));
+    EXPECT_FALSE(disk->contains(longGop, 60, full));
     m_pool->closeAll();
     m_pool->setDiskCache(nullptr);
 }

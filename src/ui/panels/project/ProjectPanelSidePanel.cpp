@@ -204,17 +204,6 @@ void ProjectPanel::onSortChanged(int index)
     rebuildTable();
 }
 
-void ProjectPanel::onFileTreeDoubleClicked(const QModelIndex& index)
-{
-    if (!index.isValid()) return;
-    QString path = m_fileModel->filePath(index);
-    QFileInfo fi(path);
-    if (fi.isFile()) {
-        hideSidePanel();
-        emit openFilePath(path);
-    }
-}
-
 void ProjectPanel::onOpenListItemDoubleClicked(QListWidgetItem* item)
 {
     if (!item) return;

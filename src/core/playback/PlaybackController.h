@@ -211,6 +211,9 @@ public:
     std::function<void(int64_t startTick)> onPlayStarting;
 
 private:
+    /// Play at `speed` (negative = backwards) from where playback is now.
+    void startShuttle(double speed);
+
     Timeline*      m_timeline{nullptr};
     AudioEngine*   m_audioEngine{nullptr};
     AVSyncClock*   m_syncClock{nullptr};

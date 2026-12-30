@@ -26,6 +26,8 @@
 #include "timeline/AdjustmentClip.h"
 #include "effects/ColorGrading.h"
 #include "Constants.h"
+#include "PathUtils.h"
+#include "../gpu/IndexedVideoFixture.h"
 #ifdef ROUNDTABLE_HAS_SPINE
 #include "spine/ModelManager.h"
 #endif
@@ -475,6 +477,111 @@ TEST(RenderPolicyTest, ConfirmedOfflineSourcePropagatesAsMissingMedia)
     EXPECT_NE(result.diagnostics.warning.find(missingPath), std::string::npos);
     EXPECT_EQ(mediaPool.pathState(missingPath), MediaPathState::Missing);
 }
+
+#ifdef ROUNDTABLE_HAS_FFMPEG
+TEST(RenderPolicyTest, RendersTheClipsOwnFileNotAnMp4OfTheSameName)
+{
+    // A finished .mov with an .mp4 draft beside it: the draft used to be
+    // opened first for every scrub and export render.
+    const auto dir = std::filesystem::temp_directory_path() / "roundtable_same_name_clip";
+    std::filesystem::create_directories(dir);
+    const auto original = dir / "take.mov";
+    const auto draft = dir / "take.mp4";
+    if (!rt_test::writeIndexedVideo(pathToUtf8(original)) ||
+        !rt_test::writeIndexedVideo(pathToUtf8(draft)))
+        GTEST_SKIP() << "no MPEG-4 encoder in this FFmpeg";
+
+    for (const bool exporting : {false, true}) {
+        Timeline timeline;
+        auto* videoTrack = timeline.addVideoTrack("V1");
+        ASSERT_NE(videoTrack, nullptr);
+        auto clip = std::make_unique<VideoClip>(pathToUtf8(original));
+        clip->setTimelineIn(0);
+        clip->setDuration(48000);
+        ASSERT_NE(videoTrack->addClip(std::move(clip)), nullptr);
+
+        MediaPool mediaPool;
+        CompositeService compositor;
+        compositor.setTimeline(&timeline);
+        compositor.setMediaPool(&mediaPool);
+
+        RenderRequest request;
+        request.type = exporting ? RenderRequestType::Export
+                                 : RenderRequestType::Still;
+        request.exactness = RenderExactness::ExactRequired;
+        request.quality = RenderQuality::Full;
+        request.outputWidth = 64;
+        request.outputHeight = 32;
+        request.scrubMode = true;
+        request.stillFrame = true;
+        request.forceFullResolution = exporting;
+
+        // A still opens its file in the background: ask until one is open.
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(5);
+        while (!mediaPool.isPathOpen(original) && !mediaPool.isPathOpen(draft) &&
+               std::chrono::steady_clock::now() < deadline) {
+            (void)compositor.renderFrame(request);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(mediaPool.isPathOpen(original)) << "exporting=" << exporting;
+        EXPECT_FALSE(mediaPool.isPathOpen(draft)) << "exporting=" << exporting;
+    }
+    std::error_code removeError;
+    std::filesystem::remove_all(dir, removeError);
+}
+
+TEST(RenderPolicyTest, ACutIntoASpedUpClipFetchesTheFramesItShows)
+{
+    // The fetch at a cut left the clip's speed out: the first pictures it got
+    // for a 4x clip were ones the clip doesn't show there. In ProRes nothing
+    // else decodes them on the way to another.
+    const auto path = std::filesystem::temp_directory_path() / "roundtable_fast_clip_cut.mov";
+    if (!rt_test::writeIndexedVideo(pathToUtf8(path), {.proRes = AV_PIX_FMT_YUV422P10}))
+        GTEST_SKIP() << "no ProRes encoder in this FFmpeg";
+    {
+        const auto cache = std::make_shared<FrameCache>(64ull * 1024 * 1024);
+        MediaPool pool(cache);
+        pool.setProjectFps(rt_test::kFps);
+        const MediaHandle handle = pool.open(path);
+        ASSERT_NE(handle, InvalidMedia);
+
+        Timeline timeline;
+        auto clip = std::make_unique<VideoClip>(pathToUtf8(path));
+        clip->setTimelineIn(0);
+        clip->setDuration(kTicksPerSecond);
+        clip->setSpeed(4.0);
+        ASSERT_NE(timeline.addVideoTrack("V1")->addClip(std::move(clip)), nullptr);
+
+        CompositeService compositor;
+        compositor.setTimeline(&timeline);
+        compositor.setMediaPool(&pool);
+        RenderRequest request;
+        request.type = RenderRequestType::Playback;
+        request.exactness = RenderExactness::BestEffortAllowed;
+        request.outputWidth = 64;
+        request.outputHeight = 32;
+        request.timelineTick = 10 * kTicksPerSecond / rt_test::kFps;
+        (void)compositor.renderFrame(request);
+
+        const auto cached = [&](int64_t frame) {
+            for (const auto tier : {ResolutionTier::Full, ResolutionTier::Half,
+                                    ResolutionTier::Quarter})
+                if (cache->contains(handle, frame, tier)) return true;
+            return false;
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!(cached(40) && cached(44) && cached(48)) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        for (const int64_t shown : {40, 44, 48}) EXPECT_TRUE(cached(shown)) << shown;
+        for (const int64_t other : {8, 9, 10, 11, 12, 39, 41})
+            EXPECT_FALSE(cached(other)) << other;
+    }
+    std::error_code removeError;
+    std::filesystem::remove(path, removeError);
+}
+#endif
 
 TEST(RenderPolicyTest, ExistingButUndecodableSourceRemainsRetryable)
 {

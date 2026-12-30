@@ -1152,24 +1152,6 @@ std::vector<std::string> ShotPresetManager::presetNames() const
     return keys;
 }
 
-std::vector<std::string> ShotPresetManager::namesForShow(const std::string& show) const
-{
-    auto ieq = [](const std::string& a, const std::string& b) {
-        if (a.size() != b.size()) return false;
-        for (size_t i = 0; i < a.size(); ++i)
-            if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                std::tolower(static_cast<unsigned char>(b[i]))) return false;
-        return true;
-    };
-    std::vector<std::string> names;
-    for (const auto& [k, p] : m_presets) {
-        std::string s, n;
-        splitKey(k, s, n);
-        if (ieq(s, show)) names.push_back(n);
-    }
-    return names;
-}
-
 bool ShotPresetManager::hasPreset(const std::string& show, const std::string& name) const
 {
     const std::string key = makeKey(show, name);

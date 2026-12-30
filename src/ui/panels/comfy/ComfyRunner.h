@@ -39,6 +39,7 @@
 class QNetworkAccessManager;
 class QNetworkReply;
 class QProcess;
+class QThread;
 class QTimer;
 
 namespace rt {
@@ -205,6 +206,7 @@ private:
     void queuePrompt(const QJsonObject& prompt, const QJsonObject& sourcePrompt);
     void pollCurrent();
     void downloadOutput(const QJsonObject& outputs);
+    void cancelDownload();
     /// `retry` false: a restart cannot fix it (a local file problem), so the
     /// shot fails at once and ComfyUI keeps running for the next one.
     void failCurrent(const QString& why, bool retry = true);
@@ -223,7 +225,7 @@ private:
 
     QNetworkAccessManager* m_net{nullptr};
     QPointer<QNetworkReply> m_historyReply;
-    QPointer<QNetworkReply> m_downloadReply;
+    QPointer<QThread>      m_download;        ///< saving the current shot's video
     QPointer<QProcess>     m_server;          ///< ComfyUI launched by us
     struct ServerJob;
     std::unique_ptr<ServerJob> m_serverJob;

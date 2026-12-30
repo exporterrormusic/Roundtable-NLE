@@ -10,6 +10,7 @@
 #include "Theme.h"
 #include "widgets/NaturalSort.h"
 #include "playback/MediaPool.h"
+#include "panels/audio/VideoFrameGrabber.h"
 
 #include <spdlog/spdlog.h>
 
@@ -184,8 +185,7 @@ bool ThumbnailGrid::hasItem(const std::filesystem::path& filePath) const
 void ThumbnailGrid::clearItems()
 {
     m_requested.clear();
-    m_hoveredItem = nullptr;
-    m_hoverScrubThumb.reset();
+    setHovered(0);
     m_items.clear();
     m_selectedIndex = -1;
     recalcLayout();
@@ -621,27 +621,14 @@ void ThumbnailGrid::paintEvent(QPaintEvent* event)
             p.setRenderHint(QPainter::SmoothPixmapTransform, false);
 
             // ── Hover-scrub indicator ────────────────────────────────
-            if (&item == m_hoveredItem && m_hoverScrubThumb &&
-                m_hoverScrubThumb->valid && !m_hoverScrubThumb->pixels.empty()) {
-                QImage scrubImg(m_hoverScrubThumb->pixels.data(),
-                                static_cast<int>(m_hoverScrubThumb->width),
-                                static_cast<int>(m_hoverScrubThumb->height),
-                                static_cast<int>(m_hoverScrubThumb->stride),
-                                QImage::Format_ARGB32);
-                double sSrcAspect = static_cast<double>(m_hoverScrubThumb->width) / m_hoverScrubThumb->height;
-                QRect scrubRect = thumbRect;
-                if (sSrcAspect > dstAspect) {
-                    int h2 = static_cast<int>(thumbRect.width() / sSrcAspect);
-                    scrubRect.setTop(thumbRect.top() + (thumbRect.height() - h2) / 2);
-                    scrubRect.setHeight(h2);
-                } else {
-                    int w2 = static_cast<int>(thumbRect.height() * sSrcAspect);
-                    scrubRect.setLeft(thumbRect.left() + (thumbRect.width() - w2) / 2);
-                    scrubRect.setWidth(w2);
+            if (item.itemId == m_hoveredId && m_hoverNorm >= 0.0f) {
+                if (!m_hoverPicture.isNull()) {
+                    QRect scrubRect(QPoint(), m_hoverPicture.size().scaled(thumbRect.size(), Qt::KeepAspectRatio));
+                    scrubRect.moveCenter(thumbRect.center());
+                    p.setRenderHint(QPainter::SmoothPixmapTransform);
+                    p.drawImage(scrubRect, m_hoverPicture);
+                    p.setRenderHint(QPainter::SmoothPixmapTransform, false);
                 }
-                p.setRenderHint(QPainter::SmoothPixmapTransform);
-                p.drawImage(scrubRect, scrubImg);
-                p.setRenderHint(QPainter::SmoothPixmapTransform, false);
 
                 // White scrub position line
                 int lineX = thumbRect.left() + static_cast<int>(m_hoverNorm * thumbRect.width());
@@ -783,24 +770,13 @@ void ThumbnailGrid::mouseMoveEvent(QMouseEvent* event)
     }
 
     // ── Hover-scrub (no button) ────────────────────────────────────────
-    int idx = hitTest(event->pos());
-    const ThumbnailItem* newHovered = nullptr;
-    if (idx >= 0 && idx < static_cast<int>(m_items.size()))
-        newHovered = &m_items[idx];
-
-    // If we moved to a different item, clear scrub state
-    if (newHovered != m_hoveredItem) {
-        m_hoveredItem = newHovered;
-        m_hoverScrubThumb.reset();
-        m_hoverNorm = -1.0f;
-        if (!newHovered || newHovered->type != MediaType::Video) {
-            update();
-            return;
-        }
-    }
+    const int idx = hitTest(event->pos());
+    const ThumbnailItem* hovered =
+        idx >= 0 && idx < static_cast<int>(m_items.size()) ? &m_items[idx] : nullptr;
+    setHovered(hovered ? hovered->itemId : 0);
 
     // Only scrub videos with loaded thumbnails
-    if (!m_hoveredItem || m_hoveredItem->type != MediaType::Video || !m_pool)
+    if (!hovered || hovered->type != MediaType::Video || !m_pool)
         return;
 
     // Calculate the thumbnail rect for this item (mirror paintEvent layout)
@@ -811,10 +787,8 @@ void ThumbnailGrid::mouseMoveEvent(QMouseEvent* event)
 
     // Find the item's position in the grid
     int visIdx = 0;
-    for (int i = 0; i < static_cast<int>(m_items.size()); ++i) {
-        if (&m_items[i] == m_hoveredItem) break;
+    for (int i = 0; i < idx; ++i)
         if (m_items[i].visible) ++visIdx;
-    }
     int col = visIdx % m_columns;
     int row = visIdx / m_columns;
     int itemX = pad + col * (cw + pad);
@@ -825,7 +799,7 @@ void ThumbnailGrid::mouseMoveEvent(QMouseEvent* event)
     if (!thumbRect.contains(event->pos())) {
         if (m_hoverNorm >= 0.0f) {
             m_hoverNorm = -1.0f;
-            m_hoverScrubThumb.reset();
+            m_hoverPicture = {};
             update();
         }
         return;
@@ -835,35 +809,38 @@ void ThumbnailGrid::mouseMoveEvent(QMouseEvent* event)
                  static_cast<float>(thumbRect.width());
     norm = std::clamp(norm, 0.0f, 1.0f);
     m_hoverNorm = norm;
-
-    // Get frame count from MediaPool
-    uint64_t handle = m_hoveredItem->mediaHandle;
-    if (handle == 0) return;
-    const auto info = m_pool->getInfo(handle);
-    if (!info || info->frameCount <= 1) return;
-
-    int64_t frameNum = static_cast<int64_t>(norm * (info->frameCount - 1));
-    auto frame = m_pool->getFrame(handle, frameNum, ResolutionTier::Quarter, true);
-    if (frame && !frame->pixels.empty()) {
-        auto thumb = std::make_shared<Thumbnail>();
-        thumb->width  = frame->width;
-        thumb->height = frame->height;
-        thumb->stride = frame->stride;
-        thumb->pixels = frame->pixels;
-        thumb->valid  = true;
-        m_hoverScrubThumb = thumb;
-    }
+    requestHoverPicture(*hovered, thumbRect.size() * devicePixelRatioF());
     update();
+}
+
+void ThumbnailGrid::setHovered(uint64_t itemId)
+{
+    if (itemId == m_hoveredId) return;
+    m_hoveredId = itemId;
+    m_hoverPicture = {};
+    m_hoverNorm = -1.0f;
+    update();
+}
+
+void ThumbnailGrid::requestHoverPicture(const ThumbnailItem& item, QSize size)
+{
+    const auto info = item.mediaHandle ? m_pool->getInfo(item.mediaHandle) : nullptr;
+    if (!info || info->frameCount <= 1 || info->fps <= 0.0) return;
+    const auto frame = static_cast<int64_t>(m_hoverNorm * static_cast<float>(info->frameCount - 1));
+    // Decoding a frame of a large video takes a while. The mouse goes on, and
+    // the grabber goes from there straight to the newest position.
+    if (!m_hoverGrabber) m_hoverGrabber = std::make_unique<VideoFrameGrabber>();
+    m_hoverGrabber->requestLive(this, pathToUtf8(item.filePath), static_cast<double>(frame) / info->fps, size,
+        [this, id = item.itemId](const QImage& picture) {
+            if (id != m_hoveredId || m_hoverNorm < 0.0f) return;
+            m_hoverPicture = picture;
+            update();
+        }, VideoFrameGrabber::HoverScrub);
 }
 
 void ThumbnailGrid::leaveEvent(QEvent* event)
 {
-    if (m_hoveredItem) {
-        m_hoveredItem = nullptr;
-        m_hoverScrubThumb.reset();
-        m_hoverNorm = -1.0f;
-        update();
-    }
+    setHovered(0);
     QWidget::leaveEvent(event);
 }
 

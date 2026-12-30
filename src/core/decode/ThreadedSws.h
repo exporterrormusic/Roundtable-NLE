@@ -27,10 +27,12 @@ namespace rt {
 
 /// Like sws_getContext(), plus a thread count: 1 = single-threaded (exactly
 /// what sws_getContext builds), 0 = defaultSwsThreads(). Formats are
-/// AVPixelFormat values passed as int. Returns nullptr on failure.
+/// AVPixelFormat values passed as int. `params`, two numbers, tunes the filter
+/// that `flags` picks. Returns nullptr on failure.
 [[nodiscard]] SwsContext* createSwsContext(int srcW, int srcH, int srcFmt,
                                            int dstW, int dstH, int dstFmt,
-                                           int flags, int threads);
+                                           int flags, int threads,
+                                           const double* params = nullptr);
 
 /// Convert one whole frame, like sws_scale(ctx, src, srcStride, 0, srcH,
 /// dst, dstStride). Threaded when the context was built with threads.

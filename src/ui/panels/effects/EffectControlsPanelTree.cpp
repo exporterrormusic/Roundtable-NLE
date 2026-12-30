@@ -255,7 +255,7 @@ void EffectControlsPanel::buildPropertyTree()
                        KeyframeTrack<float>* track) -> PropertyRow* {
         auto* row = new PropertyRow(name, track, m_propContainer);
         row->setRowIndex(rowIdx++);
-        row->setTimeProvider([this]() { return clipRelativeTick(); });
+        row->setTimeProvider([this, row]() { return clipRelativeTick(row->track()); });
         registerPropertyRow(row);
 
         // Wire keyframe signals

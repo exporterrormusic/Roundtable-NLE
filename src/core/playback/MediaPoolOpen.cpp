@@ -13,8 +13,6 @@
 #include <spdlog/spdlog.h>
 
 #include "GpuContext.h"
-#include "Nv12Converter.h"
-#include "cuda/CudaVulkanInterop.h"
 
 #include <volk.h>
 
@@ -467,10 +465,8 @@ void MediaPool::release(MediaHandle handle)
                     [handle](const PrefetchTask& t) { return t.handle == handle; }),
                 m_prefetchQueue.end());
             m_handlePlayheadFrame.erase(handle);
-            m_lastScheduleTime.erase(handle);
+            m_lastPlan.erase(handle);
         }
-        // Cancel any pending scheduler work for this handle.
-        m_scheduler.cancel(handle);
 
         // Clean up the dedicated scrub/export decoder only after any
         // in-flight decode+conversion using it has completed.
@@ -485,8 +481,6 @@ void MediaPool::closeAll()
         std::lock_guard pfLock(m_prefetchMutex);
         m_prefetchQueue.clear();
     }
-    // Cancel all pending scheduler work (e.g. on seek / project close).
-    m_scheduler.cancelAll();
 
     std::lock_guard lock(m_mutex);
 #ifdef ROUNDTABLE_HAS_FFMPEG
@@ -561,9 +555,8 @@ MediaHandle MediaPool::invalidatePath(const std::filesystem::path& filePath,
                 [handle](const PrefetchTask& t) { return t.handle == handle; }),
             m_prefetchQueue.end());
         m_handlePlayheadFrame.erase(handle);
-        m_lastScheduleTime.erase(handle);
+        m_lastPlan.erase(handle);
     }
-    m_scheduler.cancel(handle);
 
     // Drop the per-handle stale-frame fallback.  tryGetFrame() (the
     // compositor's non-blocking path) returns m_lastGoodFrame[handle] on a
@@ -619,7 +612,6 @@ MediaHandle MediaPool::invalidatePath(const std::filesystem::path& filePath,
     entry.swsDstW = entry.swsDstH = 0;
     entry.lastDecodedFrame   = -1;
     entry.decodePathLogged   = 0;
-    entry.loopPreDecodeStarted = false;
 
     // Re-probe the new file so entry.info reflects any new dimensions,
     // then close again: the entry decoder only probes (see open()).  If the
@@ -688,9 +680,8 @@ void MediaPool::closePath(const std::filesystem::path& filePath)
                 [handle](const PrefetchTask& t) { return t.handle == handle; }),
             m_prefetchQueue.end());
         m_handlePlayheadFrame.erase(handle);
-        m_lastScheduleTime.erase(handle);
+        m_lastPlan.erase(handle);
     }
-    m_scheduler.cancel(handle);
 
     // Close the main decoder to release the shared-mode file HANDLE.
     {

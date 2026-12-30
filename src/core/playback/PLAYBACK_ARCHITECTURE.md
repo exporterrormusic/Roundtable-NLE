@@ -27,12 +27,10 @@ lived somewhere in this picture — read this before touching any of them.
 - **PlaybackScheduler** is the facade that owns FrameClock + FrameProducer +
   FramePresenter and wires them together; the UI talks to it (and to
   PlaybackController), never to the three threads directly.
-- **FrameScheduler** (a `MediaPool` member, `MediaPool::scheduler()`) is a
-  separate concern: it schedules *decode* work (pull-based, bounded
-  lookahead, urgent-first, cancel-on-seek) for the prefetch workers. It
-  feeds the FrameCache that the compositor reads; it does not touch
-  presentation timing. The composite path keeps it aimed via
-  `setPlayhead(tick)` (CompositeServiceFrame.cpp).
+- **Decode-ahead** is a separate concern: `MediaPool::schedulePrefetch()`
+  queues the frames playback will show next (DecodeAheadPlan.h) for the
+  prefetch workers, which fill the FrameCache that the compositor reads. It
+  does not touch presentation timing.
 
 Rules that must survive any refactor:
 

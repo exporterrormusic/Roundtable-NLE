@@ -28,6 +28,7 @@
 #include "command/CommandStack.h"
 #include "command/LambdaCommand.h"
 #include "panels/audio/AudioSync.h"
+#include "workspace/sourceSidebar.h"
 #include "project/ProjectSaveState.h"
 #include "project/BinaryIO.h"
 #include "project/AutoSave.h"
@@ -50,6 +51,7 @@
 #include "panels/effects/EffectsPanel.h"
 #include "panels/effects/GraphicsEditorPanel.h"
 #include "panels/export/ExportPanel.h"
+#include "../support/KeepSetting.h"
 #include "panels/export/ExportRenderExecutor.h"
 #include "panels/export/ExportRenderSession.h"
 #include "panels/project/ProjectPanel.h"
@@ -68,10 +70,14 @@
 #include "panels/timeline/TimelinePanel.h"
 #include "panels/timeline/TimelineWorkspace.h"
 #include "cache/FrameCache.h"
+#include "playback/MediaPool.h"
+#include "ai/ScriptMatcher.h"
+#include "Constants.h"
+#include <QDoubleSpinBox>
+#include <iostream>
 #include "CompositeService.h"
 #include "GpuContext.h"
 #include "GpuWorkSubmission.h"
-#include "Nv12Converter.h"
 #include "RenderGpuResources.h"
 #include "SpineRenderer.h"
 
@@ -514,22 +520,6 @@ TEST_F(MainWindowTest, IsolatedRenderResourcesDoNotAliasLiveGpuHelpers)
     EXPECT_EQ(gpu.scheduler().queueWaitIdleCalls(),
               queueWaitsBeforeSpine);
 
-    auto nv12A = gpu.nv12Converter(64, 36, 32, 18);
-    auto nv12B = gpu.nv12Converter(96, 54, 32, 18);
-    ASSERT_NE(nv12A, nullptr);
-    ASSERT_NE(nv12B, nullptr);
-    EXPECT_NE(nv12A, nv12B);
-    EXPECT_EQ(gpu.nv12Converter(64, 36, 32, 18), nv12A);
-    EXPECT_EQ(nv12A->outputWidth(), 32u);
-    EXPECT_EQ(nv12A->outputHeight(), 18u);
-
-    std::vector<uint8_t> yPlane(64u * 36u, 128u);
-    std::vector<uint8_t> uvPlane(64u * 18u, 128u);
-    std::vector<uint8_t> converted;
-    ASSERT_TRUE(nv12A->convertAndReadbackNV12Scaled(
-        yPlane.data(), 64, uvPlane.data(), 64,
-        64, 36, 32, 18, converted));
-    EXPECT_EQ(converted.size(), 32u * 18u * 4u);
     EXPECT_EQ(gpu.scheduler().deviceWaitIdleCalls(),
               waitsBeforeGenerationSwitch);
 
@@ -1069,6 +1059,326 @@ TEST_F(MainWindowTest, ProjectLibraryCurrentMoveAndFailedOrCancelledRemovalKeepL
     const auto restored = ProjectSerializer{}.load(QFileInfo(moved).filesystemFilePath());
     ASSERT_TRUE(restored);
     EXPECT_EQ(restored->show(), "Saved before removal");
+}
+
+TEST_F(MainWindowTest, OpeningAProjectDrawsItsSequenceAtItsOwnSize)
+{
+    PlaybackController playback;
+    MainWindow mw;
+    mw.setPlaybackController(&playback);
+    mw.buildPanels();
+    const auto size = [&] {
+        return std::pair{mw.programMonitor()->outputWidth(), mw.programMonitor()->outputHeight()};
+    };
+    auto project = Project::createNew("Shorts");
+    project->sequence(0)->settings().setResolution({3840, 2160});
+    project->addSequence("Vertical")->settings().setResolution({1080, 1920});
+    project->setActiveSequence(1);
+    ASSERT_TRUE(mw.projectController().setCurrentProject(std::move(project)));
+    EXPECT_EQ(size(), std::pair(1080u, 1920u));
+    mw.switchSequence(0);
+    EXPECT_EQ(size(), std::pair(3840u, 2160u));
+    ASSERT_TRUE(mw.projectController().setCurrentProject(Project::createNew("Next")));
+    EXPECT_EQ(size(), std::pair(1920u, 1080u));
+}
+
+TEST_F(MainWindowTest, SavingNeverWaitsForItsThumbnail)
+{
+    if (!GpuContext::get().init()) GTEST_SKIP() << "No Vulkan device";
+    struct GpuDown { ~GpuDown() { GpuContext::get().shutdown(); } } gpuDown;
+    MediaPool pool(std::make_shared<FrameCache>(256ull * 1024 * 1024));
+    pool.onGpuContextReady();
+    PlaybackController playback;
+    MainWindow mw;
+    mw.setPlaybackController(&playback);
+    mw.setMediaPool(&pool);
+    mw.buildPanels();
+    auto& controller = mw.projectController();
+    const auto open = [&](const QString& file, uint32_t color) {
+        auto project = Project::createNew(QFileInfo(file).completeBaseName().toStdString());
+        project->setFilePath(QFileInfo(file).filesystemFilePath());
+        auto clip = std::make_unique<GraphicClip>();
+        clip->setDuration(10 * kTicksPerSecond);
+        auto* shape = clip->addShapeLayer(ShapeType::Rectangle);
+        shape->setShapeWidth(4000.0f);
+        shape->setShapeHeight(4000.0f);
+        shape->appearance().fills = {FillEntry{color}};
+        project->timeline()->addVideoTrack("Color")->addClip(std::move(clip));
+        QDir().mkpath(QFileInfo(file).absolutePath());
+        return controller.setCurrentProject(std::move(project));
+    };
+    const auto picture = [](const QString& file) { return file + ".thumbnail.png"; };
+    const auto center = [&](const QString& file) {
+        const auto image = ProjectPanel::readThumbnail(file);
+        return image.isNull() ? QColor() : image.pixelColor(image.rect().center());
+    };
+    const auto save = [&] { return controller.saveProject().status == ProjectController::SaveStatus::Saved; };
+
+    // Something else keeps the compositor to itself, as playback does.
+    const QString red = projects.filePath("Red/Red.rtp");
+    ASSERT_TRUE(open(red, 0xFFFF0000u));
+    std::promise<void> taken, release;
+    std::thread busy([&, released = release.get_future()] {
+        std::lock_guard lock(mw.timelineWorkspace()->compositeService()->compositeMutex());
+        taken.set_value();
+        released.wait_for(std::chrono::seconds(10));
+    });
+    taken.get_future().wait();
+    QElapsedTimer clock;
+    clock.start();
+    EXPECT_TRUE(save());
+    EXPECT_LT(clock.elapsed(), 5000);
+    EXPECT_FALSE(QFile::exists(picture(red)));
+    release.set_value();
+    busy.join();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return QFile::exists(picture(red)); }, 10000));
+    EXPECT_EQ(center(red), QColor(Qt::red));
+
+    // Saved while playing: drawn once it stops.
+    ASSERT_TRUE(QFile::remove(picture(red)));
+    playback.play();
+    ASSERT_TRUE(playback.isPlaying());
+    EXPECT_TRUE(save());
+    QTest::qWait(200);
+    EXPECT_FALSE(QFile::exists(picture(red)));
+    playback.pause();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return QFile::exists(picture(red)); }, 10000));
+
+    // Still waiting when another project opens: it is of the one that was saved.
+    ASSERT_TRUE(QFile::remove(picture(red)));
+    playback.play();
+    EXPECT_TRUE(save());
+    QTemporaryDir elsewhere;
+    ASSERT_TRUE(elsewhere.isValid());
+    const QString blue = elsewhere.filePath("Blue.rtp");
+    ASSERT_TRUE(open(blue, 0xFF0000FFu));
+    EXPECT_EQ(center(red), QColor(Qt::red));
+
+    // External projects also get a tagged thumbnail. A legacy PNG remains untouched.
+    const auto legacy = elsewhere.filePath("Blue.png");
+    QImage source(16, 12, QImage::Format_ARGB32);
+    source.fill(Qt::green);
+    ASSERT_TRUE(source.save(legacy));
+    EXPECT_EQ(center(blue), QColor(Qt::green));
+    ASSERT_TRUE(save());
+    ASSERT_TRUE(QTest::qWaitFor([&] { return ProjectPanel::isProjectThumbnail(picture(blue)); }, 10000));
+    EXPECT_EQ(center(blue), QColor(Qt::blue));
+    EXPECT_EQ(QImage(legacy).pixelColor(0, 0), QColor(Qt::green));
+
+    // A freshly added source has no cached frame. The single thumbnail
+    // draw still needs to decode it, even without a monitor repaint.
+    const auto cold = elsewhere.filePath("Cold.rtp");
+    auto project = Project::createNew("Cold");
+    project->setFilePath(QFileInfo(cold).filesystemFilePath());
+    auto clip = std::make_unique<VideoClip>(legacy.toStdString());
+    clip->setSourceResolution(source.width(), source.height());
+    clip->setSourceFps(25.0);
+    clip->setDuration(kTicksPerSecond);
+    project->timeline()->addVideoTrack("Source")->addClip(std::move(clip));
+    ASSERT_TRUE(controller.setCurrentProject(std::move(project)));
+    ASSERT_TRUE(save());
+    ASSERT_TRUE(QTest::qWaitFor([&] { return ProjectPanel::isProjectThumbnail(picture(cold)); }, 10000));
+    EXPECT_GT(center(cold).green(), 240);
+}
+
+TEST_F(MainWindowTest, ScriptListCanBeResizedAndRemembersHeight)
+{
+    auto makeSidebar = [](AudioSync& sync) {
+        auto* files = sync.findChild<QListWidget*>("ImportedRecordings");
+        auto* stack = qobject_cast<QStackedWidget*>(files->parentWidget()->parentWidget());
+        auto* sidebar = new review::SourceSidebar(&sync, stack);
+        sidebar->setParent(&sync);
+        sidebar->resize(324, 740);
+        sync.resize(1280, 800);
+        sync.show();
+        sidebar->show();
+        sidebar->raise();
+        QApplication::processEvents();
+        return sidebar;
+    };
+    AudioSync sync;
+    auto* sidebar = makeSidebar(sync);
+    auto* list = sidebar->findChild<QListWidget*>("ScriptSessions");
+    auto* grip = sidebar->findChild<QWidget*>("ScriptHeightGrip");
+    ASSERT_TRUE(list && grip);
+    const int initial = list->height();
+    EXPECT_GE(initial, 3 * 48);
+    const auto start = grip->rect().center();
+    QTest::mousePress(grip, Qt::LeftButton, Qt::NoModifier, start);
+    QTest::mouseMove(grip, start + QPoint(0, 140));
+    QTest::mouseRelease(grip, Qt::LeftButton, Qt::NoModifier, start);
+    EXPECT_EQ(list->height(), initial + 140);
+    AudioSync second;
+    auto* reopened = makeSidebar(second);
+    EXPECT_EQ(reopened->findChild<QListWidget*>("ScriptSessions")->height(), initial + 140);
+    QTest::keyClick(grip, Qt::Key_Up);
+    EXPECT_EQ(list->height(), initial + 140 - 48);
+    QTest::mouseDClick(grip, Qt::LeftButton);
+    EXPECT_EQ(list->height(), initial);
+    EXPECT_EQ(appSettings().value("ScriptSync/SessionListHeight").toInt(), initial);
+}
+
+// Opt-in smoke test with a real portrait recording, no edits to a user project.
+TEST_F(MainWindowTest, ScriptSyncRecordingToNewSequence)
+{
+    const auto path = qEnvironmentVariable("ROUNDTABLE_TEST_FRAMING_SAMPLE");
+    if (path.isEmpty()) GTEST_SKIP() << "Set ROUNDTABLE_TEST_FRAMING_SAMPLE to a 5.2s or longer recording";
+    Theme::apply();
+    CommandStack commands;
+    MainWindow mw;
+    mw.setCommandStack(&commands);
+    mw.buildPanels();
+    ASSERT_TRUE(mw.projectController().setCurrentProject(Project::createNew("Framing")));
+    auto* project = mw.currentProject();
+    const auto count = project->sequenceCount();
+    project->defaultSettings().setFrameRate(60);
+    mw.setCurrentPage(Page::Audio);
+    mw.resize(1660, 1000);
+    mw.show();
+    auto* sync = mw.audioSync();
+    // Exercise the same Recordings sidebar installed by the desktop workspace.
+    auto* files = sync->findChild<QListWidget*>("ImportedRecordings");
+    ASSERT_TRUE(files);
+    auto* side = qobject_cast<QStackedWidget*>(files->parentWidget()->parentWidget());
+    auto* rail = sync->findChild<QWidget*>("AudioIconRail");
+    ASSERT_TRUE(side && rail);
+    auto* sidebar = new review::SourceSidebar(sync,side);
+    sidebar->setFixedWidth(324);
+    delete sync->layout()->replaceWidget(rail,sidebar);
+    rail->hide();
+    sidebar->show();
+    const char* html = "<html><body><table><tr><td>SHOT</td><td>ACTION</td><td>SCRIPT</td></tr>"
+        "<tr><td>WIDE</td><td></td><td>Welcome to the show.</td></tr>"
+        "<tr><td>CLOSE-UP</td><td></td><td>Here is what happened this week.</td></tr>"
+        "<tr><td>WIDE</td><td></td><td>Now for the next story.</td></tr></table></body></html>";
+    ASSERT_TRUE(sync->loadScript(html, "framing-smoke"));
+    sync->pipeline().background = qEnvironmentVariable("ROUNDTABLE_TEST_FRAMING_BACKGROUND").toStdString();
+    sync->pipeline().noTemplate = true;
+    ASSERT_TRUE(sync->importAudio(path.toStdString()));
+    const double starts[] = {3.6, 0.0, 1.9};
+    const auto shots = sync->showShots();
+    ASSERT_EQ(shots.size(), 3u);
+    std::vector<SyncClip> takes;
+    for (size_t i=0; i<shots.size(); ++i) {
+        SyncClip take;
+        take.id = static_cast<int>(i)+1;
+        take.sourceFile = path.toStdString();
+        take.character = kShotScriptCharacter;
+        take.start = starts[i];
+        take.end = take.start + 1.5;
+        take.transcript = take.editedText = shots[i].dialogue;
+        take.matchState = 2;
+        take.confidence = 1;
+        take.scriptLineNumber = shots[i].lineNumber;
+        takes.push_back(take);
+    }
+    const auto output = qEnvironmentVariable("ROUNDTABLE_TEST_FRAMING_CAPTURES");
+    auto* edit = sync->findChild<QPushButton*>("videoFraming");
+    ASSERT_TRUE(edit && edit->isVisible() && edit->isEnabled());
+    EXPECT_TRUE(sidebar->isAncestorOf(edit));
+    ASSERT_EQ(files->selectedItems().size(),1);
+    EXPECT_EQ(files->selectedItems().front()->data(Qt::UserRole).toString(),path);
+    EXPECT_TRUE(edit->toolTip().contains(path));
+    QTimer poll;
+    bool applied = false;
+    int attempts = 0;
+    QObject::connect(&poll, &QTimer::timeout, &mw, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        if (++attempts > 150) { dialog->reject(); return; }
+        if (auto* picker = qobject_cast<QInputDialog*>(dialog)) {
+            if (auto* combo = picker->findChild<QComboBox*>())
+                combo->setCurrentIndex(combo->count()-1);
+            picker->accept();
+        } else if (auto* zoom = dialog->findChild<QDoubleSpinBox*>("closeZoom")) {
+            if (!zoom->isEnabled()) return;
+            if (!dialog->property("changedZoom").toBool()) {
+                const auto initial = zoom->value();
+                zoom->setValue(initial+2);
+                QTest::keyClick(zoom,Qt::Key_Z,Qt::ControlModifier);
+                EXPECT_EQ(zoom->value(),initial);
+                QTest::keyClick(zoom,Qt::Key_Y,Qt::ControlModifier);
+                EXPECT_NEAR(zoom->value(),initial+2,1e-6);
+                dialog->setProperty("changedZoom",true);
+                return;
+            }
+            auto* button = dialog->findChild<QPushButton*>("applyFraming");
+            if (!button || !button->isEnabled() || attempts < 8) return;
+            if (!output.isEmpty()) EXPECT_TRUE(dialog->grab().save(output + "/framing-dialog.png"));
+            applied = true;
+            button->click();
+        } else {
+            if (auto* box = qobject_cast<QMessageBox*>(dialog))
+                ADD_FAILURE() << box->text().toStdString();
+            dialog->reject();
+        }
+    });
+    poll.start(60);
+    edit->click();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return applied; }, 12000));
+    ASSERT_TRUE(sync->pipelineView().direct.recordings.contains(path.toStdString()));
+    EXPECT_TRUE(sync->pipelineView().direct.shots.empty());
+    sync->setClipsForTesting(takes);
+    sync->finishCardBuild();
+    QTest::qWait(1400);
+    if (!output.isEmpty()) EXPECT_TRUE(sync->grab().save(output + "/framing-page.png"));
+    auto* submit = sync->findChild<QPushButton*>("syncToTimeline");
+    ASSERT_TRUE(submit && submit->isEnabled());
+    submit->click();
+    poll.stop();
+    ASSERT_EQ(project->sequenceCount(), count + 1);
+    ASSERT_EQ(mw.currentPage(), Page::Timeline);
+    auto* sequence = project->timeline();
+    ASSERT_EQ(sequence, project->sequence(count));
+    commands.undo();
+    EXPECT_EQ(project->sequenceCount(), count);
+    commands.redo();
+    ASSERT_EQ(project->timeline(), sequence);
+
+    if (!qEnvironmentVariableIsSet("ROUNDTABLE_TEST_FRAMING_PLAYBACK")) return;
+    ASSERT_TRUE(GpuContext::get().init());
+    struct Shutdown { ~Shutdown() { GpuContext::get().shutdown(); } } shutdown;
+    for (const auto tier : {ResolutionTier::Half, ResolutionTier::Full}) {
+        auto cache = std::make_shared<FrameCache>(1024ull * 1024 * 1024);
+        MediaPool pool(cache);
+        pool.onGpuContextReady();
+        const auto handle = pool.open(path.toStdString());
+        ASSERT_NE(handle, InvalidMedia);
+        const auto info = pool.getInfo(handle);
+        ASSERT_TRUE(info && info->fps > 0);
+        CompositeService compositor;
+        compositor.setTimeline(sequence);
+        compositor.setMediaPool(&pool);
+        compositor.setPlaybackTier(tier);
+        pool.setProjectFps(60);
+        RenderRequest request;
+        request.outputWidth = 1920;
+        request.outputHeight = 1080;
+        request.quality = tier == ResolutionTier::Full ? RenderQuality::Full : RenderQuality::Half;
+        request.preferGpuOutput = true;
+        request.timelineTick = 0;
+        for (int i=0; i<50; ++i) {
+            if (compositor.renderFrame(request).status == RenderResultStatus::Ready) break;
+            QTest::qWait(20);
+        }
+        compositor.prewarmPlaybackResources(0,1920,1080);
+        QTest::qWait(400);
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        int ready = 0, cached = 0, late = 0;
+        for (int frame=0; frame<270; ++frame) {
+            const auto deadline = start + std::chrono::microseconds(frame*1000000/60);
+            std::this_thread::sleep_until(deadline);
+            request.timelineTick = frame*kTicksPerSecond/60;
+            const auto source = std::llround((starts[frame/90]+(frame%90)/60.0)*info->fps);
+            if (pool.isFrameCached(handle,source,tier)) ++cached;
+            if (compositor.renderFrame(request).status == RenderResultStatus::Ready) ++ready;
+            if (Clock::now() > deadline + std::chrono::microseconds(16667)) ++late;
+        }
+        std::cout << "SYNC_PROFILE " << (tier == ResolutionTier::Half ? "half" : "full")
+                  << " frames=270 ready=" << ready << " exactCachedBeforeRequest=" << cached
+                  << " missedDeadline=" << late << std::endl;
+    }
 }
 
 TEST_F(MainWindowTest, AudioSyncInvalidOpenKeepsLiveEditsAndCopiesOriginalBytes)
@@ -1667,6 +1977,7 @@ TEST_F(MainWindowTest, ExportQueueHasResizableVerticalPane)
 
 TEST_F(MainWindowTest, ExportQueueRowsReserveSpaceForCompletedControls)
 {
+    const rt::test::KeepSetting folder(QStringLiteral("export/lastOutputDir"));   // queueing saves it
     ExportPanel panel;
     auto project = Project::createNew("Queue Row Layout");
     ASSERT_NE(project, nullptr);
@@ -2497,7 +2808,7 @@ TEST_F(MainWindowTest, DualMonitorsKeepsPagesAndRestoresPreviousWorkspace)
             auto programFrame = reviewFrame(scenes + "/program.png");
             ASSERT_TRUE(sourceFrame && programFrame);
             mw.sourceMonitor()->loadSequence(1, "Shoreline.mov", 9 * second, 24, 960, 540,
-                [sourceFrame](auto...) { return sourceFrame; });
+                [sourceFrame](auto...) { return [sourceFrame] { return SourceMonitor::Picture{sourceFrame}; }; });
             mw.sourceMonitor()->scrubToFrame(128);
             std::vector<std::filesystem::path> shots, sounds;
             for (const auto* name : {"Coastal ridge", "Shoreline", "Beacon", "Breakwater", "Afterglow"}) {

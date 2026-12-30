@@ -14,12 +14,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "decode/KeyframeIndex.h"
+#include "decode/PictureMemory.h"
 
 struct AVFormatContext;
 struct AVCodecContext;
@@ -114,6 +116,15 @@ struct VideoStreamInfo
     /// intra-only codecs, VFR files and containers without an index.
     std::shared_ptr<const KeyframeIndex> keyframes;
 
+    /// Every picture is a keyframe (ProRes, DNxHD/HR, MJPEG, camera
+    /// all-intra H.264): any frame is one seek and one decode away, so a
+    /// jump never decodes what lies in between.
+    bool          allIntra{false};
+    /// One picture spreads over as many threads as the decoder gets (ProRes
+    /// and DNxHD/HR cut it into hundreds of independent slices). Frame
+    /// threads only make each picture of such a file arrive later.
+    bool          sliceParallel{false};
+
     // ── Colour management (Phase 4.1) ───────────────────────────────────
     // Read from the source's codec/container tags at open.  Drive the
     // per-source YUV→RGB conversion (see resolveColorConversion); untagged
@@ -129,10 +140,11 @@ struct VideoStreamInfo
     // Bits per luma component of the SOURCE pixel format (8 for 8-bit
     // 4:2:0 / NV12, 10 for P010 / HEVC Main10, 12 for ProRes 4444).  Read
     // at open from av_pix_fmt_desc_get(...)->comp[0].depth; defaults to 8 so
-    // an untagged / 8-bit source behaves exactly as before.  Drives the 16F
-    // GPU convert routing (a source with bitDepth > 8 may produce RGBA16F
-    // cache frames instead of the 8-bit BGRA default — see CachedFrame::depth).
+    // an untagged / 8-bit source behaves exactly as before.  A source with
+    // more than 8 bits may go to a 10-bit export as it is, see
+    // CompositeService::tryBuild16fPassthrough.
     int           bitDepth{8};
+    int           pixelFormat{-1};      ///< The stream's AVPixelFormat; -1 = unknown.
 
     // Timebase for PTS conversion
     int         timebaseNum{1};
@@ -158,20 +170,19 @@ struct VideoStreamInfo
 /// The conversion decision derived from a VideoStreamInfo's colour tags
 /// (falling back to the SD/HD height heuristic when untagged).  Computed
 /// once and shared by the CPU sws_scale path (ConvertDecodedFrame) and the
-/// GPU convert gate so a clip's frames never mix colourspaces across the
-/// GPU/CPU cache boundary — a mismatch shows as brightness/saturation
+/// GPU one (Nv12Converter) so a clip's frames never mix colourspaces across
+/// the GPU/CPU cache boundary — a mismatch shows as brightness/saturation
 /// flicker as the cache churns between the two producers.
 struct ColorConversion
 {
     ColorMatrix matrix{ColorMatrix::BT709};
     bool        fullRange{false};
-    bool        isHdr{false};               ///< PQ/HLG — needs tone-map (4.1c, deferred).
-    bool        isGpuShaderDefault{false};  ///< BT.709 + limited + SDR: exactly what the convert shaders hardcode.
+    bool        isHdr{false};   ///< PQ/HLG — needs tone-map (4.1c, deferred).
 };
 
 /// Resolve the effective YUV→RGB conversion for `info`.  Pure; FFmpeg-free,
 /// so it is unit-testable and callable from both the core CPU convert path
-/// and the GPU gate.  Untagged sources resolve via the broadcast height
+/// and the GPU one.  Untagged sources resolve via the broadcast height
 /// heuristic (≤576 visible lines → BT.601, otherwise BT.709) at limited
 /// range.  See VideoDecoderInit.cpp for where the tags are read.
 [[nodiscard]] ColorConversion resolveColorConversion(const VideoStreamInfo& info) noexcept;
@@ -208,19 +219,6 @@ enum class SeekMode : uint8_t
     ForwardToKeyframe,
 };
 
-/// High-bit-depth planar layout of a decoded frame (Phase 4.2 export
-/// passthrough).  Maps DecodedFrame::rawFormat (an AVPixelFormat) to the two
-/// >8-bit layouts the 16F GPU converter understands; everything else (8-bit,
-/// or an unsupported HBD format) is None.  Kept here (FFmpeg-free at the call
-/// site) so the GPU layer can branch on it without pulling in libav.
-enum class HbdPlaneFormat : uint8_t { None, P010, Yuva444p12 };
-
-/// Classify a decoded frame's high-bit-depth planar layout.  P010/P016 →
-/// P010 (Y + interleaved UV, 10/16-bit); yuva444p12le → Yuva444p12 (4 planar
-/// 12-bit planes Y/U/V/A).  CPU-decoded frames only (rawFormat reflects the
-/// software pixel format).
-[[nodiscard]] HbdPlaneFormat hbdPlaneFormat(const DecodedFrame& f) noexcept;
-
 class VideoDecoder
 {
 public:
@@ -240,6 +238,11 @@ public:
     /// seek-heavy decoders to avoid H.264 reference frame corruption).
     bool open(const std::filesystem::path& path, bool forceSoftware = false,
               int maxThreads = 0, bool sliceOnlyThreading = false);
+
+    /// Where software decoders put planar pictures with more than 8 bits
+    /// (PlanarFormat.h); null (the default) = memory of their own. For the
+    /// opens that follow.
+    void setPictureMemory(std::shared_ptr<PictureMemory> memory);
 
     /// Close the current file and release all resources.
     void close();
@@ -268,8 +271,17 @@ public:
     /// The DecodedFrame is valid until the next call to decodeNext() or seek().
     bool decodeNext(DecodedFrame& outFrame);
 
+    /// Decode the next picture on another thread, for the next decodeNext()
+    /// to pick up. The picture handed out last stays valid meanwhile; every
+    /// other call waits for the one under way first.
+    void startDecodeAhead();
+
     /// Is hardware (NVDEC) acceleration active?
     [[nodiscard]] bool isHardwareAccelerated() const noexcept;
+
+    /// Software decode with frame threads: several pictures are under way at
+    /// once, so the ones just ahead cost little, but each arrives late.
+    [[nodiscard]] bool isFrameThreaded() const noexcept;
 
     /// Convert a hardware frame to a CPU-accessible frame (NV12 or YUV420P).
     /// Only needed if isHardware is true and you want CPU access.
@@ -308,6 +320,11 @@ private:
     /// Reads its packet and holds it for decodeForwardTo().
     /// Caller holds m_mutex.
     bool nextPictureIsPast(double timeSeconds);
+    /// Receive the next picture into `frame`, feeding the decoder as needed.
+    /// False at the end of the stream.
+    bool receiveNext(AVFrame* frame);
+    /// Wait for startDecodeAhead(); its picture is then the pending one.
+    void finishDecodeAhead();
     void fillFrameInfo(DecodedFrame& outFrame, AVFrame* frame);
 
     AVFormatContext*     m_fmtCtx{nullptr};
@@ -323,11 +340,15 @@ private:
     void*                m_avioMemory{nullptr}; // MemoryAvioSource for stills; no live file handle
     AVFrame*             m_frame{nullptr};
     AVFrame*             m_hwFrame{nullptr};     // For hw→sw transfer
-    // Target picture found by a precise seek, returned by the next
-    // decodeNext(). The old code FLUSHED the codec here instead, so the
-    // target was discarded and the next decode had no reference frames.
+    // Target picture found by a precise seek, or the picture decoded ahead:
+    // returned by the next decodeNext(). The old code FLUSHED the codec after
+    // a seek instead, so the target was discarded and the next decode had no
+    // reference frames.
     AVFrame*             m_pendingFrame{nullptr};
     bool                 m_hasPendingFrame{false};
+    /// Set while startDecodeAhead()'s thread uses the demuxer, the decoder,
+    /// the packets and m_pendingFrame.
+    std::future<bool>    m_ahead;
     // A packet the precise seek read but could not send (decoder output
     // full when the target turned up); decodeNext() sends it first.
     AVPacket*            m_heldPacket{nullptr};
@@ -349,6 +370,7 @@ private:
     // fresh demuxer that emits the lone packet again.
     std::filesystem::path m_path;
     bool                 m_forceSoftware{false};
+    std::shared_ptr<PictureMemory> m_pictureMemory;  // outlives m_codecCtx
     mutable std::mutex   m_mutex;
 };
 

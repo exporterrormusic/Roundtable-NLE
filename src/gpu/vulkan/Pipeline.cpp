@@ -11,8 +11,73 @@
 #include <spdlog/spdlog.h>
 
 #include <fstream>
+#include <system_error>
 
 namespace rt {
+
+// ── Shader files ────────────────────────────────────────────────────────────
+
+namespace fs = std::filesystem;
+
+fs::path findShader(std::string_view name)
+{
+    std::error_code ec;
+    const fs::path here = fs::current_path(ec);
+    const fs::path tree =   // <tree>/src/gpu/vulkan/Pipeline.cpp
+        fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+    const fs::path folders[] = {
+        tree / "build" / "shaders",
+        here / "shaders",
+        here / "build" / "shaders",
+        here.parent_path() / "shaders",
+        here.parent_path() / "build" / "shaders",
+    };
+    for (const fs::path& folder : folders) {
+        fs::path file = folder / name;
+        if (fs::exists(file, ec)) return file;
+    }
+    return {};
+}
+
+static VkShaderModule createShaderModule(VkDevice device, const fs::path& spirvPath)
+{
+    std::ifstream file(spirvPath, std::ios::binary | std::ios::ate);
+    if (!file.is_open())
+    {
+        spdlog::error("Failed to open shader file: {}", pathToUtf8(spirvPath));
+        return VK_NULL_HANDLE;
+    }
+
+    size_t fileSize = static_cast<size_t>(file.tellg());
+    std::vector<uint32_t> code(fileSize / sizeof(uint32_t));
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(fileSize));
+
+    VkShaderModuleCreateInfo createInfo{};
+    createInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    createInfo.codeSize = fileSize;
+    createInfo.pCode    = code.data();
+
+    VkShaderModule shaderModule = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS)
+    {
+        spdlog::error("Failed to create shader module from {}", pathToUtf8(spirvPath));
+        return VK_NULL_HANDLE;
+    }
+    spdlog::debug("Loaded shader: {}", pathToUtf8(spirvPath.filename()));
+    return shaderModule;
+}
+
+VkShaderModule loadShaderModule(VkDevice device, std::string_view name)
+{
+    const fs::path path = findShader(name);
+    if (path.empty())
+    {
+        spdlog::error("Shader not found: {}", name);
+        return VK_NULL_HANDLE;
+    }
+    return createShaderModule(device, path);
+}
 
 // ── Destructor ──────────────────────────────────────────────────────────────
 
@@ -99,33 +164,8 @@ void PipelineManager::destroy()
 
 VkShaderModule PipelineManager::loadShader(const std::filesystem::path& spirvPath)
 {
-    std::ifstream file(spirvPath, std::ios::binary | std::ios::ate);
-    if (!file.is_open())
-    {
-        spdlog::error("Failed to open shader file: {}", pathToUtf8(spirvPath));
-        return VK_NULL_HANDLE;
-    }
-
-    size_t fileSize = static_cast<size_t>(file.tellg());
-    std::vector<uint32_t> code(fileSize / sizeof(uint32_t));
-    file.seekg(0);
-    file.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(fileSize));
-
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = fileSize;
-    createInfo.pCode    = code.data();
-
-    VkShaderModule shaderModule;
-    VkResult result = vkCreateShaderModule(m_device, &createInfo, nullptr, &shaderModule);
-    if (result != VK_SUCCESS)
-    {
-        spdlog::error("Failed to create shader module from {}", pathToUtf8(spirvPath));
-        return VK_NULL_HANDLE;
-    }
-
-    m_shaders.push_back(shaderModule);
-    spdlog::debug("Loaded shader: {}", pathToUtf8(spirvPath.filename()));
+    const VkShaderModule shaderModule = createShaderModule(m_device, spirvPath);
+    if (shaderModule != VK_NULL_HANDLE) m_shaders.push_back(shaderModule);
     return shaderModule;
 }
 
@@ -309,26 +349,6 @@ VkPipeline PipelineManager::createComputePipeline(const ComputePipelineConfig& c
 
     m_pipelines.push_back(pipeline);
     return pipeline;
-}
-
-// ── savePipelineCache ───────────────────────────────────────────────────────
-
-bool PipelineManager::savePipelineCache(const std::filesystem::path& path)
-{
-    if (m_pipelineCache == VK_NULL_HANDLE) return false;
-
-    size_t dataSize = 0;
-    vkGetPipelineCacheData(m_device, m_pipelineCache, &dataSize, nullptr);
-
-    std::vector<char> data(dataSize);
-    vkGetPipelineCacheData(m_device, m_pipelineCache, &dataSize, data.data());
-
-    std::ofstream file(path, std::ios::binary);
-    if (!file.is_open()) return false;
-
-    file.write(data.data(), static_cast<std::streamsize>(dataSize));
-    spdlog::info("Pipeline cache saved ({} bytes)", dataSize);
-    return true;
 }
 
 } // namespace rt

@@ -1,3 +1,4 @@
+#include "panels/audio/VideoFrameGrabber.h"
 /*
  * AudioSyncState.cpp - UI state, panels, character tabs, filtering, and helpers for AudioSync.
  * Split from AudioSync.cpp for maintainability.
@@ -34,28 +35,6 @@
 
 namespace rt {
 
-void AudioSync::onClipSelectionChanged()
-{
-    // In the new card layout, clip selection happens via card interactions.
-    // The hidden m_clipList may still be updated for compat, but we read
-    // from m_selectedClipIdx which is set by card button clicks.
-    if (m_selectedClipIdx < 0 ||
-        static_cast<size_t>(m_selectedClipIdx) >= session().clips.size()) return;
-
-    const auto& clip = session().clips[static_cast<size_t>(m_selectedClipIdx)];
-
-    // Highlight matching script line in the left list
-    if (clip.scriptLineNumber > 0 && m_leftScriptList) {
-        for (int i = 0; i < m_leftScriptList->count(); ++i) {
-            auto* item = m_leftScriptList->item(i);
-            if (item->data(Qt::UserRole).toInt() == clip.scriptLineNumber) {
-                m_leftScriptList->setCurrentRow(i);
-                break;
-            }
-        }
-    }
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 //  Internal helpers
 // ═══════════════════════════════════════════════════════════════════════════
@@ -86,7 +65,21 @@ void AudioSync::updateWorkflowState()
     if (m_syncActionBtn)       m_syncActionBtn->setEnabled(session().transcriptionDone && session().scriptLoaded);
     if (m_confirmAllActionBtn) m_confirmAllActionBtn->setEnabled(session().syncDone);
     if (m_clearActionBtn)      m_clearActionBtn->setEnabled(canExport);
-    if (m_exportActionBtn)     m_exportActionBtn->setEnabled(canExport);
+    const bool videoScript = isShotScript() && (
+        std::any_of(session().audioPaths.begin(), session().audioPaths.end(), VideoFrameGrabber::isVideoFile) ||
+        std::any_of(session().clips.begin(), session().clips.end(),
+                    [](const SyncClip& clip) { return VideoFrameGrabber::isVideoFile(clip.sourceFile); }));
+    if (m_exportActionBtn) m_exportActionBtn->setEnabled(videoScript ? hasConfirmedMatch : canExport);
+    if (m_reExportActionBtn) {
+        // It updates sound clips in place; whole shots have none to update.
+        const bool shots = videoScript || usesShowAssembly();
+        m_reExportActionBtn->setEnabled(!shots);
+        m_reExportActionBtn->setVisible(!shots);
+        m_reExportActionBtn->setToolTip(shots
+            ? tr("Cannot update whole shots yet. Use Sync to Timeline with a new sequence.")
+            : m_reExportActionBtn->property("ownToolTip").toString());
+    }
+    refreshShow();
 
     // Update the status label in the action bar
     int confirmed = 0, total = 0;
@@ -166,17 +159,14 @@ void AudioSync::showAudioSidePanel(int mode)
 {
     if (!m_audioSidePanel || !m_audioSidePanelStack) return;
 
-    if (mode < 3) {
+    if (mode < 4) {
         if (mode == 2) refreshTranscribeFileList();
         return;
     }
 
     m_audioSidePanelMode = mode;
-    m_audioSidePanelStack->setCurrentIndex(mode);
-
-    // Refresh the transcribe file list when opening the Transcribe panel
-    if (mode == 2)
-        refreshTranscribeFileList();
+    // Keep the public Settings and Voice mode numbers after retiring the Match page.
+    m_audioSidePanelStack->setCurrentIndex(mode - 1);
     if (mode == 5)
         emit voiceContextChanged();
 
@@ -184,7 +174,6 @@ void AudioSync::showAudioSidePanel(int mode)
     if (m_scriptRailBtn)    m_scriptRailBtn->setChecked(mode == 0);
     if (m_importRailBtn)    m_importRailBtn->setChecked(mode == 1);
     if (m_transcribeRailBtn) m_transcribeRailBtn->setChecked(mode == 2);
-    if (m_matchRailBtn)     m_matchRailBtn->setChecked(mode == 3);
     if (m_audioSettingsRailBtn) m_audioSettingsRailBtn->setChecked(mode == 4);
     if (m_voiceRailBtn)     m_voiceRailBtn->setChecked(mode == 5);
 
@@ -202,7 +191,6 @@ void AudioSync::hideAudioSidePanel()
     if (m_scriptRailBtn)      m_scriptRailBtn->setChecked(false);
     if (m_importRailBtn)      m_importRailBtn->setChecked(false);
     if (m_transcribeRailBtn)  m_transcribeRailBtn->setChecked(false);
-    if (m_matchRailBtn)       m_matchRailBtn->setChecked(false);
     if (m_audioSettingsRailBtn) m_audioSettingsRailBtn->setChecked(false);
     if (m_voiceRailBtn)       m_voiceRailBtn->setChecked(false);
 
@@ -244,9 +232,17 @@ void AudioSync::updateSmartBar()
     if (!session().scriptLoaded) {
         m_smartBarLabel->setText("Load a script to begin");
         m_smartBarIcon->setStyleSheet(QString("QLabel { color: %1; font-size: %2px; border: none; }").arg(Theme::hex(Theme::colors().textDisabled)).arg(Theme::typography().sizeSmall));
+    } else if (isShotScript() && confirmed == total && total > 0 && usesShowAssembly()) {
+        m_smartBarLabel->setText(tr("All %1 lines confirmed · Check framing, then Sync to Timeline").arg(total));
+        m_smartBarIcon->setStyleSheet(QString("color:%1").arg(Theme::hex(Theme::colors().success)));
     } else if (!session().audioImported) {
-        m_smartBarLabel->setText(QString("Script: %1 lines \u2014 Import audio next").arg(total));
+        m_smartBarLabel->setText(isShotScript() ? tr("%1 lines · Import a recording").arg(total)
+                                                : QString("Script: %1 lines \u2014 Import audio next").arg(total));
         m_smartBarIcon->setStyleSheet(QString("QLabel { color: %1; font-size: %2px; border: none; }").arg(Theme::hex(Theme::colors().accent)).arg(Theme::typography().sizeSmall));
+    } else if (isShotScript() && !session().transcriptionDone &&
+               std::any_of(session().audioPaths.begin(),session().audioPaths.end(),VideoFrameGrabber::isVideoFile)) {
+        m_smartBarLabel->setText(tr("Select a video in Recordings and click Frame to set WIDE and CLOSE-UP."));
+        m_smartBarIcon->setStyleSheet(QString("color:%1").arg(Theme::hex(Theme::colors().accent)));
     } else if (!session().transcriptionDone) {
         m_smartBarLabel->setText(QString("Script: %1 lines | %2 audio file(s) \u2014 Ready to transcribe")
             .arg(total).arg(session().audioPaths.size()));
@@ -270,7 +266,6 @@ void AudioSync::populateCharacterTabs()
 {
     if (!session().script) return;
 
-    // Populate the MATCH side panel character filter list
     if (m_charFilterList) {
         QString currentText;
         if (m_charFilterList->currentItem())
@@ -281,14 +276,14 @@ void AudioSync::populateCharacterTabs()
         m_charFilterList->clear();
         m_charFilterList->addItem("ALL");
         for (const auto& character : session().script->characters) {
-            m_charFilterList->addItem(QString::fromStdString(character));
+            auto* item = new QListWidgetItem(QString::fromStdString(character), m_charFilterList);
+            item->setToolTip(item->text());
         }
 
         // ── UNMATCHED separator + item ──────────────────────────────
-        // Large spacer item (non-selectable) for visual separation
         auto* sepItem = new QListWidgetItem(m_charFilterList);
         sepItem->setFlags(Qt::NoItemFlags);
-        sepItem->setSizeHint(QSize(0, 28));
+        sepItem->setSizeHint(QSize(0, 10));
         auto* sepWidget = new QFrame;
         sepWidget->setFixedHeight(2);
         sepWidget->setStyleSheet(
@@ -346,6 +341,8 @@ void AudioSync::updateCardMatchStyle(size_t clipIdx)
     if (clipIdx >= session().clips.size()) return;
     const auto& _tc = Theme::colors();
     const int matchState = session().clips[clipIdx].matchState;
+    if (isShotScript() && VideoFrameGrabber::isVideoFile(session().clips[clipIdx].sourceFile))
+        scheduleShowRefresh();
     const auto _radM = QString::number(Theme::metrics().radiusMd);
 
     // Resolve colors from matchState
@@ -446,6 +443,7 @@ void AudioSync::updateCardMatchStyle(size_t clipIdx)
 void AudioSync::scrollToCard(int scriptLineNumber)
 {
     m_cardBuild.pendingScrollLine = -1;
+    m_selectedClipIdx = -1;
     if (!m_rightScrollArea || m_cardWidgets.empty()) return;
 
     // Remove highlight from previously highlighted card
@@ -466,20 +464,26 @@ void AudioSync::scrollToCard(int scriptLineNumber)
                 break;
             }
             if (rawWidget) {
+                // Resolve playback and trim shortcuts here, including deferred jumps.
+                if (i < m_cardClipIndices.size())
+                    m_selectedClipIdx = m_cardClipIndices[i];
                 // Apply highlight: accent outline that preserves match-state colors
                 setHighlightedCard(rawWidget);
 
                 // Defer centering until layout is fully processed
                 QPointer<QWidget> safeWidget(widget);
                 QTimer::singleShot(0, this, [this, safeWidget]() {
-                    if (!safeWidget || !m_rightScrollArea) return;
+                    if (!safeWidget || safeWidget != m_highlightedCard || !m_rightScrollArea) return;
                     auto* vp = m_rightScrollArea->viewport();
                     auto* sb = m_rightScrollArea->verticalScrollBar();
                     if (vp && sb) {
-                        QPoint cardPos = safeWidget->mapTo(m_rightScrollContent, QPoint(0, 0));
-                        int cardCenter = cardPos.y() + safeWidget->height() / 2;
-                        int viewportH = vp->height();
-                        int targetScroll = cardCenter - viewportH / 2;
+                        QWidget* target = safeWidget;
+                        if (target->height() > vp->height()) {
+                            if (auto* waveform = target->findChild<MiniWaveformWidget*>())
+                                target = waveform;
+                        }
+                        const int center = target->mapTo(m_rightScrollContent, target->rect().center()).y();
+                        int targetScroll = center - vp->height() / 2;
                         targetScroll = std::clamp(targetScroll, sb->minimum(), sb->maximum());
                         // Keep the selected row while centering its matching card.
                         setProperty("centeringCard", true);

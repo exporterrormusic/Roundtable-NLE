@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Planar 8-16 bit YUV(A) -> half-float RGBA, for exports that keep more than 8
+// bits: the reader is the CPU packer (Rgba16fPack), so R comes first. See
+// yuv_to_rgb.glsl.
+
+#include "yuv_to_rgb.glsl"
+
+layout(binding = OUTPUT_BINDING, rgba16f) uniform writeonly image2D outputImage;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (!insideOutput(pixel)) return;
+    imageStore(outputImage, pixel, rgbaAt(pixel));
+}

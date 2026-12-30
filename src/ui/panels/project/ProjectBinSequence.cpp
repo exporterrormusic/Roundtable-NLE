@@ -163,6 +163,12 @@ bool editingTimeline(CommandStack* stack)
 
 } // namespace
 
+bool ProjectBin::addSyncedSequence(std::unique_ptr<Timeline> sequence)
+{
+    return m_project && sequence &&
+           changeSequence(m_project->sequenceCount(), std::move(sequence), "Sync to Timeline", true);
+}
+
 bool ProjectBin::changeSequence(size_t index, std::unique_ptr<Timeline> incoming,
                                 const std::string& description, bool open)
 {

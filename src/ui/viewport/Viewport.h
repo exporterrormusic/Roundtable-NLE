@@ -53,9 +53,6 @@ public:
 
     // ── Frame display ───────────────────────────────────────────────────
 
-    /// Display a frame from the frame cache (BGRA pixel data).
-    void displayFrame(const CachedFrame& frame);
-
     /// Display a cached frame with zero-copy (wraps pixel data directly).
     /// The shared_ptr keeps the pixel data alive until the next frame.
     void displayFrame(std::shared_ptr<CachedFrame> frame);

@@ -9,6 +9,7 @@
  */
 #include "QtHelpers.h"
 #include "ExportPanel.h"
+#include "ExportFileName.h"
 #include "ExportMiniTimeline.h"
 #include "Theme.h"
 #include "PathUtils.h"
@@ -108,8 +109,7 @@ void ExportPanel::setupUI()
         const QString dir = QFileDialog::getExistingDirectory(
             this, tr("Choose Output Folder"), start);
         if (dir.isEmpty()) return;
-        QString name = m_fileNameEdit->text().trimmed();
-        if (name.isEmpty()) name = QStringLiteral("export");
+        const QString name = exportFileName(m_fileNameEdit->text());
         m_outputPath->setText(dir + QStringLiteral("/") + name);
         syncPartsFromOutputPath();
         updateFileEstimate();
@@ -396,28 +396,7 @@ void ExportPanel::setupUI()
     m_miniTimeline = new ExportMiniTimeline(previewWidget);
     connect(m_miniTimeline, &ExportMiniTimeline::scrubbed, this, [this](int64_t tick) {
         // Stop playback if scrubbing manually
-        if (m_playing) {
-            m_playing = false;
-            m_playbackTimer->stop();
-            m_playPauseBtn->setText(QStringLiteral("▶")); // ▶
-            if (m_playbackController) {
-                m_playbackController->pause();
-                // Restore the shared transport's rate and the main
-                // timeline's saved playhead so scrubbing in the export
-                // preview doesn't change the main timeline.
-                if (m_savedMainFrameRate > 0.0) {
-                    m_playbackController->setFrameRate(m_savedMainFrameRate);
-                    m_savedMainFrameRate = 0.0;
-                }
-                if (m_savedMainPlayhead >= 0) {
-                    m_playbackController->seekTo(m_savedMainPlayhead);
-                    m_savedMainPlayhead = -1;
-                }
-            }
-            // Play suspended the Program Monitor's pipeline; resume it
-            // (the Play/Pause stop path does the same).
-            emit previewPlaybackToggled(false);
-        }
+        if (m_playing) stopPlayback();
 
         // Do NOT seek the shared PlaybackController here — the export
         // preview has its own independent playhead.  Audio scrub still

@@ -5,6 +5,7 @@
  * in-place re-export), plus the default-shot layers of each visual group.
  */
 #include "panels/audio/AudioSync.h"
+#include "panels/audio/RoundtableTalk.h"
 #include "audiosync/ExportPlan.h"
 #include "PathUtils.h"
 #include "ai/ScriptMatcher.h"
@@ -37,7 +38,7 @@ namespace rt {
 // Creates AudioClips AND visual clips (SpineClip/VideoClip) from default shots
 // for each character, matching the old Python behavior.
 
-int AudioSync::exportToTimeline(Timeline* timeline)
+int AudioSync::exportToTimeline(Timeline* timeline, const talk::Options* layout)
 {
     if (!timeline) return 0;
     m_lastExportError.clear();
@@ -51,7 +52,7 @@ int AudioSync::exportToTimeline(Timeline* timeline)
         auto before = timeline->cloneForSnapshot();
         auto staged = timeline->cloneForSnapshot();
         m_exportTransactionActive = true;
-        const int result = exportToTimeline(staged.get());
+        const int result = exportToTimeline(staged.get(), layout);
         m_exportTransactionActive = false;
         if (result <= 0) return result;
 
@@ -111,7 +112,27 @@ int AudioSync::exportToTimeline(Timeline* timeline)
     spdlog::info("AudioSync::exportToTimeline — exporting {} confirmed clips",
                  confirmed.size());
 
-    const audiosync::ExportPlan plan = audiosync::planExport(session().script.get(), confirmed);
+    auto plan = audiosync::planExport(session().script.get(), confirmed);
+    talk::Layout episode;
+    std::unordered_set<const Track*> productionTracks;
+    for (size_t i = 0; i < timeline->trackCount(); ++i) {
+        auto* track = timeline->track(i);
+        if (talk::productionTrack(*track)) productionTracks.insert(track);
+    }
+    if (selected.empty() && !timing.isValid()) {
+        if (talk::eligible(m_currentShow, session().script.get())) {
+            m_lastExportError = episode.prepare(*timeline, *session().script, plan, layout);
+            if (!m_lastExportError.isEmpty()) return 0;
+            if (episode.chimeLine >= 0 && m_shotPresetManager
+                && !m_shotPresetManager->hasPreset("ROUNDTABLE TALK", "Chime (Intro)")) {
+                m_lastExportError = tr("The Chime (Intro) shot is missing from ROUNDTABLE TALK.");
+                return 0;
+            }
+        } else if (!productionTracks.empty()) {
+            m_lastExportError = tr("This is a ROUNDTABLE TALK episode. Select that show and a script with section headings, or sync into a new sequence.");
+            return 0;
+        }
+    }
 
     // ── Default-shot layers of a visual group ───────────────────────────
 
@@ -139,7 +160,9 @@ int AudioSync::exportToTimeline(Timeline* timeline)
         if (!m_shotPresetManager) return 0;
         if (group.character.empty() || group.totalDuration <= 0) return 0;
 
-        auto preset = m_shotPresetManager->resolveDefaultShot(group.character, m_currentShow);
+        auto preset = group.firstLine == episode.chimeLine
+            ? m_shotPresetManager->load("ROUNDTABLE TALK", "Chime (Intro)")
+            : m_shotPresetManager->resolveDefaultShot(group.character, m_currentShow);
         if (!preset) {
             spdlog::debug("  No default shot for '{}', skipping visual clips",
                           group.character);
@@ -177,7 +200,7 @@ int AudioSync::exportToTimeline(Timeline* timeline)
         for (size_t vi = 0; vi < timeline->trackCount(); ++vi) {
             Track* tk = timeline->track(vi);
             if (tk && tk->type() == TrackType::Video && !tk->isDivider()
-                && !tk->isCaptionTrack() && !tk->isLocked())
+                && !tk->isCaptionTrack() && !tk->isLocked() && !productionTracks.contains(tk))
                 videoIndices.push_back(vi);
         }
 
@@ -187,7 +210,8 @@ int AudioSync::exportToTimeline(Timeline* timeline)
             for (size_t i=0; i<timeline->trackCount(); ++i) {
                 const auto *candidate = timeline->track(i);
                 if (candidate->type()==TrackType::Video && !candidate->isDivider()
-                    && !candidate->isCaptionTrack() && !candidate->isLocked()) videoIndices.push_back(i);
+                    && !candidate->isCaptionTrack() && !candidate->isLocked()
+                    && !productionTracks.contains(candidate)) videoIndices.push_back(i);
             }
             if(!t) return 0;
         }
@@ -420,7 +444,10 @@ int AudioSync::exportToTimeline(Timeline* timeline)
 
     int placed=audiosync::applyExport(*timeline, plan, incremental, m_shotPresetManager != nullptr,
                                   placeGroupVisuals);
-    if(placed>0) studio2::markDialogue(*timeline,session().script.get(),plan);
+    if (placed > 0) {
+        episode.apply(*timeline);
+        studio2::markDialogue(*timeline,session().script.get(),plan);
+    }
     return placed;
 }
 

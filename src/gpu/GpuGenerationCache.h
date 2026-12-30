@@ -23,8 +23,6 @@ struct GpuGenerationWorkingSetStats
     GpuGenerationCacheStats effectProcessors;
     GpuGenerationCacheStats spineRenderers;
     GpuGenerationCacheStats transitionRenderers;
-    GpuGenerationCacheStats nv12Converters;
-
 };
 
 /// Resolution-keyed LRU for mutable GPU helper generations.

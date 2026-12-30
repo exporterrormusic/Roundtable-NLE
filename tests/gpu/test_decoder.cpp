@@ -21,6 +21,7 @@
 #include <playback/FrameFallbackPolicy.h>
 #include <decode/KeyframeIndex.h>
 #include <playback/MediaPoolPrefetchInternal.h>
+#include <playback/RequestTrail.h>
 
 #ifdef ROUNDTABLE_HAS_FFMPEG
 #include <decode/VideoDecoder.h>
@@ -621,6 +622,41 @@ TEST(MediaPoolPrefetch, RebuildPrunesOtherFilesOnlyBehindTheirOwnPlayhead)
         other, kRebuilding, /*taskFilePlayhead=*/0));
 }
 
+TEST(MediaPoolPrefetch, AllIntraFilesSeekInsteadOfDecodingWhatLiesBetween)
+{
+    // One scrub step on 4K ProRes 422 decoded up to 150 pictures: 5 seconds.
+    using prefetch_detail::seekForForwardJump;
+    VideoStreamInfo proRes;
+    proRes.allIntra = true;
+    EXPECT_FALSE(seekForForwardJump(proRes, 100, 101, /*frameThreaded=*/false, false));
+    for (const int64_t target : {102, 110, 249, 5000})
+        EXPECT_TRUE(seekForForwardJump(proRes, 100, target, false, false)) << target;
+    // Frame threads have the next few pictures under way: a sped-up clip
+    // takes them as they come instead of restarting for every picture.
+    EXPECT_FALSE(seekForForwardJump(proRes, 100, 102, /*frameThreaded=*/true, false));
+    EXPECT_FALSE(seekForForwardJump(proRes, 100, 108, true, false));
+    EXPECT_TRUE(seekForForwardJump(proRes, 100, 109, true, false));
+
+    // Long GOP without a keyframe list decodes on, up to the limit; with one
+    // it seeks across a keyframe, unless that means reopening the decoder.
+    VideoStreamInfo longGop;
+    EXPECT_FALSE(seekForForwardJump(longGop, 100, 250, false, false));
+    EXPECT_TRUE(seekForForwardJump(longGop, 100, 251, false, false));
+    longGop.containerFormat = "mxf";
+    longGop.codecName = "h264";
+    EXPECT_FALSE(seekForForwardJump(longGop, 100, 132, false, false));
+    EXPECT_TRUE(seekForForwardJump(longGop, 100, 167, false, false));
+    EXPECT_FALSE(seekForForwardJump(longGop, 100, 167, true, true));
+    longGop.isVFR = true;
+    EXPECT_FALSE(seekForForwardJump(longGop, 100, 167, false, false));
+    longGop.isVFR = false;
+    longGop.keyframes = std::make_shared<const KeyframeIndex>(
+        KeyframeIndex::fromFrames({0, 60, 120, 180}));
+    EXPECT_FALSE(seekForForwardJump(longGop, 100, 118, false, false));
+    EXPECT_TRUE(seekForForwardJump(longGop, 100, 121, false, false));
+    EXPECT_FALSE(seekForForwardJump(longGop, 100, 121, false, /*reopensToSeek=*/true));
+}
+
 TEST(MediaPoolPrefetch, OnlySingleFrameStepsCountAsSlowHardwareFrames)
 {
     using prefetch_detail::isSlowHardwareStep;
@@ -674,6 +710,104 @@ TEST(MediaPoolPrefetch, QueueOrderMeasuresEachFileFromItsOwnPlayhead)
     // A file never requested sorts after everything, without overflow.
     EXPECT_EQ(prefetch_detail::frameDistanceFromPlayhead(0, INT64_MIN + 4),
               INT64_MAX);
+}
+
+// ── Frames playback is past (RequestTrail.h) ───────────────────────────────
+
+namespace {
+
+/// Requests at 60 frames per second, with times counted in frames.
+struct Playback
+{
+    static constexpr double kRate = 60.0;
+
+    static RequestTrail::Clock::duration span(double frames)
+    {
+        return std::chrono::duration_cast<RequestTrail::Clock::duration>(
+            std::chrono::duration<double>(frames / kRate));
+    }
+    RequestTrail::Clock::time_point at(double time) const { return start + span(time); }
+
+    void ask(int64_t frame, double time) { trail.note(frame, at(time)); }
+    bool hasPassed(int64_t frame, double now) const
+    {
+        return trail.hasPassed(frame, at(now), kRate);
+    }
+    bool willHavePassed(int64_t frame, double now, double lead) const
+    {
+        return trail.willHavePassed(frame, at(now), span(lead), kRate);
+    }
+
+    RequestTrail trail;
+    RequestTrail::Clock::time_point start{std::chrono::hours(1)};
+};
+
+} // namespace
+
+TEST(RequestTrail, PlaybackIsPastTheFramesItCameBy)
+{
+    Playback playback;
+    for (int i = 0; i < 5; ++i) playback.ask(100 + i, i);
+    EXPECT_TRUE(playback.hasPassed(103, 4.5));
+    EXPECT_FALSE(playback.hasPassed(104, 4.5));   // the one it is at
+    EXPECT_FALSE(playback.hasPassed(105, 4.5));
+    // Behind it, but it never came by: being warmed up for a cut back to it.
+    EXPECT_FALSE(playback.hasPassed(80, 4.5));
+    // Too long ago to say.
+    EXPECT_FALSE(playback.hasPassed(103, 30.0));
+}
+
+TEST(RequestTrail, SkipsAheadByTheTimeADecodeTakes)
+{
+    Playback playback;
+    for (int i = 0; i < 5; ++i) playback.ask(100 + i, i);
+    // Half a frame after it asked for 104, with decodes taking 2.2 frames:
+    // done when playback has just moved from 106 on to 107.
+    EXPECT_TRUE(playback.willHavePassed(105, 4.5, 2.2));
+    EXPECT_TRUE(playback.willHavePassed(106, 4.5, 2.2));
+    EXPECT_FALSE(playback.willHavePassed(107, 4.5, 2.2));
+    // A fast decoder skips nothing.
+    EXPECT_FALSE(playback.willHavePassed(105, 4.5, 0.3));
+}
+
+TEST(RequestTrail, OnlySteadyForwardPlaybackCounts)
+{
+    Playback paused;                       // played, then stopped at 104
+    for (int i = 0; i < 5; ++i) paused.ask(100 + i, i);
+    for (int i = 5; i < 10; ++i) paused.ask(104, i);
+    EXPECT_FALSE(paused.hasPassed(104, 9.0));
+    EXPECT_FALSE(paused.willHavePassed(105, 9.0, 0.9));
+
+    Playback started;
+    started.ask(100, 0);
+    EXPECT_FALSE(started.willHavePassed(100, 5.0, 5.0));
+
+    Playback reversed;
+    for (int i = 0; i < 5; ++i) reversed.ask(104 - i, i);
+    EXPECT_FALSE(reversed.hasPassed(102, 4.0));
+    EXPECT_FALSE(reversed.willHavePassed(99, 4.0, 3.0));
+
+    EXPECT_FALSE(Playback{}.willHavePassed(0, 0.0, 10.0));
+}
+
+TEST(RequestTrail, WaitsForTheClipThatIsFurtherBehind)
+{
+    Playback playback;                     // two clips of one file on screen
+    for (int i = 0; i < 5; ++i) {
+        playback.ask(100 + i, i);
+        playback.ask(110 + i, i);
+    }
+    EXPECT_TRUE(playback.hasPassed(102, 4.0));
+    EXPECT_FALSE(playback.hasPassed(112, 4.0));
+    EXPECT_FALSE(playback.willHavePassed(115, 4.0, 2.0));
+}
+
+TEST(RequestTrail, ACutInsideTheFileIsNotSpeed)
+{
+    Playback playback;
+    for (int i = 0; i < 3; ++i) playback.ask(100 + i, i);
+    for (int i = 3; i < 5; ++i) playback.ask(137 + i, i);   // 140, 141
+    EXPECT_FALSE(playback.willHavePassed(145, 4.0, 2.0));
 }
 
 // ── Decode-ahead plan for sped-up clips (DecodeAheadPlan.h) ────────────────

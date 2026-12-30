@@ -129,6 +129,35 @@ TEST_F(LibraryImport, BackgroundCacheUsesSourceRevisionAndKeepsSortedOrder)
     verify(Qt::blue);
 }
 
+TEST_F(LibraryImport, BackgroundPanelLoadsAsideAndMayCloseMeanwhile)
+{
+    ASSERT_TRUE(QDir().mkpath("assets/NikkeBKG"));
+    constexpr int kPictures = 24;
+    QImage picture(1200, 900, QImage::Format_RGB32);
+    for (int i = 0; i < kPictures; ++i) {
+        picture.fill(QColor::fromHsv(i * 15, 255, 255));
+        ASSERT_TRUE(picture.save(QString("assets/NikkeBKG/%1.png").arg(i, 2, 10, QChar('0'))));
+    }
+    for (int i = 0; i < 5; ++i) {
+        rt::BackgroundDownloadPanel panel;
+        panel.show();
+        EXPECT_EQ(panel.backgroundGrid()->count(), kPictures);   // listed at once
+        QTest::qWait(3 * i);
+    }
+    rt::BackgroundDownloadPanel panel;
+    int announced = 0;
+    QObject::connect(&panel, &rt::BackgroundDownloadPanel::backgroundsDownloaded, [&] { ++announced; });
+    panel.show();
+    auto* grid = panel.backgroundGrid();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return announced > 0; }, 20000));
+    for (int i = 0; i < kPictures; ++i) {
+        const QImage icon = grid->item(i)->icon().pixmap(32, 32).toImage();
+        ASSERT_FALSE(icon.isNull()) << i;
+        const QColor shown = icon.pixelColor(icon.width() / 2, icon.height() / 2);
+        EXPECT_NEAR(shown.hue(), i * 15, 2) << i;
+    }
+}
+
 TEST_F(LibraryImport, SameImageAliasesAreNoOpsEvenWhenReplaceWasRequested)
 {
     const auto path = QStringLiteral("library/背景 α.png");

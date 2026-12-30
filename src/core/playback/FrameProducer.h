@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "playback/AdaptiveQuality.h"
 #include "playback/EngineContracts.h"
 #include "playback/PlaybackTelemetry.h"
 
@@ -159,15 +160,11 @@ public:
 
     // ── Adaptive playback resolution (UPGRADE_PLAN item 1) ────────────
     //
-    // When enabled, the producer measures rolling composite latency
-    // against the project frame budget and shifts m_resDivisor between
-    // Full (1), Half (2) and Quarter (4) automatically:
-    //   - average latency > 1.4 × budget over the last kLatencyWindow
-    //     frames → drop tier (Full→Half→Quarter)
-    //   - average latency < 0.6 × budget for kPromoteStreak frames in a
-    //     row → raise tier (Quarter→Half→Full)
-    //   - composite > 2 × budget → skip the next composite call and
-    //     re-publish the last good frame (frame-drop policy)
+    // When enabled, AdaptiveQuality shifts m_resDivisor between Full (1),
+    // Half (2) and Quarter (4), going by how long the composites take and
+    // whether their source pictures arrive in time. A composite over twice
+    // the frame budget also makes the producer skip the next one and
+    // re-publish the last good frame (frame-drop policy).
     //
     // The adaptive callback is invoked on the producer thread whenever
     // the divisor changes, so the UI layer can route the new tier to
@@ -264,33 +261,17 @@ private:
     int                   m_consecutiveReplacements{0};
     static constexpr int  kBackpressureLagFrames = 2;
 
-    // ── Adaptive playback resolution state (producer-thread only) ─────
-    //
-    // The window holds the last kLatencyWindow composite-latency samples
-    // (in ms).  Tier decisions only fire once the window is full so the
-    // controller doesn't act on cold-start outliers.  m_promoteStreak
-    // counts consecutive sub-budget frames seen since the last drop or
-    // promote — kPromoteStreak frames in a row at < 0.6 × budget bump
-    // the tier up.  m_changeCooldown is set after every divisor change
-    // to suppress flapping until the rolling window refills with the
-    // post-change latency.
-    static constexpr size_t kLatencyWindow  = 8;
-    static constexpr int    kPromoteStreak  = 30;
-    static constexpr int    kChangeCooldown = 8;
-    std::atomic<bool>   m_adaptiveEnabled{false};
+    // ── Adaptive playback resolution ──────────────────────────────────
+    std::atomic<bool>    m_adaptiveEnabled{false};
+    /// Set where Auto is switched on or off; the producer thread, which owns
+    /// the two fields below, then starts them afresh.
+    std::atomic<bool>    m_adaptiveRestart{false};
+    AdaptiveQuality      m_adaptiveQuality;
+    bool                 m_dropNextComposite{false};
     AdaptiveTierCallback m_adaptiveTierCB;
-    double              m_latencyWindow[kLatencyWindow]{};
-    size_t              m_latencyIdx{0};
-    size_t              m_latencyCount{0};
-    int                 m_promoteStreak{0};
-    int                 m_changeCooldown{0};
-    bool                m_dropNextComposite{false};
 
-    void recordCompositeMs(double ms);
-    [[nodiscard]] double averageLatencyMs() const noexcept;
+    void adaptQuality(double compositeMs, const RenderResult& result);
     [[nodiscard]] double currentFrameBudgetMs() const noexcept;
-    void maybeAdjustTier(double frameBudgetMs);
-    void applyAdaptiveDivisor(int newDivisor);
     void recordPlaybackTelemetry(const RenderResult& result);
 
     PlaybackTelemetryAccumulator m_playbackTelemetry;

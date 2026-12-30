@@ -53,12 +53,13 @@ protected:
     }
 
     /// A decoded-looking frame placed in the cache by hand.
-    std::shared_ptr<CachedFrame> seed(int64_t frame)
+    std::shared_ptr<CachedFrame> seed(int64_t frame,
+                                      ResolutionTier tier = ResolutionTier::Full)
     {
         auto f = std::make_shared<CachedFrame>();
         f->mediaId     = m_handle;
         f->frameNumber = frame;
-        f->tier        = ResolutionTier::Full;
+        f->tier        = tier;
         f->width       = kW;
         f->height      = kH;
         f->stride      = kW * 4;
@@ -161,6 +162,24 @@ TEST_F(FrameRequestTest, ExactOrStandInFlagsTheStandInThenDeliversTheFrame)
     EXPECT_TRUE(second.exact);
     EXPECT_EQ(second.frame->frameNumber, 62);
     EXPECT_NEAR(second.frame->timestamp * kFps, 62.0, 0.01);
+}
+
+TEST_F(FrameRequestTest, AScrubbedPictureOnlyStandsInForTheParkedOne)
+{
+    // Dragging shows a small picture. It is of the right frame, so once it
+    // counted as the parked picture and the monitor stayed blurry.
+    const auto small = seed(60, ResolutionTier::Quarter);
+    ASSERT_EQ(request(60, FramePolicy::Scrub, ResolutionTier::Quarter).frame, small);
+
+    const auto first = request(60, FramePolicy::ExactOrStandIn);
+    EXPECT_EQ(first.frame, small);
+    EXPECT_FALSE(first.exact);
+
+    ASSERT_TRUE(waitCached(60)) << "the full-size picture was never queued";
+    const auto second = request(60, FramePolicy::ExactOrStandIn);
+    ASSERT_TRUE(second.frame);
+    EXPECT_TRUE(second.exact);
+    EXPECT_EQ(second.frame->tier, ResolutionTier::Full);
 }
 
 TEST_F(FrameRequestTest, BestEffortReturnsANearbyFrameAsNotExact)

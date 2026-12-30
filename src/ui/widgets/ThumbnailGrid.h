@@ -34,6 +34,7 @@
 
 #include "decode/ThumbnailGenerator.h"
 
+#include <QImage>
 #include <QScrollArea>
 #include <QWidget>
 
@@ -47,6 +48,7 @@
 namespace rt {
 
 class ThumbnailGenerator;
+class VideoFrameGrabber;
 
 /// A single item in the thumbnail grid
 struct ThumbnailItem
@@ -186,7 +188,7 @@ public:
     /// Assign the shared ThumbnailGenerator used for async loading.
     void setThumbnailGenerator(ThumbnailGenerator* gen) noexcept;
 
-    /// Assign the MediaPool for hover-scrub frame decoding.
+    /// Assign the MediaPool, which knows the length of the videos.
     void setMediaPool(MediaPool* pool) noexcept { m_pool = pool; }
 
     /// Trigger thumbnail loading for all visible items that need one.
@@ -260,10 +262,13 @@ private:
     ThumbnailGenerator* m_generator{nullptr};
 
     // Hover-scrub
-    MediaPool*          m_pool{nullptr};
-    const ThumbnailItem* m_hoveredItem{nullptr};
-    float               m_hoverNorm{-1.0f};
-    std::shared_ptr<Thumbnail> m_hoverScrubThumb;
+    void setHovered(uint64_t itemId);
+    void requestHoverPicture(const ThumbnailItem& item, QSize size);
+    MediaPool* m_pool{nullptr};
+    uint64_t   m_hoveredId{0};       ///< itemId, 0: none
+    float      m_hoverNorm{-1.0f};   ///< position over its picture, < 0: beside it
+    QImage     m_hoverPicture;
+    std::unique_ptr<VideoFrameGrabber> m_hoverGrabber;   ///< made at the first hover
 };
 
 } // namespace rt

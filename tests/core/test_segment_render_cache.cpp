@@ -11,6 +11,7 @@
 #include "cache/SegmentRenderCache.h"
 #include "cache/FrameCache.h"   // CachedFrame, ResolutionTier
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -206,6 +207,34 @@ TEST(SegmentRenderCache, DiskMissOnDifferentConfigHash)
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+// What an older version of the hash left behind can never be asked for again.
+TEST(SegmentRenderCache, DiskFilesOfAnOlderVersionAreDeleted)
+{
+    const auto dir = makeTempDir("outdated");
+    {
+        SegmentRenderCache cache;
+        cache.enableDiskCache(dir, 64ull * 1024 * 1024);
+        cache.put(1000, ResolutionTier::Full, 0xABCD, makeFrameWH(4, 2, 0x7F));
+    }
+    const std::filesystem::path outdated[] = {dir / "seg_0_1000_000000000000abcd.rtsc",
+                                              dir / "seg4_0_1000_000000000000abcd.rtsc"};
+    const std::filesystem::path others[] = {dir / "seg_notes.txt", dir / "other.rtsc"};
+    for (const auto& file : outdated) std::ofstream(file) << "x";
+    for (const auto& file : others) std::ofstream(file) << "x";
+
+    SegmentRenderCache cache;
+    cache.enableDiskCache(dir, 64ull * 1024 * 1024);
+    EXPECT_NE(cache.get(1000, ResolutionTier::Full, 0xABCD), nullptr);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (const auto& file : outdated) {
+        while (std::filesystem::exists(file) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT_FALSE(std::filesystem::exists(file)) << file;
+    }
+    for (const auto& file : others)
+        EXPECT_TRUE(std::filesystem::exists(file)) << file;
 }
 
 TEST(SegmentRenderCache, NoDiskMeansNoPersistence)

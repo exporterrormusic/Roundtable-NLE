@@ -8,19 +8,14 @@
  */
 
 #include "diag/FrameSignature.h"
-#include "PathUtils.h"
 #include "GpuContext.h"
 #include "GpuScheduler.h"
+#include "vulkan/Pipeline.h"
 
 #include <vk_mem_alloc.h>
 #include <spdlog/spdlog.h>
 
 #include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <vector>
-
-namespace fs = std::filesystem;
 
 namespace rt {
 
@@ -30,38 +25,6 @@ struct SigPush {
     int32_t width;
     int32_t height;
 };
-
-fs::path findSignatureSpv() {
-    const fs::path candidates[] = {
-        fs::path(__FILE__).parent_path().parent_path().parent_path()
-            / "build" / "shaders" / "frame_signature.comp.spv",
-        fs::current_path() / "shaders" / "frame_signature.comp.spv",
-        fs::current_path() / "build" / "shaders" / "frame_signature.comp.spv",
-        fs::current_path().parent_path() / "shaders" / "frame_signature.comp.spv",
-        fs::current_path().parent_path() / "build" / "shaders" / "frame_signature.comp.spv",
-    };
-    for (const auto& p : candidates)
-        if (fs::exists(p)) return p;
-    return {};
-}
-
-VkShaderModule loadSpv(VkDevice dev, const fs::path& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return VK_NULL_HANDLE;
-    const auto size = static_cast<size_t>(f.tellg());
-    if (size == 0 || (size % 4) != 0) return VK_NULL_HANDLE;
-    std::vector<uint32_t> code(size / 4);
-    f.seekg(0);
-    f.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(size));
-
-    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    ci.codeSize = size;
-    ci.pCode    = code.data();
-    VkShaderModule mod = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(dev, &ci, nullptr, &mod) != VK_SUCCESS)
-        return VK_NULL_HANDLE;
-    return mod;
-}
 
 } // namespace
 
@@ -73,16 +36,8 @@ bool FrameSignature::init(GpuContext& ctx) {
     if (m_device == VK_NULL_HANDLE) return false;
 
     // ── Shader module ───────────────────────────────────────────────────
-    const fs::path spv = findSignatureSpv();
-    if (spv.empty()) {
-        spdlog::error("FrameSignature: frame_signature.comp.spv not found");
-        return false;
-    }
-    m_shader = loadSpv(m_device, spv);
-    if (m_shader == VK_NULL_HANDLE) {
-        spdlog::error("FrameSignature: failed to load {}", pathToUtf8(spv));
-        return false;
-    }
+    m_shader = loadShaderModule(m_device, "frame_signature.comp.spv");
+    if (m_shader == VK_NULL_HANDLE) return false;
 
     // ── Descriptor set layout: b0 sampled image, b1 storage buffer ──────
     VkDescriptorSetLayoutBinding bindings[2]{};

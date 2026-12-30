@@ -442,6 +442,71 @@ void SpinePreviewWidget::renderMultiLayer(QPainter& painter)
     };
 
     std::vector<CharRasterJob> charJobs;
+
+    // Draws the characters collected so far on top of what is there.
+    const auto flushCharJobs = [&] {
+        if (charJobs.empty()) return;
+        bool anyCrop = false;
+        bool anyBlur = false;
+        for (const auto& j : charJobs) {
+            if (j.hasCrop) anyCrop = true;
+            if (j.blur > 0.5f) anyBlur = true;
+        }
+
+        if (charJobs.size() == 1 && !anyCrop && !anyBlur) {
+            auto& job = charJobs[0];
+            rasteriseBatches(job.meshData, *job.textures, bufPixels, bufStride,
+                             ww, wh, job.offsetX, job.offsetY, job.charScale,
+                             job.flipX, job.flipY, job.opacity);
+        } else {
+            std::vector<QImage> layerBuffers(charJobs.size());
+            std::vector<std::future<void>> futures;
+            futures.reserve(charJobs.size());
+
+            for (size_t ji = 0; ji < charJobs.size(); ++ji) {
+                layerBuffers[ji] = QImage(ww, wh, QImage::Format_ARGB32_Premultiplied);
+                layerBuffers[ji].fill(Qt::transparent);
+                futures.push_back(std::async(std::launch::async,
+                    [&charJobs, &layerBuffers, ji, ww, wh]() {
+                        auto& job = charJobs[ji];
+                        auto* px = reinterpret_cast<uint32_t*>(layerBuffers[ji].bits());
+                        int stride = layerBuffers[ji].bytesPerLine() / 4;
+                        rasteriseBatches(job.meshData, *job.textures, px, stride,
+                                         ww, wh, job.offsetX, job.offsetY, job.charScale,
+                                         job.flipX, job.flipY, job.opacity);
+                    }));
+            }
+            for (auto& f : futures) f.get();
+
+            // Apply blur to individual layer buffers before compositing
+            for (size_t ji = 0; ji < charJobs.size(); ++ji) {
+                if (charJobs[ji].blur > 0.5f) {
+                    int blurRadius = std::max(1, static_cast<int>(charJobs[ji].blur * 0.5f));
+                    QRect blurRect = charJobs[ji].screenRect.adjusted(
+                        -blurRadius * 3, -blurRadius * 3,
+                         blurRadius * 3,  blurRadius * 3);
+                    applyBoxBlurRect(layerBuffers[ji], blurRadius, blurRect);
+                }
+            }
+
+            QPainter comp(&m_backBuffer);
+            comp.setCompositionMode(QPainter::CompositionMode_SourceOver);
+            for (size_t ji = 0; ji < charJobs.size(); ++ji) {
+                if (charJobs[ji].hasCrop) {
+                    comp.save();
+                    comp.setClipRect(charJobs[ji].cropRect);
+                    comp.drawImage(0, 0, layerBuffers[ji]);
+                    comp.restore();
+                } else {
+                    comp.drawImage(0, 0, layerBuffers[ji]);
+                }
+            }
+            comp.end();
+            bufPixels = reinterpret_cast<uint32_t*>(m_backBuffer.bits());
+        }
+        charJobs.clear();
+    };
+
     int layerZOrder = 0;
 
     // Render each layer (bottom to top) — backgrounds + characters interleaved
@@ -451,73 +516,8 @@ void SpinePreviewWidget::renderMultiLayer(QPainter& painter)
 
         // ── Background / video image layer ──────────────────────────────
         if (layer.isBackground) {
-            // Flush any pending character jobs BEFORE this background
-            // (characters below this BG must be composited first)
-            if (!charJobs.empty()) {
-                // Check if any job needs crop clipping or blur
-                bool anyCrop = false;
-                bool anyBlur = false;
-                for (const auto& j : charJobs) {
-                    if (j.hasCrop) anyCrop = true;
-                    if (j.blur > 0.5f) anyBlur = true;
-                }
-
-                if (charJobs.size() == 1 && !anyCrop && !anyBlur) {
-                    // Single job, no crop, no blur — rasterise directly onto the back buffer
-                    auto& job = charJobs[0];
-                    rasteriseBatches(job.meshData, *job.textures, bufPixels, bufStride,
-                                     ww, wh, job.offsetX, job.offsetY, job.charScale,
-                                     job.flipX, job.flipY, job.opacity);
-                } else {
-                    // Rasterise each job into its own buffer, then composite with clip
-                    std::vector<QImage> layerBuffers(charJobs.size());
-                    std::vector<std::future<void>> futures;
-                    futures.reserve(charJobs.size());
-
-                    for (size_t ji = 0; ji < charJobs.size(); ++ji) {
-                        layerBuffers[ji] = QImage(ww, wh, QImage::Format_ARGB32_Premultiplied);
-                        layerBuffers[ji].fill(Qt::transparent);
-                        futures.push_back(std::async(std::launch::async,
-                            [&charJobs, &layerBuffers, ji, ww, wh]() {
-                                auto& job = charJobs[ji];
-                                auto* px = reinterpret_cast<uint32_t*>(layerBuffers[ji].bits());
-                                int stride = layerBuffers[ji].bytesPerLine() / 4;
-                                rasteriseBatches(job.meshData, *job.textures, px, stride,
-                                                 ww, wh, job.offsetX, job.offsetY, job.charScale,
-                                                 job.flipX, job.flipY, job.opacity);
-                            }));
-                    }
-                    for (auto& f : futures) f.get();
-
-                    // Apply blur to individual layer buffers before compositing
-                    for (size_t ji = 0; ji < charJobs.size(); ++ji) {
-                        if (charJobs[ji].blur > 0.5f) {
-                            int blurRadius = std::max(1, static_cast<int>(charJobs[ji].blur * 0.5f));
-                            QRect blurRect = charJobs[ji].screenRect.adjusted(
-                                -blurRadius * 3, -blurRadius * 3,
-                                 blurRadius * 3,  blurRadius * 3);
-                            applyBoxBlurRect(layerBuffers[ji], blurRadius, blurRect);
-                        }
-                    }
-
-                    // Composite layer buffers onto back buffer — with crop clip per job
-                    QPainter comp(&m_backBuffer);
-                    comp.setCompositionMode(QPainter::CompositionMode_SourceOver);
-                    for (size_t ji = 0; ji < charJobs.size(); ++ji) {
-                        if (charJobs[ji].hasCrop) {
-                            comp.save();
-                            comp.setClipRect(charJobs[ji].cropRect);
-                            comp.drawImage(0, 0, layerBuffers[ji]);
-                            comp.restore();
-                        } else {
-                            comp.drawImage(0, 0, layerBuffers[ji]);
-                        }
-                    }
-                    comp.end();
-                    bufPixels = reinterpret_cast<uint32_t*>(m_backBuffer.bits());
-                }
-                charJobs.clear();
-            }
+            // Characters below this background go under it.
+            flushCharJobs();
 
             if (layer.backgroundImage.isNull()) { ++layerZOrder; continue; }
 
@@ -738,66 +738,7 @@ void SpinePreviewWidget::renderMultiLayer(QPainter& painter)
         ++layerZOrder;
     }
 
-    // ── Flush remaining character jobs ──────────────────────────────────
-    if (!charJobs.empty()) {
-        bool anyCrop = false;
-        bool anyBlur = false;
-        for (const auto& j : charJobs) {
-            if (j.hasCrop) anyCrop = true;
-            if (j.blur > 0.5f) anyBlur = true;
-        }
-
-        if (charJobs.size() == 1 && !anyCrop && !anyBlur) {
-            auto& job = charJobs[0];
-            rasteriseBatches(job.meshData, *job.textures, bufPixels, bufStride,
-                             ww, wh, job.offsetX, job.offsetY, job.charScale,
-                             job.flipX, job.flipY, job.opacity);
-        } else {
-            std::vector<QImage> layerBuffers(charJobs.size());
-            std::vector<std::future<void>> futures;
-            futures.reserve(charJobs.size());
-
-            for (size_t ji = 0; ji < charJobs.size(); ++ji) {
-                layerBuffers[ji] = QImage(ww, wh, QImage::Format_ARGB32_Premultiplied);
-                layerBuffers[ji].fill(Qt::transparent);
-                futures.push_back(std::async(std::launch::async,
-                    [&charJobs, &layerBuffers, ji, ww, wh]() {
-                        auto& job = charJobs[ji];
-                        auto* px = reinterpret_cast<uint32_t*>(layerBuffers[ji].bits());
-                        int stride = layerBuffers[ji].bytesPerLine() / 4;
-                        rasteriseBatches(job.meshData, *job.textures, px, stride,
-                                         ww, wh, job.offsetX, job.offsetY, job.charScale,
-                                         job.flipX, job.flipY, job.opacity);
-                    }));
-            }
-            for (auto& f : futures) f.get();
-
-            // Apply blur to individual layer buffers before compositing
-            for (size_t ji = 0; ji < charJobs.size(); ++ji) {
-                if (charJobs[ji].blur > 0.5f) {
-                    int blurRadius = std::max(1, static_cast<int>(charJobs[ji].blur * 0.5f));
-                    QRect blurRect = charJobs[ji].screenRect.adjusted(
-                        -blurRadius * 3, -blurRadius * 3,
-                         blurRadius * 3,  blurRadius * 3);
-                    applyBoxBlurRect(layerBuffers[ji], blurRadius, blurRect);
-                }
-            }
-
-            QPainter comp(&m_backBuffer);
-            comp.setCompositionMode(QPainter::CompositionMode_SourceOver);
-            for (size_t ji = 0; ji < charJobs.size(); ++ji) {
-                if (charJobs[ji].hasCrop) {
-                    comp.save();
-                    comp.setClipRect(charJobs[ji].cropRect);
-                    comp.drawImage(0, 0, layerBuffers[ji]);
-                    comp.restore();
-                } else {
-                    comp.drawImage(0, 0, layerBuffers[ji]);
-                }
-            }
-            comp.end();
-        }
-    }
+    flushCharJobs();
 
     painter.drawImage(0, 0, m_backBuffer);
 

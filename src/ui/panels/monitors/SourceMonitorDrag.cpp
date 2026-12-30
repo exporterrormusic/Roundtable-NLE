@@ -45,7 +45,6 @@
 #include <QPainter>
 #include <QPointer>
 #include <QResizeEvent>
-#include <QTimer>
 #include <QTreeWidget>
 #include <QApplication>
 
@@ -256,38 +255,19 @@ void SourceMonitor::dropEvent(QDropEvent* event)
     auto loadFromPath = [this](const QString& path) -> bool {
         if (path.isEmpty() || !m_pool) return false;
         // Drop sources sometimes carry a relative path (NikkeBKG stored
-        // "assets/NikkeBKG/foo.png"). Both MediaSourceService and
-        // MediaPool canonicalise inputs and silently fail when the
-        // resolved file doesn't exist relative to the process CWD. Make
-        // the path absolute up-front so the drop works regardless of
-        // where the app was launched from.
+        // "assets/NikkeBKG/foo.png"). MediaPool canonicalises its input and
+        // silently fails when the file doesn't exist relative to the process
+        // CWD. Make the path absolute up-front so the drop works regardless
+        // of where the app was launched from.
         std::filesystem::path p(path.toStdWString());
         if (p.is_relative()) {
             std::error_code ec;
             auto abs = std::filesystem::absolute(p, ec);
             if (!ec) p = std::move(abs);
         }
-        // Prefer MediaSourceService — its handle is what updateFrameDisplay's
-        // primary requestFrame() path keys off. A handle opened only via the
-        // raw MediaPool isn't recognised by m_mediaSources, so the first
-        // frame request after drop comes back empty and the viewport stays
-        // blank until the user presses play (the bug the user described
-        // for Characters / NikkeBKG / "sometimes Backgrounds").
-        uint64_t h = 0;
-        if (m_mediaSources) {
-            auto res = m_mediaSources->openSource({p, RenderRequestType::Still, false});
-            h = res.handle;
-        }
-        if (h == 0)
-            h = m_pool->open(p);
+        const uint64_t h = m_pool->open(p);
         if (h == 0) return false;
         loadClip(h, m_pool);
-        // Stills can miss the cache on the very first synchronous request.
-        // A deferred second paint guarantees the frame lands once decoded.
-        QTimer::singleShot(0, this, [this]() {
-            if (!m_destroying.load(std::memory_order_acquire))
-                updateFrameDisplay();
-        });
         return true;
     };
     auto firstLocalFile = [](const QDropEvent* e) -> QString {
@@ -303,17 +283,8 @@ void SourceMonitor::dropEvent(QDropEvent* event)
                               .toULongLong(&ok);
 
         if (ok && handle != 0) {
-            if (m_pool) {
+            if (m_pool)
                 loadClip(handle, m_pool);
-                // Stills can miss the cache on the very first synchronous
-                // request — same reason loadFromPath schedules a deferred
-                // repaint below. Without this, dropping an image from the
-                // bin shows a blank viewport until the user drops again.
-                QTimer::singleShot(0, this, [this]() {
-                    if (!m_destroying.load(std::memory_order_acquire))
-                        updateFrameDisplay();
-                });
-            }
             else
                 emit dropReceived(handle);
             event->acceptProposedAction();
@@ -379,16 +350,8 @@ void SourceMonitor::dropEvent(QDropEvent* event)
             return;
         }
 
-        if (m_pool) {
+        if (m_pool)
             loadClip(handle, m_pool);
-            // See note above in the custom-mime branch — stills miss the
-            // first synchronous frame request; a deferred repaint guarantees
-            // they appear on the initial drop.
-            QTimer::singleShot(0, this, [this]() {
-                if (!m_destroying.load(std::memory_order_acquire))
-                    updateFrameDisplay();
-            });
-        }
         else
             emit dropReceived(handle);
 

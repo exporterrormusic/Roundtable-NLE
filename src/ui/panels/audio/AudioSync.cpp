@@ -3,6 +3,7 @@
  */
 
 #include "panels/audio/AudioSync.h"
+#include "panels/comfy/ShowFraming.h"
 #include "panels/audio/VideoFrameGrabber.h"
 #include "widgets/VideoFrameView.h"
 
@@ -164,6 +165,7 @@ AudioSync::AudioSync(QWidget* parent)
         }
     });
 
+    showframing::loadLastUsedLooks();
     setupUi();
     updateWorkflowState();
 }
@@ -463,20 +465,28 @@ bool AudioSync::eventFilter(QObject* watched, QEvent* event)
                 .arg(Theme::hex(Theme::colors().textPrimary))
                 .arg(Theme::hex(Theme::colors().borderLight)));
             if (list == m_audioFileList) {
+                const auto source = item->data(Qt::UserRole).toString().toStdString();
+                QAction* framing = (!session().script || isShotScript()) && VideoFrameGrabber::isVideoFile(source)
+                    ? menu.addAction(tr("Video framing…")) : nullptr;
                 QAction* trAct = menu.addAction(QStringLiteral("\u25B6  Transcribe"));
                 menu.addSeparator();
                 QAction* relinkAct = menu.addAction(QStringLiteral("\U0001F517  Re-link..."));
-                QAction* rmAct = menu.addAction(QStringLiteral("\u2716  Remove File"));
+                auto removeRows = item->isSelected() ? selectedAudioFileRows() : std::vector<int>{row};
+                QAction* rmAct = menu.addAction(removeRows.size() > 1
+                    ? tr("\u2716  Remove %1 Files").arg(removeRows.size())
+                    : tr("\u2716  Remove File"));
                 menu.addSeparator();
                 QAction* expAct = menu.addAction(QStringLiteral("\U0001F4C2  Show in Explorer"));
                 QAction* ch = menu.exec(ctxEv->globalPos());
-                if (ch == trAct) {
+                if (framing && ch == framing) {
+                    editVideoFraming(source);
+                } else if (ch == trAct) {
                     showAudioSidePanel(2);
                     startSingleFileTranscription(static_cast<size_t>(row));
                 } else if (ch == relinkAct) {
                     relinkAudioFile(row);
                 } else if (ch == rmAct) {
-                    removeFileFromSync(row);
+                    removeFilesFromSync(std::move(removeRows));
                 } else if (ch == expAct) {
                     QString fp = QString::fromStdString(session().audioPaths[static_cast<size_t>(row)]);
                     if (QFileInfo::exists(fp))
@@ -507,10 +517,30 @@ bool AudioSync::eventFilter(QObject* watched, QEvent* event)
         }
     }
 
+    if (event->type() == QEvent::MouseButtonRelease && m_leftScriptList) {
+        auto* label = qobject_cast<QLabel*>(watched);
+        if (label && m_leftScriptList->isAncestorOf(label) && !label->hasSelectedText() &&
+            static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton)
+            m_leftScriptList->setFocus(Qt::MouseFocusReason);
+    }
+
     if (event->type() == QEvent::MouseButtonPress) {
         auto* me = static_cast<QMouseEvent*>(event);
         if (me->button() == Qt::LeftButton) {
             auto* w = qobject_cast<QWidget*>(watched);
+            if (w && m_leftScriptList) {
+                auto* viewport = m_leftScriptList->viewport();
+                if (w == viewport || viewport->isAncestorOf(w)) {
+                    auto* item = m_leftScriptList->itemAt(w->mapTo(viewport, me->pos()));
+                    // Selectable dialogue consumes the press before the list sees it.
+                    // Clicking the current row must also jump, even after manual scrolling.
+                    if (item && item == m_leftScriptList->currentItem())
+                        scrollToCard(item->data(Qt::UserRole).toInt());
+                    else if (item && w != viewport)
+                        m_leftScriptList->setCurrentItem(item);
+                    return false;
+                }
+            }
             if (w) {
                 // Walk up to find the card frame
                 QWidget* card = w;
@@ -522,8 +552,8 @@ bool AudioSync::eventFilter(QObject* watched, QEvent* event)
                     for (size_t i = 0; i < widgets.size(); ++i) {
                         if (widgets[i] == card) {
                             // Set selected clip
-                            if (i < m_cardClipIndices.size() && m_cardClipIndices[i] >= 0)
-                                m_selectedClipIdx = m_cardClipIndices[i];
+                            m_cardBuild.pendingScrollLine = -1;
+                            m_selectedClipIdx = i < m_cardClipIndices.size() ? m_cardClipIndices[i] : -1;
                             // Apply card highlight (no scroll — only highlight)
                             if (i < m_cardScriptLineNums.size()) {
                                 if (m_highlightedCard != card)
@@ -671,6 +701,8 @@ void AudioSync::showEvent(QShowEvent* event)
         // populateLeftList()/populateClipList() as well built them twice.
         populateCards();
         m_cardsDirty = false;
+    } else {
+        refreshShow();   // framing may have changed on another page
     }
 }
 
@@ -756,6 +788,7 @@ bool AudioSync::loadScript(const std::string& pathOrContent,
         auto& entry = m_sessions->add(sessionKey, std::move(carried));
         entry.script = std::make_unique<Script>(std::move(parsed));
         entry.scriptLoaded = true;
+        if (entry.script->isShotScript()) entry.pipeline.direct.pinLooks();
         entry.rawContent = pathOrContent;
         if (!entry.audioPaths.empty()) {
             entry.audioImported = true;

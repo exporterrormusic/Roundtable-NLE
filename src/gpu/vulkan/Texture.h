@@ -113,6 +113,15 @@ public:
     void recordUploadFromBuffer(VkCommandBuffer cmd, VkBuffer buffer,
                                 VkDeviceSize offset, uint32_t rowLengthTexels);
 
+    /// Record a tightly packed copy into a transfer destination buffer.
+    /// The caller owns the buffer through completion and invalidates it before reading.
+    void recordReadback(VkCommandBuffer cmd, VkBuffer destination, VkImageLayout layout);
+
+    /// Copy the pixels to CPU memory, rows tightly packed: a one-shot submit
+    /// and wait. `layout` is the layout the image is in, and is left in.
+    bool readback(CommandPool& cmdPool, VkQueue queue, VkImageLayout layout,
+                  uint32_t bytesPerTexel, std::vector<uint8_t>& outPixels);
+
     /// Destroy all resources.
     void destroy();
 

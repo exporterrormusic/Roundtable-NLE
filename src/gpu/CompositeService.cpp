@@ -203,14 +203,6 @@ std::shared_ptr<SpineRenderer> CompositeService::renderSpineRenderer(
     return GpuContext::get().spineRenderer(width, height, contentKey);
 }
 
-std::shared_ptr<Nv12Converter> CompositeService::renderNv12Converter(
-    uint32_t width, uint32_t height)
-{
-    if (m_renderGpuResources)
-        return m_renderGpuResources->nv12Converter(width, height);
-    return GpuContext::get().nv12Converter(width, height);
-}
-
 void CompositeService::reset()
 {
     std::lock_guard lock(m_compositeMutex);

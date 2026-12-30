@@ -43,10 +43,31 @@
       "cropTop": 0.000000,
       "cropBottom": 0.000000,
       "blur": 0.000000,
+      "visible": false
+    },
+    {
+      "characterName": "Marian_ Queen",
+      "outfit": "default",
+      "stance": "default",
+      "animation": "idle",
+      "isTalking": true,
+      "posX": 0.376993,
+      "posY": 1.277799,
+      "scale": 2.947590,
+      "rotation": 0.000000,
+      "flipX": false,
+      "flipY": false,
+      "opacity": 1.000000,
+      "cropLeft": 0.000000,
+      "cropRight": 0.000000,
+      "cropTop": 0.000000,
+      "cropBottom": 0.000000,
+      "blur": 0.000000,
       "visible": true
     }
   ],
   "layerOrder": [
+    {"type": "ch", "index": 1},
     {"type": "ch", "index": 0},
     {"type": "bg", "index": 0}
   ]

@@ -196,6 +196,10 @@ Script Script::fromText(const std::string& text)
 
     // Segment marker pattern: **SEGMENT NAME**
     static const std::regex segmentRe(R"(^\*\*([^*]+)\*\*\s*$)");
+    // Google Docs exports put these titles on their own lines (sometimes
+    // between two <br>s). Recognize only whole headings, never dialogue.
+    static const std::regex episodeHeading(
+        R"(^(INTRO|NEWS|INTERVIEW|FORECAST|GACHA FORECAST|OUTRO)$)", std::regex::icase);
 
     std::istringstream stream(stripBom(text));
     std::string line;
@@ -207,7 +211,7 @@ Script Script::fromText(const std::string& text)
 
         // Check for segment marker
         std::smatch sm;
-        if (std::regex_match(line, sm, segmentRe)) {
+        if (std::regex_match(line, sm, segmentRe) || std::regex_match(line, sm, episodeHeading)) {
             currentSegment = trim(sm[1].str());
             if (seenSegments.insert(currentSegment).second) {
                 script.segments.push_back(currentSegment);

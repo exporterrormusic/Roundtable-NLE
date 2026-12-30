@@ -5,6 +5,7 @@
 #include "playback/FrameProducer.h"
 #include "cache/FrameCache.h"  // CachedFrame
 #include "playback/PlaybackController.h"
+#include "playback/PreviewSize.h"
 #include "GpuContext.h"
 
 #include <spdlog/spdlog.h>
@@ -62,13 +63,7 @@ void FrameProducer::setAdaptiveEnabled(bool enabled) noexcept
 {
     const bool prev = m_adaptiveEnabled.exchange(enabled, std::memory_order_acq_rel);
     if (prev == enabled) return;
-    // Reset the rolling window so cold-start frames after toggling don't
-    // bias an immediate tier decision in either direction.
-    m_latencyIdx = 0;
-    m_latencyCount = 0;
-    m_promoteStreak = 0;
-    m_changeCooldown = 0;
-    m_dropNextComposite = false;
+    m_adaptiveRestart.store(true, std::memory_order_release);
     spdlog::info("[FrameProducer] adaptive playback resolution {}",
                  enabled ? "ENABLED" : "DISABLED");
 }
@@ -127,10 +122,7 @@ void FrameProducer::reset() noexcept
     }
     m_lastGoodFrame.reset();
     m_dropNextComposite = false;
-    m_latencyIdx = 0;
-    m_latencyCount = 0;
-    m_promoteStreak = 0;
-    m_changeCooldown = 0;
+    m_adaptiveQuality.reset();
     m_playbackTelemetry.reset();
     m_backpressureSkippedTelemetry.store(0, std::memory_order_relaxed);
 }
@@ -302,18 +294,21 @@ void FrameProducer::produceFrameImpl(int64_t tick)
     if (m_destroying.load(std::memory_order_acquire)) return;
     if (!m_compositeResultCB) return;
 
-    const int div = m_resDivisor.load(std::memory_order_relaxed);
-    uint32_t w = m_outputW.load(std::memory_order_relaxed) / static_cast<uint32_t>(div);
-    uint32_t h = m_outputH.load(std::memory_order_relaxed) / static_cast<uint32_t>(div);
-    w = std::clamp(w, 64u, 3840u);
-    h = std::clamp(h, 36u, 2160u);
+    const auto [w, h] = previewSize(m_outputW.load(std::memory_order_relaxed),
+                                    m_outputH.load(std::memory_order_relaxed),
+                                    m_resDivisor.load(std::memory_order_relaxed));
+
+    if (m_adaptiveRestart.exchange(false, std::memory_order_acq_rel)) {
+        m_adaptiveQuality.reset();
+        m_dropNextComposite = false;
+    }
 
     // UPGRADE_PLAN item 1 STEP 2: time-bound producer submit.  If the
     // previous composite ran more than 2× the frame budget, skip the
     // composite call this tick and re-publish the last good frame so the
     // presenter clock never stalls.  Subsequent ticks composite again —
-    // the drop is single-shot, and the rolling-window logic below will
-    // pick up persistent overruns by dropping the tier.
+    // the drop is single-shot; adaptQuality() lowers the quality when
+    // overruns persist.
     if (m_dropNextComposite && m_lastGoodFrame) {
         m_dropNextComposite = false;
         m_lastGoodFrame->gpuSemaphore = 0;
@@ -336,18 +331,8 @@ void FrameProducer::produceFrameImpl(int64_t tick)
     renderResult.diagnostics.producerMs = compMs;
     recordPlaybackTelemetry(renderResult);
 
-    // ── Adaptive tier feedback (UPGRADE_PLAN item 1 STEP 1) ───────────
-    // Sample composite latency and let the controller bump the tier
-    // up/down when sustained latency drifts above or below budget.  The
-    // single-spike drop policy above complements this; here we react to
-    // the average.
-    if (m_adaptiveEnabled.load(std::memory_order_acquire)) {
-        const double budget = currentFrameBudgetMs();
-        recordCompositeMs(compMs);
-        if (budget > 0.0 && compMs > 2.0 * budget)
-            m_dropNextComposite = true;
-        maybeAdjustTier(budget);
-    }
+    if (m_adaptiveEnabled.load(std::memory_order_acquire))
+        adaptQuality(compMs, renderResult);
 
     // Result-aware handling keeps an intentional blank distinct from a
     // temporary miss and prevents a held preview frame from being mistaken
@@ -626,23 +611,8 @@ void FrameProducer::recordPlaybackTelemetry(const RenderResult& result)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-//  Adaptive tier feedback loop
+//  Adaptive playback resolution
 // ═════════════════════════════════════════════════════════════════════════════
-
-void FrameProducer::recordCompositeMs(double ms)
-{
-    m_latencyWindow[m_latencyIdx] = ms;
-    m_latencyIdx = (m_latencyIdx + 1) % kLatencyWindow;
-    if (m_latencyCount < kLatencyWindow) ++m_latencyCount;
-}
-
-double FrameProducer::averageLatencyMs() const noexcept
-{
-    if (m_latencyCount == 0) return 0.0;
-    double sum = 0.0;
-    for (size_t i = 0; i < m_latencyCount; ++i) sum += m_latencyWindow[i];
-    return sum / static_cast<double>(m_latencyCount);
-}
 
 double FrameProducer::currentFrameBudgetMs() const noexcept
 {
@@ -654,62 +624,23 @@ double FrameProducer::currentFrameBudgetMs() const noexcept
     return 1000.0 / std::max(fps, 1.0);
 }
 
-void FrameProducer::maybeAdjustTier(double frameBudgetMs)
+void FrameProducer::adaptQuality(double compositeMs, const RenderResult& result)
 {
-    if (frameBudgetMs <= 0.0) return;
-    if (m_changeCooldown > 0) { --m_changeCooldown; return; }
+    const double budgetMs = currentFrameBudgetMs();
+    if (compositeMs > 2.0 * budgetMs)
+        m_dropNextComposite = true;
 
-    // Wait for a full window so cold-start outliers can't shift tier.
-    if (m_latencyCount < kLatencyWindow) return;
-
-    const double avg = averageLatencyMs();
-    const int curDiv = m_resDivisor.load(std::memory_order_acquire);
-
-    // Drop tier on sustained over-budget (Full→Half→Quarter).  Skip
-    // divisor 8 — Quarter is the lowest tier MediaPool/CompositeService
-    // distinguishes today, and the dropdown's 1/8 only shrinks composite
-    // output without a matching decode tier.
-    if (avg > 1.4 * frameBudgetMs) {
-        int next = curDiv;
-        if      (curDiv <= 1) next = 2;
-        else if (curDiv <= 2) next = 4;
-        if (next != curDiv) {
-            spdlog::warn("[ADAPTIVE-TIER] drop {}→{} avg={:.1f}ms budget={:.1f}ms",
-                         curDiv, next, avg, frameBudgetMs);
-            applyAdaptiveDivisor(next);
-            return;
-        }
-    }
-
-    // Promote tier on a long run of comfortably-under-budget frames.
-    if (avg < 0.6 * frameBudgetMs) {
-        ++m_promoteStreak;
-        if (m_promoteStreak >= kPromoteStreak) {
-            int next = curDiv;
-            if      (curDiv >= 4) next = 2;
-            else if (curDiv >= 2) next = 1;
-            if (next != curDiv) {
-                spdlog::warn("[ADAPTIVE-TIER] raise {}→{} avg={:.1f}ms budget={:.1f}ms",
-                             curDiv, next, avg, frameBudgetMs);
-                applyAdaptiveDivisor(next);
-            } else {
-                m_promoteStreak = 0;
-            }
-        }
-    } else {
-        m_promoteStreak = 0;
-    }
-}
-
-void FrameProducer::applyAdaptiveDivisor(int newDivisor)
-{
-    m_resDivisor.store(newDivisor, std::memory_order_release);
-    m_changeCooldown = kChangeCooldown;
-    m_promoteStreak  = 0;
-    m_latencyIdx     = 0;
-    m_latencyCount   = 0;
+    const bool late = result.diagnostics.provisionalSource ||
+                      result.status == RenderResultStatus::HeldPrevious ||
+                      result.status == RenderResultStatus::Pending;
+    int divisor = m_resDivisor.load(std::memory_order_acquire);
+    const int wanted = m_adaptiveQuality.next(compositeMs, budgetMs, late, divisor);
+    // Not when the user has picked a quality in the meantime.
+    if (wanted == divisor ||
+        !m_resDivisor.compare_exchange_strong(divisor, wanted, std::memory_order_acq_rel))
+        return;
     if (m_adaptiveTierCB) {
-        try { m_adaptiveTierCB(newDivisor); }
+        try { m_adaptiveTierCB(wanted); }
         catch (const std::exception& e) {
             spdlog::error("[FrameProducer] adaptive tier callback threw: {}",
                           e.what());

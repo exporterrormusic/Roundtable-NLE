@@ -24,7 +24,9 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QImage>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QStatusBar>
 
 #include <spdlog/spdlog.h>
@@ -106,28 +108,25 @@ void ProjectController::onExportChapters()
 
 void ProjectController::captureProjectThumbnail()
 {
-    if (!m_mw->currentProject()) return;
-    if (!m_mw->projectPanel()) return;
+    const auto* project = m_mw->currentProject();
+    auto* panel = m_mw->projectPanel();
+    auto* workspace = m_mw->timelineWorkspace();
+    if (!project || !project->timeline() || !panel || !workspace || !m_mw->playbackController()) return;
 
-    QString projectName = QString::fromStdString(m_mw->currentProject()->name());
-    // The auto-thumbnail writer owns only the PNG in a managed project
-    // folder. A same-named image next to an external .rtp may be source media.
-    const auto& filePath = m_mw->currentProject()->filePath();
-    if (filePath.empty()) return;
-    const QFileInfo current(filePath);
-    if (isExternalProjectPath(current.absoluteFilePath())) return;
+    // For both library and external projects, write only the tagged
+    // .rtp.thumbnail.png. Same-name PNGs and JPEGs may be source media.
+    if (project->filePath().empty()) return;
+    const QString file = QFileInfo(project->filePath()).absoluteFilePath();
+    const QString image = panel->thumbnailPathForProject(QString::fromStdString(project->name()), file);
+    if (image.isEmpty()) return;
 
     // Always composite a 16:9 (project-aspect) frame at the current playhead.
     // Previously a Strategy-1 fallback grabbed the program-monitor viewport widget,
     // which captured letterbox bars when the monitor dock was in portrait orientation.
     // The composited path below renders at exactly the project resolution, so the
     // thumbnail aspect always matches the project (e.g. 1920x1080 -> 480x270).
-    if (!m_mw->timelineWorkspace() || !m_mw->playbackController()) return;
-
-    int64_t tick = m_mw->playbackController()->currentTick();
-
-    uint32_t projW = m_mw->currentProject()->settings().resolution().width;
-    uint32_t projH = m_mw->currentProject()->settings().resolution().height;
+    uint32_t projW = project->settings().resolution().width;
+    uint32_t projH = project->settings().resolution().height;
     if (projW == 0 || projH == 0) { projW = 1920; projH = 1080; }
 
     double aspect = static_cast<double>(projW) / static_cast<double>(projH);
@@ -140,37 +139,38 @@ void ProjectController::captureProjectThumbnail()
     // leaving CachedFrame::pixels empty and ensurePixels() failing.
     RenderRequest request;
     request.type = RenderRequestType::Thumbnail;
-    request.quality = RenderQuality::Auto;
+    // A thumbnail gets one draw. Decode uncached sources on the still
+    // worker instead of returning a placeholder that only a monitor retries.
+    request.forceFullResolution = true;
+    request.quality = RenderQuality::Full;
     request.exactness = RenderExactness::ExactRequired;
-    request.timelineTick = tick;
+    request.timelineTick = m_mw->playbackController()->currentTick();
+    // This sequence, also when another one is open by the time it is drawn.
+    request.targetSequenceIndex = project->activeSequenceIndex();
+    request.targetSequenceId = project->timeline()->id();
     request.outputWidth = thumbW;
     request.outputHeight = thumbH;
     request.scrubMode = true;
     request.stillFrame = true;
     request.preferGpuOutput = false;
     request.caller = "ProjectController::captureProjectThumbnail";
-    auto frame = m_mw->timelineWorkspace()->compositeFrame(request);
-    if (!frame) {
-        spdlog::warn("captureProjectThumbnail: compositeFrame returned null");
-        return;
-    }
 
-    const bool pixelsReady = frame->ensurePixels();
-    if (!pixelsReady) {
-        spdlog::warn("captureProjectThumbnail: ensurePixels failed");
-        return;
-    }
-    if (frame->pixels.empty() || frame->width == 0 || frame->height == 0) {
-        spdlog::warn("captureProjectThumbnail: empty frame data");
-        return;
-    }
-
-    m_mw->projectPanel()->setThumbnailFromPixels(
-        projectName,
-        frame->pixels.data(),
-        frame->width,
-        frame->height,
-        current.absoluteFilePath());
+    // On the drawing thread: the window doesn't wait for the picture or the file.
+    workspace->drawStill(request, [mw = m_mw, workspace, file, image](const std::shared_ptr<CachedFrame>& frame) {
+        if (!frame || !frame->ensurePixels() || frame->pixels.empty() || frame->width == 0 || frame->height == 0) {
+            spdlog::warn("captureProjectThumbnail: the frame could not be drawn");
+            return;
+        }
+        const uint32_t stride = frame->stride > 0 ? frame->stride : frame->width * 4;
+        if (!ProjectPanel::writeThumbnail(image, QImage(frame->pixels.data(), static_cast<int>(frame->width),
+                static_cast<int>(frame->height), static_cast<int>(stride), QImage::Format_ARGB32))) {
+            spdlog::warn("captureProjectThumbnail: could not write '{}'", image.toStdString());
+            return;
+        }
+        QMetaObject::invokeMethod(workspace, [mw, file] {
+            if (auto* projects = mw->projectPanel()) projects->refreshThumbnail(file);
+        }, Qt::QueuedConnection);
+    });
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

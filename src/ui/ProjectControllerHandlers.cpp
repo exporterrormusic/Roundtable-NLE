@@ -391,6 +391,7 @@ void ProjectController::onDeleteProjectFromPanel(const QString& selectedName, co
         m_mw->setTimeline(nullptr);
 
         // 4. Release all media from the old project and clear the frame cache
+        if (m_mw->exportPanel()) m_mw->exportPanel()->stopPreview();
         if (m_mw->mediaPool())
             m_mw->mediaPool()->closeAll();
 

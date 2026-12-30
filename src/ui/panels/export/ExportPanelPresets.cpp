@@ -49,7 +49,6 @@
 #include <spdlog/spdlog.h>
 
 #include <QMetaObject>
-#include <cmath>
 
 
 namespace rt {
@@ -152,7 +151,7 @@ void ExportPanel::onSavePreset()
     QJsonObject obj;
     obj[QStringLiteral("width")]     = m_widthSpin->value();
     obj[QStringLiteral("height")]    = m_heightSpin->value();
-    obj[QStringLiteral("fps")]       = m_fpsCombo->currentData().toInt();
+    obj[QStringLiteral("fps")]       = m_fpsCombo->currentData().toDouble();
     obj[QStringLiteral("codec")]     = m_codecCombo->currentData().toInt();
     obj[QStringLiteral("accel")]     = m_accelCombo->currentData().toInt();
     obj[QStringLiteral("crf")]       = m_crfSlider->value();
@@ -380,10 +379,7 @@ void ExportPanel::onPresetChanged(int index)
                     }
                 }
             }
-            int fps = obj[QStringLiteral("fps")].toInt(30);
-            for (int i = 0; i < m_fpsCombo->count(); ++i) {
-                if (m_fpsCombo->itemData(i).toInt() == fps) { m_fpsCombo->setCurrentIndex(i); break; }
-            }
+            selectFrameRate(obj[QStringLiteral("fps")].toDouble(30));
             int codec = obj[QStringLiteral("codec")].toInt();
             for (int i = 0; i < m_codecCombo->count(); ++i) {
                 if (m_codecCombo->itemData(i).toInt() == codec) { m_codecCombo->setCurrentIndex(i); break; }
@@ -435,16 +431,8 @@ void ExportPanel::updateUIFromPreset(ExportPreset preset)
         }
     }
 
-    // Set FPS combo — match on the exact rational rate so 24000/1001 selects
-    // "23.976" and 24/1 selects "24" (item data is a double).
-    const double cfgFps = static_cast<double>(cfg.encoderConfig.fpsNum) /
-                          std::max(cfg.encoderConfig.fpsDen, 1);
-    for (int i = 0; i < m_fpsCombo->count(); ++i) {
-        if (std::abs(m_fpsCombo->itemData(i).toDouble() - cfgFps) < 0.01) {
-            m_fpsCombo->setCurrentIndex(i);
-            break;
-        }
-    }
+    selectFrameRate(static_cast<double>(cfg.encoderConfig.fpsNum) /
+                    std::max(cfg.encoderConfig.fpsDen, 1));
 
     // Set container combo
     for (int i = 0; i < m_containerCombo->count(); ++i) {

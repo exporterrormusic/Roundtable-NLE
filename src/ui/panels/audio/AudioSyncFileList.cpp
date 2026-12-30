@@ -1,3 +1,4 @@
+#include <QMessageBox>
 /*
  * AudioSyncFileList.cpp - Script history, filtering, and audio file list management.
  * Split from AudioSyncState.cpp.
@@ -18,6 +19,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
 #include <QInputDialog>
@@ -375,7 +377,7 @@ void AudioSync::refreshAudioFileListItem(const std::string& path)
         delete m_audioFileList->takeItem(row);
         addAudioFileListItem(fullPath, row);
         if (QListWidgetItem* rebuilt = m_audioFileList->item(row)) {
-            if (wasCurrent) m_audioFileList->setCurrentItem(rebuilt);
+            if (wasCurrent) m_audioFileList->setCurrentItem(rebuilt, QItemSelectionModel::NoUpdate);
             rebuilt->setSelected(wasSelected);
         }
         m_audioFileList->blockSignals(false);
@@ -467,9 +469,15 @@ void AudioSync::addAudioFileListItem(const QString& fullPath, int row)
                                      sampIt2->second.sampleRate, 0.0, dur);
             waveform->setTrimHandlesVisible(false);
 
-            // Click to seek
+            // The embedded controls consume the click before the list sees it.
+            const auto selectRecording = [this,fileIdx] {
+                if (m_videoFraming && !m_videoFraming->isHidden() &&
+                    QGuiApplication::keyboardModifiers() == Qt::NoModifier)
+                    m_audioFileList->setCurrentRow(static_cast<int>(fileIdx),QItemSelectionModel::ClearAndSelect);
+            };
             connect(waveform, &MiniWaveformWidget::seekRequested,
-                    this, [this, fileIdx, waveform](double t) {
+                    this, [this, fileIdx, waveform, selectRecording](double t) {
+                selectRecording();
                 waveform->setPlayhead(t);
                 waveform->setPlayheadVisible(true);
                 // If this file is currently playing, seek the engine
@@ -522,7 +530,8 @@ void AudioSync::addAudioFileListItem(const QString& fullPath, int row)
                     .arg(Theme::hex(c.inputBg), Theme::hex(c.text),
                          Theme::hex(c.controlBorder), _rad,
                          QString::number(Theme::typography().sizeSmall), Theme::hex(c.surface3)));
-            connect(playBtn, &QPushButton::clicked, this, [this, fileIdx]() {
+            connect(playBtn, &QPushButton::clicked, this, [this, fileIdx, selectRecording]() {
+                selectRecording();
                 playAudioFile(fileIdx);
             });
             ctrlRow->addWidget(playBtn);
@@ -570,10 +579,11 @@ void AudioSync::sortAudioFileList(int criterion)
     if (m_previewFileIdx >= 0)
         stopFilePlayback();
 
-    spdlog::debug("AudioSync: Clearing audio file list (sort)");
-    m_audioFileList->blockSignals(true);
-    m_audioFileList->clear();
-    m_audioFileList->blockSignals(false);
+    QStringList selected;
+    for (const auto* item : m_audioFileList->selectedItems())
+        selected.append(item->data(Qt::UserRole).toString());
+    const auto* current = m_audioFileList->currentItem();
+    const auto currentPath = current ? current->data(Qt::UserRole).toString() : QString{};
 
     std::vector<size_t> indices(session().audioPaths.size());
     std::iota(indices.begin(), indices.end(), 0);
@@ -613,13 +623,22 @@ void AudioSync::sortAudioFileList(int criterion)
     editSession().audioPaths = std::move(sorted);
     editSession().allTranscriptionResults = std::move(sortedResults);
 
-    // Rebuild the list widget
-    m_audioFileList->clear();
-    m_fileWaveforms.clear();
-    m_filePlayBtns.clear();
-    m_fileTimeLabels.clear();
-    for (const auto& p : session().audioPaths)
-        addAudioFileListItem(QString::fromStdString(p));
+    // Keep the framing target on the same recording when its row changes.
+    {
+        QSignalBlocker guard(m_audioFileList);
+        m_audioFileList->clear();
+        m_fileWaveforms.clear();
+        m_filePlayBtns.clear();
+        m_fileTimeLabels.clear();
+        for (const auto& p : session().audioPaths) {
+            const auto path = QString::fromStdString(p);
+            addAudioFileListItem(path);
+            auto* item = m_audioFileList->item(m_audioFileList->count()-1);
+            if (path == currentPath) m_audioFileList->setCurrentItem(item, QItemSelectionModel::NoUpdate);
+            item->setSelected(selected.contains(path));
+        }
+    }
+    updateFramingTarget();
     refreshTranscribeFileList();
 }
 
@@ -823,6 +842,31 @@ void AudioSync::relinkAudioFile(int fileIdx)
 
     if (newPathStr == oldPathStr) return;
 
+    const QFileInfo destination(newPath);
+    const auto& paths = session().audioPaths;
+    if (std::any_of(paths.begin(), paths.end(), [&](const std::string& p) {
+            return p != oldPathStr && QFileInfo(QString::fromStdString(p)) == destination;
+        }) || session().pipeline.direct.recordings.contains(newPathStr) ||
+        session().pipeline.recordings.contains(newPathStr)) {
+        QMessageBox::warning(this, tr("Re-link"), tr("This file already belongs to another recording. Choose a different file."));
+        return;
+    }
+    auto& sessionData = editSession();
+    if (sessionData.audioPath == oldPathStr) sessionData.audioPath = newPathStr;
+    for (auto& [line, file] : sessionData.lineAudioFile)
+        if (file == oldPathStr) file = newPathStr;
+    if (auto node = sessionData.framingPaths.extract(oldPathStr); !node.empty()) {
+        *node.mapped() = newPathStr;
+        node.key() = newPathStr;
+        sessionData.framingPaths.insert(std::move(node));
+    }
+    if (session().pipeline.recordings.contains(oldPathStr)) {
+        auto& recordings = m_sessions->writablePipeline().recordings;
+        auto moved = recordings.extract(oldPathStr);
+        moved.key() = newPathStr;
+        recordings.insert(std::move(moved));
+    }
+
     // Update the path in session().audioPaths
     editSession().audioPaths[static_cast<size_t>(fileIdx)] = newPathStr;
 
@@ -835,11 +879,18 @@ void AudioSync::relinkAudioFile(int fileIdx)
         }
     }
 
+    // The framing set for this video follows it
+    if (session().pipeline.direct.recordings.contains(oldPathStr)) {
+        auto& recordings = m_sessions->writablePipeline().direct.recordings;
+        auto moved = recordings.extract(oldPathStr);
+        moved.key() = newPathStr;
+        recordings.insert(std::move(moved));
+    }
+
     // Move cached audio samples to the new key
-    auto sampIt = session().audioSamples.find(oldPathStr);
-    if (sampIt != session().audioSamples.end()) {
-        session().audioSamples[newPathStr] = std::move(sampIt->second);
-        session().audioSamples.erase(sampIt);
+    if (auto samples = session().audioSamples.extract(oldPathStr); !samples.empty()) {
+        samples.key() = newPathStr;
+        session().audioSamples.insert(std::move(samples));
     }
 
     spdlog::info("AudioSync: Re-linked file [{}] '{}' -> '{}' ({} clips updated)",
@@ -860,7 +911,7 @@ void AudioSync::relinkAudioFile(int fileIdx)
                 item->setSelected(true);
         }
         if (auto* item = m_audioFileList->item(fileIdx))
-            m_audioFileList->setCurrentItem(item);
+            m_audioFileList->setCurrentItem(item, QItemSelectionModel::NoUpdate);
     }
 
     // Rebuild dependent views whose waveform widgets are bound to the old
@@ -868,6 +919,7 @@ void AudioSync::relinkAudioFile(int fileIdx)
     refreshTranscribeFileList();
     if (session().script)
         populateCards();
+    else refreshShow();
 
     QTimer::singleShot(0, this, [this, importScrollPos, transcribeScrollPos]() {
         if (m_audioFileList && m_audioFileList->verticalScrollBar())
@@ -880,6 +932,17 @@ void AudioSync::relinkAudioFile(int fileIdx)
 void AudioSync::removeFileFromSync(int fileIdx)
 {
     removeFilesFromSync({fileIdx});
+}
+
+std::vector<int> AudioSync::selectedAudioFileRows() const
+{
+    std::vector<int> rows;
+    if (!m_audioFileList) return rows;
+    const auto selected = m_audioFileList->selectedItems();
+    rows.reserve(static_cast<size_t>(selected.size()));
+    for (const auto* item : selected)
+        rows.push_back(m_audioFileList->row(item));
+    return rows;
 }
 
 void AudioSync::removeFilesFromSync(std::vector<int> fileIndices)

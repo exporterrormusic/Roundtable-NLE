@@ -139,10 +139,6 @@ public:
     [[nodiscard]] State captureState() const;
     void restoreState(const State& state);
 
-    /// Evaluate all params and pack section-enable flags into the float array
-    /// so the GPU shader can skip disabled sections.
-    [[nodiscard]] std::vector<float> evalAllParamsWithFlags(int64_t time) const;
-
     /// Repack params into 28 floats for GPU push constants.
     /// Layout: [0-8] Basic, [9] FadedFilm, [10] Vibrance, [11] CreativeSat,
     ///         [12-15] Vignette, [16-18] Shadow RGB, [19-21] Midtone RGB,

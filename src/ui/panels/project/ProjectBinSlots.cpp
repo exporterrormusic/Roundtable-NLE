@@ -2,7 +2,7 @@
  * ProjectBinSlots.cpp — Slot implementations for ProjectBin.
  * Extracted from ProjectBin.cpp (modularization phase).
  *
- * Contains: onFilterChanged, onSearchChanged, onZoomChanged,
+ * Contains: onSearchChanged, onZoomChanged,
  * onItemDoubleClicked, onListItemDoubleClicked, setListView,
  * openBinTab, onBinTabChanged, onBinTabCloseRequested, revealByPath
  */
@@ -26,23 +26,6 @@
 #include <functional>
 
 namespace rt {
-
-void ProjectBin::onFilterChanged(int index)
-{
-    switch (index)
-    {
-    case 0: m_activeType = MediaType::Unknown; break; // All
-    case 1: m_activeType = MediaType::Video;   break;
-    case 2: m_activeType = MediaType::Image;   break;
-    case 3: m_activeType = MediaType::Audio;   break;
-    case 4: m_activeType = MediaType::Spine;   break;
-    default: m_activeType = MediaType::Unknown; break;
-    }
-
-    m_grid->setTypeFilter(m_activeType);
-    m_grid->loadVisibleThumbnails();
-    syncListView();
-}
 
 void ProjectBin::onSearchChanged(const QString& text)
 {

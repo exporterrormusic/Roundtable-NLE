@@ -11,11 +11,11 @@
  *   1. BGRA passthrough: when the source is already BGRA at target size,
  *      row-copy honoring the source linesize.
  *   2. Otherwise sws_scale → BGRA with a cached SwsContext (recreated only
- *      when src/dst dims or src format change) and BT.709 limited→full
- *      colorspace pinned for non-RGB sources — every producer (GPU
- *      Nv12Converter shaders, prefetch, loop pre-decode, urgent decode)
- *      must yield the SAME RGB for the same frame or the frame cache mixes
- *      colorspaces and playback flickers in brightness/saturation.
+ *      when src/dst dims or src format change) and the source's own matrix
+ *      and range for non-RGB sources — every producer (GPU Nv12Converter
+ *      shaders, prefetch, loop pre-decode, urgent decode) must yield the
+ *      SAME RGB for the same frame or the frame cache mixes colorspaces and
+ *      playback flickers in brightness/saturation.
  *   3. Clears transparent-pixel RGB for native-alpha (non-packed) sources
  *      so GPU linear filtering can't bleed stale color into visible edges.
  *   4. Chroma-keys GREEN-suffixed media and H264_Green cache entries.

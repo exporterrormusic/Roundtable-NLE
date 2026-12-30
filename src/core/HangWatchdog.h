@@ -5,10 +5,13 @@
  * (main.cpp drives heartbeat() from a QTimer).  When the heartbeat goes
  * stale for kStallThreshold, the watchdog briefly suspends the UI thread,
  * unwinds its stack, and appends the symbolized frames to crash_log.txt
- * ("UI HANG ..." entries).  While the stall lasts it re-samples every
- * kResampleInterval (up to kMaxSamples), then logs the total duration once
- * the heartbeat resumes.  A hang that recovers on its own otherwise leaves
- * no trace at all — perf_log just goes quiet.
+ * ("UI HANG ..." entries).  The UI thread often waits for another thread, so
+ * the first report also says what every thread in the ThreadRegistry was
+ * doing: its stack, or one line with the function that waits for work.
+ * While the stall lasts it re-samples the UI thread every kResampleInterval
+ * (up to kMaxSamples), then logs the total duration once the heartbeat
+ * resumes.  A hang that recovers on its own otherwise leaves no trace at
+ * all — perf_log just goes quiet.
  *
  * Windows x64 only; start()/heartbeat()/stop() are no-ops elsewhere.
  * Disabled while a debugger is attached (breakpoints look like hangs).

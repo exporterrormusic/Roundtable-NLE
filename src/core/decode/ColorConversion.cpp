@@ -7,9 +7,7 @@
  *   - the CPU sws_scale path (ConvertDecodedFrame.cpp), which maps `matrix`
  *     to an SWS_CS_* coefficients table and `fullRange` to the swscale src
  *     range, and
- *   - the GPU convert gate (MediaPoolPrefetchConvertGpu.cpp), which only runs
- *     the BT.709-limited-SDR compute shaders when `isGpuShaderDefault` holds
- *     and otherwise defers to the CPU path.
+ *   - the GPU path (Nv12Converter), which hands both to its shaders.
  *
  * Both producers asking the SAME function the SAME question is what keeps a
  * clip's frames from mixing colourspaces across the GPU/CPU cache boundary.
@@ -54,15 +52,6 @@ ColorConversion resolveColorConversion(const VideoStreamInfo& info) noexcept
     // ── Transfer (HDR detection) ────────────────────────────────────────
     c.isHdr = (info.colorTransfer == ColorTransfer::PQ ||
                info.colorTransfer == ColorTransfer::HLG);
-
-    // ── GPU-shader default gate ─────────────────────────────────────────
-    // The NV12 / YUV420P / P010 / YUVA444P12 compute shaders hardcode the
-    // BT.709 matrix, studio-swing (limited→full) range expansion, and an SDR
-    // transfer.  The GPU convert path may only run when the source matches
-    // all three; anything else takes the CPU sws_scale path, which honours
-    // `matrix`/`fullRange` (and, later, will tone-map `isHdr` — 4.1c).
-    c.isGpuShaderDefault =
-        (c.matrix == ColorMatrix::BT709 && !c.fullRange && !c.isHdr);
 
     return c;
 }

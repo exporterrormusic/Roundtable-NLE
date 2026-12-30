@@ -56,7 +56,7 @@ public:
                       QSize size, Callback callback);
 
     /// Live-request channels (see header comment).
-    enum Channel : int { Playback = 0, HoverScrub = 1, Player = 2 };
+    enum Channel : int { Playback = 0, HoverScrub = 1, Player = 2, Framing = 3 };
 
     /// Frame for live preview; replaces the channel's pending live request.
     void requestLive(QObject* receiver, const std::string& path, double timeSec,
@@ -64,6 +64,11 @@ public:
 
     /// Frame rate of `path` once any request has opened it, else 0.
     [[nodiscard]] double knownFps(const std::string& path) const;
+
+    [[nodiscard]] double knownDuration(const std::string& path) const;
+
+    /// Native content size, populated by the decoder worker for this file revision.
+    [[nodiscard]] QSize knownSize(const std::string& path) const;
 
     /// True for file extensions Audio Sync treats as video sources.
     [[nodiscard]] static bool isVideoFile(const std::string& path);
@@ -85,6 +90,7 @@ private:
         Callback          callback;
         std::string       cacheKey;   // empty for live requests
         std::string       sourceKey;  // path + file revision, never reuse a replaced file
+        bool reportFailure{};
     };
     struct DecoderSlot;
 
@@ -107,7 +113,9 @@ private:
 
     // Guarded by m_mutex.
     std::unordered_map<std::string, QImage> m_stillCache;
-    std::unordered_map<std::string, double> m_fps;
+    std::unordered_map<std::string, double> m_fps, m_durations;
+    std::unordered_map<std::string, QSize> m_sizes;
+    qsizetype m_stillBytes{0};
     std::deque<std::string>                 m_stillCacheOrder;
 };
 

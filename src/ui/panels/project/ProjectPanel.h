@@ -136,13 +136,13 @@ public:
     /// Remove the thumbnail for a project, resetting it to the placeholder.
     void removeThumbnailForProject(const QString& projectName, const QString& filePath = {});
 
-    /// Set a thumbnail from raw BGRA pixel data (used by auto-capture on save).
-    void setThumbnailFromPixels(const QString& projectName, const uint8_t* bgra,
-                                uint32_t width, uint32_t height, const QString& filePath = {});
-
-    /// Set a thumbnail from a QImage (used by viewport grab).
-    void setThumbnailFromImage(const QString& projectName, const QImage& image,
-                               const QString& filePath = {});
+    /// Where a project's managed thumbnail belongs; empty if it can't have one.
+    [[nodiscard]] QString thumbnailPathForProject(const QString& projectName,
+                                                  const QString& filePath) const;
+    /// Write a managed thumbnail there. Any thread; then refreshThumbnail().
+    [[nodiscard]] static bool writeThumbnail(const QString& path, QImage image);
+    /// Show a project's new thumbnail in the lists.
+    void refreshThumbnail(const QString& projectFile);
     /// Read the managed sidecar first. Legacy images are display-only.
     [[nodiscard]] static QImage readThumbnail(const QString& filePath);
     [[nodiscard]] static bool isProjectThumbnail(const QString& imagePath);
@@ -177,7 +177,6 @@ private slots:
     void onCreateClicked();
     void onSearchTextChanged(const QString& text);
     void onSortChanged(int index);
-    void onFileTreeDoubleClicked(const QModelIndex& index);
     void onOpenListItemDoubleClicked(QListWidgetItem* item);
 
 private:
@@ -204,7 +203,6 @@ private:
     void applyProjectColumnWidths();
     void applyNewPanelResponsiveLayout();
     void populateOpenList();
-    QString thumbnailPathForProject(const QString& projectName, const QString& filePath) const;
     void rebuildRecentPathButtons();
     void addRecentSaveLocation(const QString& path);
 

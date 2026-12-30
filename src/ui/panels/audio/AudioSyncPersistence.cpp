@@ -319,8 +319,7 @@ void AudioSync::restoreProjectState(const QString& projectName)
         m_restoring = false;
         updateWorkflowState();
         if (session().script) {
-            // Rebuild the Match-tab character filter list; restoreSession()
-            // does not do this, so without it the Match tab shows no characters.
+            // Restore the character filter before rebuilding the script rows.
             populateCharacterTabs();
             if (isVisible()) {
                 populateCards();      // <-- also calls populateLeftList() internally
@@ -331,8 +330,6 @@ void AudioSync::restoreProjectState(const QString& projectName)
         } else {
             populateLeftList();
         }
-        if (!session().clips.empty() && session().syncDone)
-            showAudioSidePanel(3);
 
         return;
     }
@@ -434,8 +431,6 @@ void AudioSync::restoreProjectState(const QString& projectName)
 
     updateWorkflowState();
     if (session().script) {
-        // Rebuild the Match-tab character filter list (see restoreProjectState
-        // multi-session path above for why this is required).
         populateCharacterTabs();
         if (isVisible()) {
             populateCards();      // <-- also calls populateLeftList() internally
@@ -446,8 +441,6 @@ void AudioSync::restoreProjectState(const QString& projectName)
     } else {
         populateLeftList();
     }
-    if (!session().clips.empty() && session().syncDone)
-        showAudioSidePanel(3);
     emit voiceContextChanged();
 }
 
@@ -846,8 +839,9 @@ try {
         }
     }
     if (prepareScripts) {
-        for (auto& [key, s] : decoded->sessions)
+        for (auto& [key, s] : decoded->sessions) {
             if (!prepareScript(s, budget)) return {};
+        }
     }
     return decoded;
 } catch (const std::exception& e) {
@@ -889,6 +883,8 @@ void AudioSync::installDecodedBlob(std::unique_ptr<DecodedAudioSync> decoded)
     detachTranscriptionRun();
     clearCurrentSession();
     m_pendingSessionName.clear();
+    for (auto& [key, s] : decoded->sessions)
+        if (s.script && s.script->isShotScript()) s.pipeline.direct.pinLooks();
     m_sessions->install(std::move(*decoded));
     refreshBoundSession();
 }
@@ -925,7 +921,6 @@ void AudioSync::refreshBoundSession()
         populateLeftList();
     }
     refreshTranscribeFileList();
-    if (!session().clips.empty() && session().syncDone) showAudioSidePanel(3);
     emit voiceContextChanged();
 }
 

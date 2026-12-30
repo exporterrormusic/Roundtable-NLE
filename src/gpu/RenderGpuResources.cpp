@@ -3,7 +3,6 @@
 #include "Compositor.h"
 #include "EffectProcessor.h"
 #include "GpuContext.h"
-#include "Nv12Converter.h"
 #include "SpineRenderer.h"
 #include "TransitionRenderer.h"
 
@@ -112,7 +111,6 @@ void RenderGpuResources::shutdown(GpuTeardownMode mode)
 
     // Every helper-specific asynchronous path is now drained. Custom shared
     // deleters perform scoped teardown when the final lease is released.
-    (void)m_nv12Converters.clear();
     (void)m_spineRenderers.clear();
     (void)m_transitionRenderers.clear();
     (void)m_effectProcessors.clear();
@@ -132,8 +130,7 @@ RenderGpuResources::generationCacheStats() const noexcept
         m_compositors.stats(),
         m_effectProcessors.stats(),
         m_spineRenderers.stats(),
-        m_transitionRenderers.stats(),
-        m_nv12Converters.stats()
+        m_transitionRenderers.stats()
     };
 }
 
@@ -257,37 +254,6 @@ std::shared_ptr<SpineRenderer> RenderGpuResources::spineRenderer(
     spdlog::info("RenderGpuResources: isolated Spine generation created "
                  "({}x{}, key='{}', resident={}, retired={})", width, height,
                  contentKey, m_spineRenderers.size(), retired.size());
-    return result;
-}
-
-std::shared_ptr<Nv12Converter> RenderGpuResources::nv12Converter(
-    uint32_t width, uint32_t height)
-{
-    if (!m_initialized)
-        return nullptr;
-
-    const uint64_t key = sizeKey(width, height);
-    if (auto cached = m_nv12Converters.find(key))
-        return cached;
-
-    auto converter = makeScopedHelper<Nv12Converter>();
-    Nv12ConverterConfig config{};
-    config.width = width;
-    config.height = height;
-    auto& ctx = GpuContext::get();
-    if (!converter->init(ctx.device(), ctx.allocator(), m_computeCommandPool,
-                         m_computeQueue, config)) {
-        spdlog::warn("RenderGpuResources: isolated NV12 converter init failed ({}x{})",
-                     width, height);
-        return nullptr;
-    }
-
-    auto result = converter;
-    const auto retired = m_nv12Converters.insert(
-        key, std::move(converter), estimatedGpuImageBytes(width, height, 6, 2));
-    spdlog::info("RenderGpuResources: isolated NV12 converter created "
-                 "({}x{}, resident={}, retired={})", width, height,
-                 m_nv12Converters.size(), retired.size());
     return result;
 }
 

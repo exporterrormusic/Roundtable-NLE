@@ -4,6 +4,7 @@
 
 #include "HangWatchdog.h"
 #include "CrashHandler.h"
+#include "threading/ThreadRegistry.h"
 
 #include <spdlog/spdlog.h>
 
@@ -12,7 +13,9 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32) && defined(_M_X64)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -53,7 +56,7 @@ DWORD                 g_uiThreadId{0};
 std::jthread          g_thread;
 std::mutex            g_lifecycleMutex;
 
-// Suspend the UI thread, unwind its stack into `frames`, resume it.
+// Suspend the thread, unwind its stack into `frames`, resume it.
 // Only PODs here: __try cannot coexist with C++ unwinding in one function.
 // No heap, no locks, no dbghelp while the thread is suspended — it may
 // hold the heap or loader lock, and touching either would deadlock us.
@@ -90,6 +93,19 @@ int captureThreadStack(HANDLE thread, DWORD64* frames, int maxFrames) noexcept
 
     ResumeThread(thread);
     return n;
+}
+
+// Innermost frame first; empty when the thread has ended.
+std::vector<DWORD64> stackOf(DWORD threadId)
+{
+    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
+                                   | THREAD_QUERY_INFORMATION,
+                               FALSE, threadId);
+    if (!thread) return {};
+    DWORD64 frames[kMaxFrames] = {};
+    const int n = captureThreadStack(thread, frames, kMaxFrames);
+    CloseHandle(thread);
+    return {frames, frames + n};
 }
 
 std::string moduleNameFor(DWORD64 addr, HMODULE* outModule)
@@ -132,21 +148,25 @@ bool ensureSymbols()
     return ok;
 }
 
-std::string describeFrame(int index, DWORD64 addr)
+std::string symbolName(DWORD64 addr)
+{
+    if (!ensureSymbols()) return {};
+    struct { SYMBOL_INFO info; char name[256]; } sym{};
+    sym.info.SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym.info.MaxNameLen   = sizeof(sym.name);
+    DWORD64 displacement  = 0;
+    return SymFromAddr(GetCurrentProcess(), addr, &displacement, &sym.info)
+               ? sym.info.Name : std::string{};
+}
+
+std::string describeAddress(DWORD64 addr)
 {
     HMODULE mod = nullptr;
     const std::string modName = moduleNameFor(addr, &mod);
 
-    std::string symName;
+    const std::string symName = symbolName(addr);
     std::string lineInfo;
     if (ensureSymbols()) {
-        struct { SYMBOL_INFO info; char name[256]; } sym{};
-        sym.info.SizeOfStruct = sizeof(SYMBOL_INFO);
-        sym.info.MaxNameLen   = sizeof(sym.name);
-        DWORD64 displacement  = 0;
-        if (SymFromAddr(GetCurrentProcess(), addr, &displacement, &sym.info))
-            symName = sym.info.Name;
-
         IMAGEHLP_LINE64 line{};
         line.SizeOfStruct = sizeof(line);
         DWORD lineDisp = 0;
@@ -160,7 +180,7 @@ std::string describeFrame(int index, DWORD64 addr)
     }
 
     char buf[160];
-    std::snprintf(buf, sizeof(buf), "  [%2d] %s+0x%llX", index, modName.c_str(),
+    std::snprintf(buf, sizeof(buf), "%s+0x%llX", modName.c_str(),
                   static_cast<unsigned long long>(
                       mod ? addr - reinterpret_cast<DWORD64>(mod) : addr));
     std::string out = buf;
@@ -169,32 +189,69 @@ std::string describeFrame(int index, DWORD64 addr)
     return out;
 }
 
-void logStackSample(HANDLE uiThread, uint64_t stalledMs, int sampleIndex)
+void writeStack(const std::string& header, const std::vector<DWORD64>& frames)
 {
-    DWORD64 frames[kMaxFrames] = {};
-    const int n = captureThreadStack(uiThread, frames, kMaxFrames);
+    CrashHandler::writeCrashLog(header + " (" + std::to_string(frames.size()) + " frames):");
+    int index = 0;
+    for (const DWORD64 addr : frames) {
+        char number[16];
+        std::snprintf(number, sizeof(number), "  [%2d] ", index++);
+        CrashHandler::writeCrashLog(number + describeAddress(addr));
+    }
+}
 
-    char header[160];
+// Our function that waits on a condition variable, 0 if the thread is busy
+// with something else. The wait itself takes the innermost few frames.
+DWORD64 waitingFunction(const std::vector<DWORD64>& frames)
+{
+    const HMODULE program = GetModuleHandleW(nullptr);
+    bool waits = false;
+    for (size_t i = 0; i < frames.size() && (waits || i < 6); ++i) {
+        const std::string symbol = symbolName(frames[i]);
+        if (!waits) {
+            waits = symbol.find("SleepConditionVariable") != std::string::npos;
+            continue;
+        }
+        HMODULE module = nullptr;
+        moduleNameFor(frames[i], &module);
+        if (module == program && !std::string_view(symbol).starts_with("std::"))
+            return frames[i];
+    }
+    return 0;
+}
+
+void logOtherThreads()
+{
+    const auto threads = ThreadRegistry::tryLive();
+    if (!threads) {
+        CrashHandler::writeCrashLog("UI HANG: other threads unknown, the registry is locked");
+        return;
+    }
+    for (const ThreadRegistry::Entry& thread : *threads) {
+        if (thread.osThread == 0 || thread.osThread == g_uiThreadId) continue;
+        const std::vector<DWORD64> frames = stackOf(thread.osThread);
+        if (frames.empty()) continue;
+        const std::string header = "UI HANG: meanwhile '" + thread.name + "'";
+        if (const DWORD64 waiting = waitingFunction(frames))
+            CrashHandler::writeCrashLog(header + " waits in " + describeAddress(waiting));
+        else
+            writeStack(header, frames);
+    }
+}
+
+void logStackSample(uint64_t stalledMs, int sampleIndex)
+{
+    const std::vector<DWORD64> frames = stackOf(g_uiThreadId);
+    char header[128];
     std::snprintf(header, sizeof(header),
-                  "UI HANG: main thread unresponsive for %.1fs (sample %d, %d frames):",
-                  stalledMs / 1000.0, sampleIndex, n);
+                  "UI HANG: main thread unresponsive for %.1fs, sample %d",
+                  stalledMs / 1000.0, sampleIndex);
     spdlog::warn("[UI-HANG] {}", header);
-    CrashHandler::writeCrashLog(header);
-    for (int i = 0; i < n; ++i)
-        CrashHandler::writeCrashLog(describeFrame(i, frames[i]));
+    writeStack(header, frames);
 }
 
 void watchdogLoop(std::stop_token stop)
 {
-    HANDLE uiThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
-                                     | THREAD_QUERY_INFORMATION,
-                                 FALSE, g_uiThreadId);
-    if (!uiThread) {
-        spdlog::warn("HangWatchdog: OpenThread failed ({}) — disabled",
-                     GetLastError());
-        return;
-    }
-
     bool     inStall        = false;
     uint64_t stallStartMs   = 0;   // heartbeat time the stall began from
     uint64_t nextSampleAtMs = 0;
@@ -232,12 +289,11 @@ void watchdogLoop(std::stop_token stop)
             nextSampleAtMs = now;
         }
         if (samples < kMaxSamples && now >= nextSampleAtMs) {
-            logStackSample(uiThread, stalled, ++samples);
+            logStackSample(stalled, ++samples);
+            if (samples == 1) logOtherThreads();
             nextSampleAtMs = now + kResampleIntervalMs;
         }
     }
-
-    CloseHandle(uiThread);
 }
 
 } // namespace
@@ -269,20 +325,7 @@ void HangWatchdog::logUiThreadStack(const char* header)
 {
     const DWORD uiThreadId = g_uiThreadId;
     if (uiThreadId == 0 || uiThreadId == GetCurrentThreadId()) return;
-    HANDLE uiThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
-                                     | THREAD_QUERY_INFORMATION,
-                                 FALSE, uiThreadId);
-    if (!uiThread) return;
-
-    DWORD64 frames[kMaxFrames] = {};
-    const int n = captureThreadStack(uiThread, frames, kMaxFrames);
-    CloseHandle(uiThread);
-
-    char line[192];
-    std::snprintf(line, sizeof(line), "%s (%d frames):", header, n);
-    CrashHandler::writeCrashLog(line);
-    for (int i = 0; i < n; ++i)
-        CrashHandler::writeCrashLog(describeFrame(i, frames[i]));
+    writeStack(header, stackOf(uiThreadId));
 }
 
 #else  // !RT_HANG_WATCHDOG_ENABLED

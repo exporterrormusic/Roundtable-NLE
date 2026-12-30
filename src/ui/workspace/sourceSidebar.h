@@ -1,9 +1,78 @@
 #pragma once
 #include "panels/audio/AudioSync.h"
+#include "Settings.h"
 #include <QtWidgets>
 #include "panels/audio/SpeakerChoices.h"
 namespace review
 {
+// The outer sidebar scrolls. A grip can grow this list even when the
+// recording and transcription controls already occupy their minimum sizes.
+class ScriptHeightGrip final : public QWidget
+{
+    static constexpr int row = 48;
+    static constexpr int initial = 3 * row + 8;
+    static constexpr auto key = "ScriptSync/SessionListHeight";
+    QListWidget* list;
+    int origin{}, startHeight{};
+
+    void resizeList(int height)
+    {
+        list->setFixedHeight(qBound(row + 8, height, 32 * row + 8));
+    }
+    void save() const { rt::appSettings().setValue(key, list->height()); }
+
+public:
+    explicit ScriptHeightGrip(QListWidget* sessions) : list(sessions)
+    {
+        setObjectName("ScriptHeightGrip");
+        setAccessibleName(tr("Resize script list"));
+        setToolTip(tr("Drag to resize scripts. Double-click to reset."));
+        setCursor(Qt::SizeVerCursor);
+        setFocusPolicy(Qt::StrongFocus);
+        setFixedHeight(14);
+        resizeList(rt::appSettings().value(key, initial).toInt());
+    }
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.fillRect(0, 6, width(), 1, QColor("#383e47"));
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(underMouse() || hasFocus() ? "#91c4ff" : "#76879b"));
+        p.drawRoundedRect(width()/2 - 23, 5, 46, 4, 2, 2);
+    }
+    void enterEvent(QEnterEvent*) override { update(); }
+    void leaveEvent(QEvent*) override { update(); }
+    void mousePressEvent(QMouseEvent* e) override
+    {
+        if (e->button() != Qt::LeftButton) return;
+        origin = qRound(e->globalPosition().y());
+        startHeight = list->height();
+    }
+    void mouseMoveEvent(QMouseEvent* e) override
+    {
+        if (e->buttons() & Qt::LeftButton)
+            resizeList(startHeight + qRound(e->globalPosition().y()) - origin);
+    }
+    void mouseReleaseEvent(QMouseEvent* e) override
+    {
+        if (e->button() == Qt::LeftButton) save();
+    }
+    void mouseDoubleClickEvent(QMouseEvent* e) override
+    {
+        if (e->button() != Qt::LeftButton) return;
+        resizeList(initial);
+        save();
+        mousePressEvent(e);
+    }
+    void keyPressEvent(QKeyEvent* e) override
+    {
+        if (e->key() == Qt::Key_Up) resizeList(list->height() - row);
+        else if (e->key() == Qt::Key_Down) resizeList(list->height() + row);
+        else return QWidget::keyPressEvent(e);
+        save();
+    }
+};
+
 // The existing controls retain the AudioSync session, import, playback and job handlers.
 // There is only one visible list. Clear Selected still reads the transcription model's current item.
 class SourceSidebar final : public QScrollArea
@@ -134,8 +203,8 @@ class SourceSidebar final : public QScrollArea
         auto sessions = script->findChild<QListWidget *>();
         files = media->findChild<QListWidget *>();
         transcripts = tx->findChild<QListWidget *>();
-        files->setObjectName("SharedRecordings");
         sessions->setObjectName("ScriptSessions");
+        files->setObjectName("SharedRecordings");
         auto load = button(script, "Load Script"), importButton = button(media, "Import Media Files..."),
              sortButton = button(media, "Remove Selected");
         auto model = tx->findChild<QComboBox *>(), sort = media->findChild<QComboBox *>();
@@ -167,13 +236,13 @@ class SourceSidebar final : public QScrollArea
         auto hint = format->findChild<QLabel *>()->text();
         connect(help, &QPushButton::clicked, this,
                 [help, hint] { QWhatsThis::showText(help->mapToGlobal(help->rect().bottomLeft()), hint, help); });
-        sessions->setFixedHeight(64);
+        auto* heightGrip = new ScriptHeightGrip(sessions);
         sessions->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         sessions->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
         sessions->setToolTip("Choose a script. Right-click to rename, refresh or remove it.");
         body->addWidget(sessions);
+        body->addWidget(heightGrip);
         body->addWidget(scriptStatus);
-        line();
         auto mediaHeader = row();
         mediaHeader->addWidget(heading("Recordings"));
         mediaHeader->addStretch();
@@ -189,6 +258,12 @@ class SourceSidebar final : public QScrollArea
             "QListWidget{background:#191c21;border:1px solid #353b44;outline:none;}QListWidget::item{border-bottom:1px "
             "solid #393e46;padding:2px 5px;}QListWidget::item:selected{background:#30435b;}");
         body->addWidget(files, 1);
+        if (auto* framing = a->findChild<QPushButton*>("videoFraming")) {
+            const bool available = !framing->isHidden();
+            body->addWidget(framing);
+            framing->setMinimumHeight(32);
+            framing->setVisible(available);
+        }
         speakerRow = new QWidget;
         auto speakerLayout = new QHBoxLayout(speakerRow);
         speakerLayout->setContentsMargins(0,0,0,0);

@@ -12,9 +12,6 @@
 #include <QMessageBox>
 #include <QSaveFile>
 
-#include <limits>
-#include <spdlog/spdlog.h>
-
 namespace rt {
 namespace {
 
@@ -23,7 +20,9 @@ QString sidecar(const QString& projectPath)
     return projectPath + QStringLiteral(".thumbnail.png");
 }
 
-bool writeThumbnail(const QString& path, QImage image)
+} // namespace
+
+bool ProjectPanel::writeThumbnail(const QString& path, QImage image)
 {
     if (path.isEmpty() || image.isNull()) return false;
     if (image.width() > 480)
@@ -40,13 +39,11 @@ bool writeThumbnail(const QString& path, QImage image)
     // Never let QSaveFile follow a symlink or replace an unrelated image
     // that happens to use our sidecar name.
     if (library::isLinked(path) ||
-        (QFileInfo::exists(path) && !ProjectPanel::isProjectThumbnail(path))) return false;
+        (QFileInfo::exists(path) && !isProjectThumbnail(path))) return false;
     QSaveFile file(path);
     file.setDirectWriteFallback(false);
     return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
 }
-
-} // namespace
 
 bool ProjectPanel::isProjectThumbnail(const QString& imagePath)
 {
@@ -108,30 +105,6 @@ void ProjectPanel::setThumbnailForProject(const QString& projectName, const QStr
         QMessageBox::warning(this, tr("Set Thumbnail"),
             tr("Could not save this thumbnail. Check the selected image and destination.\n\n%1")
                 .arg(QDir::toNativeSeparators(path)));
-        return;
-    }
-    rebuildTable();
-    if (m_sidePanelMode == SidePanelMode::Open) populateOpenList();
-}
-
-void ProjectPanel::setThumbnailFromPixels(const QString& projectName, const uint8_t* bgra,
-                                           uint32_t width, uint32_t height, const QString& filePath)
-{
-    constexpr auto maxDimension = static_cast<uint32_t>(std::numeric_limits<int>::max());
-    if (!bgra || !width || !height || width > maxDimension / 4 || height > maxDimension) return;
-    const QImage image(bgra, static_cast<int>(width), static_cast<int>(height),
-                       static_cast<int>(width * 4), QImage::Format_ARGB32);
-    setThumbnailFromImage(projectName, image, filePath);
-}
-
-void ProjectPanel::setThumbnailFromImage(const QString& projectName, const QImage& image,
-                                         const QString& filePath)
-{
-    const auto project = filePath.isEmpty() ? projectFilePath(projectName) : filePath;
-    if (image.isNull() || !library::isManagedProject(m_projectsDir, project)) return;
-    const auto path = thumbnailPathForProject(projectName, project);
-    if (!writeThumbnail(path, image)) {
-        spdlog::warn("ProjectPanel: Could not save thumbnail to '{}'", path.toStdString());
         return;
     }
     rebuildTable();

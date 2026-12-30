@@ -48,6 +48,7 @@
 #include "panels/timeline/ShortcutController.h"
 #include "panels/timeline/ShotSwitchController.h"
 #include "panels/timeline/SnapshotSync.h"
+#include "panels/timeline/StillRenderer.h"
 #include "panels/timeline/TimelinePanel.h"
 
 #include "panels/effects/ColorGradingPanel.h"
@@ -118,6 +119,10 @@ TimelineWorkspace::TimelineWorkspace(QWidget* parent)
           /*revalidatePanelClipBindings=*/[this] { revalidatePanelClipBindings(); },
       }))
     , m_compositeService(std::make_unique<CompositeService>())
+    , m_stills(std::make_unique<StillRenderer>(StillRenderer::Config{
+          /*render=*/ [this](const RenderRequest& request) { return compositeFrame(request); },
+          /*playing=*/[this] { return m_playbackController && m_playbackController->isPlaying(); },
+      }))
 {
     setObjectName("TimelineWorkspace");
 
@@ -293,6 +298,8 @@ TimelineWorkspace::~TimelineWorkspace()
     if (m_mediaWatch)
         m_mediaWatch->shutdown();
     cancelAndJoinBackgroundMediaWarmups();
+    m_stills.reset();
+    if (m_sourceMonitor) m_sourceMonitor->finishDrawing();
 
     // Stop timers before destroying members
     if (m_meterTimer) {

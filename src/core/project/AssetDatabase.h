@@ -78,16 +78,6 @@ public:
     AssetDatabase();
     ~AssetDatabase();
 
-    /// Scan a directory for assets and add them to the database
-    void scanDirectory(const std::filesystem::path& dir);
-
-    /// Detect and import image sequences in a directory.
-    /// Groups numbered image files (e.g. frame_0001.png) into single ImageSequence assets.
-    void scanImageSequences(const std::filesystem::path& dir);
-
-    /// Scan the characters directory specifically
-    void scanCharacters(const std::filesystem::path& charDir);
-
     /// Look up an asset by ID
     [[nodiscard]] const AssetEntry* findById(uint64_t id) const;
     [[nodiscard]] AssetEntry* findById(uint64_t id);
@@ -97,9 +87,6 @@ public:
 
     /// Look up assets by type
     [[nodiscard]] std::vector<const AssetEntry*> findByType(AssetType type) const;
-
-    /// Look up a character by name
-    [[nodiscard]] const CharacterAsset* findCharacter(const std::string& name) const;
 
     /// Get all known characters
     [[nodiscard]] const std::vector<CharacterAsset>& characters() const noexcept;

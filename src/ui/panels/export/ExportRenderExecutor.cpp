@@ -81,6 +81,7 @@ void ExportRenderExecutor::beginRun(
     const bool initialized = QMetaObject::invokeMethod(
         m_dispatchTarget,
         [this, session = std::move(session)]() mutable {
+            ThreadRegistry::runsHere(m_renderThreadRegistryId);
             m_session = std::move(session);
         },
         Qt::BlockingQueuedConnection);
@@ -279,8 +280,8 @@ std::shared_future<RenderResult> ExportRenderExecutor::submit(
                         RenderResultStatus::Failed, tick,
                         "export compositor callback is unavailable");
                 }
-                // An NV12 export frame (CachedFrame::nv12) has no BGRA to fetch.
-                if (result.frame && !result.frame->hasNv12())
+                // A frame made for the encoder alone has no BGRA to fetch.
+                if (result.frame && !result.frame->hasNv12() && !result.frame->hasRgba16f())
                     result.frame->ensurePixels();
                 promise->set_value(std::move(result));
             } catch (...) {
@@ -370,7 +371,8 @@ RenderResult ExportRenderExecutor::render(
 
     if (result.status != RenderResultStatus::Canceled &&
         (!result.frame ||
-         (result.frame->pixels.empty() && !result.frame->hasNv12()))) {
+         (result.frame->pixels.empty() && !result.frame->hasNv12() &&
+          !result.frame->hasRgba16f()))) {
         spdlog::warn(
             "ExportRenderExecutor: pipeline returned empty pixels at tick={}",
             tick);

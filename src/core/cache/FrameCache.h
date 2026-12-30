@@ -148,16 +148,15 @@ struct CachedFrame
     /// 8-bit frame (the overwhelming majority) leaves this untouched.
     uint8_t  depth{8};
 
-    /// Export 16F passthrough payload (Phase 4.2).  When non-empty (and
-    /// depth==16), this frame ALSO carries the source picture as RGBA16F
-    /// (4 IEEE-754 binary16 halfs/px, straight RGBA, non-linear BT.709
-    /// R'G'B') for the encoder's encodeFrame16f — real 10-bit export that
-    /// bypasses the 8-bit BGRA compositor.  `pixels` still holds an 8-bit BGRA
-    /// copy (dithered from the 16F) so display / export-preview consumers work
-    /// unchanged.  Only CompositeService::tryBuild16fPassthrough sets this; it
-    /// is NEVER written to the 8-bit disk / segment caches.
+    /// Export 16F passthrough payload (Phase 4.2; depth is 16 then): the
+    /// source picture as RGBA16F (4 IEEE-754 binary16 halfs/px, straight
+    /// RGBA, non-linear R'G'B') for the encoder's encodeFrame16f — real
+    /// 10-bit export that bypasses the 8-bit BGRA compositor.  When set,
+    /// `pixels` is empty: the frame exists only for the encoder and never
+    /// enters a cache.  Only MediaPool::getDeepColorFrame makes these.
     std::vector<uint8_t> rgba16f;
     uint32_t rgba16fStride{0};   ///< bytes per row of `rgba16f` (= width*8).
+    [[nodiscard]] bool hasRgba16f() const noexcept { return !rgba16f.empty(); }
 
     /// Export NV12 payload: the composite converted on the GPU for an 8-bit
     /// 4:2:0 encoder (RgbToNv12Converter; BT.709 limited range). A Y plane of
@@ -372,19 +371,6 @@ public:
     /// Check if a frame is cached without promoting it in LRU order.
     [[nodiscard]] bool contains(uint64_t mediaId, int64_t frameNumber,
                                  ResolutionTier tier = ResolutionTier::Full) const;
-
-    /// Return any cached frame for this media/tier, preferring the
-    /// closest frame number to `preferFrame` that is <= preferFrame
-    /// (then falling back to the closest any-direction match).  Does
-    /// NOT promote the entry in LRU order.  Returns nullptr if no
-    /// frames are cached for this media at this tier.
-    ///
-    /// Used by the compositor as a sticky last-good-frame fallback when
-    /// the exact requested frame has not yet been decoded — preferable
-    /// to skipping the layer entirely (which causes a visible pop-out).
-    [[nodiscard]] std::shared_ptr<CachedFrame> getNearestBefore(
-        uint64_t mediaId, int64_t preferFrame,
-        ResolutionTier tier = ResolutionTier::Full) const;
 
     // ── Playhead tracking (for smart eviction) ──────────────────────────
 

@@ -20,6 +20,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "decode/PlanarFormat.h"
 #include "decode/VideoDecoder.h"
 #include "PresentationTime.h"
 #include "PathUtils.h"
@@ -33,6 +34,7 @@ extern "C" {
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <set>
 
 #ifdef _WIN32
@@ -443,6 +445,7 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
     // keyframeShowDelay().  Skipped where it can't help: VFR (frame numbers
     // aren't times), intra-only (every frame is a keyframe).
     m_info.keyframes.reset();
+    bool everyPictureIsKey = false;
     if (!m_info.isVFR && m_info.fps > 0.0) {
         const int entries = avformat_index_get_entries_count(vs);
         std::vector<int64_t> keyFrames;
@@ -465,13 +468,34 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
             for (size_t i = 0; i < keyFrames.size(); ++i)
                 keyFrames[i] = std::max<int64_t>(
                     0, keyFrames[i] + (i == 0 ? firstDelay : delay));
+            // A short final GOP may have fewer B-frames than the ones we
+            // probed. Its presentation delay cannot put the last keyframe
+            // past the last picture. Only trust a declared frame count here,
+            // since a count estimated from the duration can be too low.
+            if (vs->nb_frames > 0)
+                keyFrames.back() = std::min(keyFrames.back(), vs->nb_frames - 1);
             m_info.keyframes = std::make_shared<const KeyframeIndex>(
                 KeyframeIndex::fromFrames(std::move(keyFrames)));
+        } else {
+            everyPictureIsKey = entries >= 2 && codecpar->video_delay == 0 &&
+                keyFrames.size() == static_cast<size_t>(entries);
         }
     }
 
     const AVCodec* codec = avcodec_find_decoder(codecpar->codec_id);
     m_info.codecName = codec ? codec->name : "unknown";
+
+    // All-intra: the codec has nothing but keyframes, the stream declares an
+    // all-intra profile (camera H.264, also in MXF, which has no index here),
+    // or the container marks every picture as a keyframe.
+    const AVCodecDescriptor* descriptor = avcodec_descriptor_get(codecpar->codec_id);
+    m_info.allIntra = m_info.frameCount > 1 &&
+        (everyPictureIsKey ||
+         (descriptor && (descriptor->props & AV_CODEC_PROP_INTRA_ONLY)) ||
+         (codecpar->codec_id == AV_CODEC_ID_H264 && codecpar->profile > 0 &&
+          (codecpar->profile & AV_PROFILE_H264_INTRA)));
+    m_info.sliceParallel = codecpar->codec_id == AV_CODEC_ID_PRORES ||
+                           codecpar->codec_id == AV_CODEC_ID_DNXHD;
 
     // ── Colour management metadata (Phase 4.1) ───────────────────────────
     // Translate the source's tagged AVColorSpace / AVColorRange / transfer
@@ -523,6 +547,7 @@ bool VideoDecoder::open(const std::filesystem::path& path, bool forceSoftware,
             static_cast<AVPixelFormat>(codecpar->format));
         depthDesc && depthDesc->nb_components > 0 && depthDesc->comp[0].depth > 0)
         m_info.bitDepth = depthDesc->comp[0].depth;
+    m_info.pixelFormat = codecpar->format;
 
     // ── Display rotation (portrait phone footage, rotated cameras) ───────
     // FFmpeg 7.x exposes the container's 3×3 display matrix as packet side
@@ -726,12 +751,10 @@ done_open:
                  m_info.fps, m_info.duration, m_info.codecName,
                  m_hwAccel ? "GPU-accelerated" : "software");
     // Colour decision (Phase 4.1): observable in the log so a wrong-colour
-    // report can be traced to the matrix/range chosen.  Warn only for YUV
-    // sources that actually take the non-default CPU sws path; everything
-    // else stays at debug.  RGB sources (PNG/BMP/rgba/gbrp/...) take the
-    // BGRA/RGBA passthrough where the YUV matrix/range never applies, so the
-    // decision is moot for them — warning would just spam the log (still
-    // images reopen per frame-grab).
+    // report can be traced to the matrix/range chosen.  Warn only for HDR,
+    // which looks flat because nothing tone-maps it.  RGB sources (PNG/BMP/
+    // rgba/gbrp/...) take the BGRA/RGBA passthrough where the YUV
+    // matrix/range never applies, so the decision is moot for them.
     {
         const ColorConversion cc = resolveColorConversion(m_info);
         const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(
@@ -740,17 +763,15 @@ done_open:
         const char* mtx = (cc.matrix == ColorMatrix::BT601)  ? "BT.601"
                         : (cc.matrix == ColorMatrix::BT2020) ? "BT.2020"
                         :                                       "BT.709";
-        if (srcIsRgb || cc.isGpuShaderDefault) {
-            spdlog::debug("VideoDecoder: '{}' colour {} {}{} ({})",
-                          pathToUtf8(path.filename()), mtx,
-                          cc.fullRange ? "full" : "limited",
-                          cc.isHdr ? " HDR" : " SDR",
-                          srcIsRgb ? "RGB passthrough" : "GPU-eligible");
+        if (srcIsRgb) {
+            spdlog::debug("VideoDecoder: '{}' colour RGB passthrough",
+                          pathToUtf8(path.filename()));
         } else {
-            spdlog::warn("VideoDecoder: '{}' colour {} {}{} — CPU sws path",
-                         pathToUtf8(path.filename()), mtx,
-                         cc.fullRange ? "full" : "limited",
-                         cc.isHdr ? " HDR(no tone-map yet)" : "");
+            spdlog::log(cc.isHdr ? spdlog::level::warn : spdlog::level::debug,
+                        "VideoDecoder: '{}' colour {} {}{}",
+                        pathToUtf8(path.filename()), mtx,
+                        cc.fullRange ? "full" : "limited",
+                        cc.isHdr ? " HDR (no tone-map yet)" : " SDR");
         }
     }
     return true;
@@ -760,6 +781,7 @@ done_open:
 
 void VideoDecoder::close()
 {
+    finishDecodeAhead();
     m_isOpen = false;
     m_hwAccel = false;
     m_currentFrame = 0;
@@ -988,6 +1010,66 @@ bool VideoDecoder::hardwareDecodesFirstPicture()
 
 // ── Software decoder init ───────────────────────────────────────────────────
 
+/// AVCodecContext::get_buffer2: puts a planar high-bit-depth picture in one
+/// block of the owner's PictureMemory (AVCodecContext::opaque). Anything else,
+/// and anything the memory has no room for, gets FFmpeg's own buffers.
+static int pictureMemoryBuffer(AVCodecContext* ctx, AVFrame* frame, int flags)
+{
+    auto* memory = static_cast<PictureMemory*>(ctx->opaque);
+    const auto format = static_cast<AVPixelFormat>(frame->format);
+    const auto planar = planarYuv(frame->format);
+    if (!memory || !planar || planar->bitDepth <= 8)
+        return avcodec_default_get_buffer2(ctx, frame, flags);
+
+    // The row lengths FFmpeg itself would use: decoders rely on the padding,
+    // and on every plane being widened together.
+    int width = frame->width, height = frame->height;
+    int align[AV_NUM_DATA_POINTERS]{};
+    avcodec_align_dimensions2(ctx, &width, &height, align);
+    int linesize[4]{};
+    for (bool aligned = false; !aligned;) {
+        if (av_image_fill_linesizes(linesize, format, width) < 0)
+            return avcodec_default_get_buffer2(ctx, frame, flags);
+        width += width & ~(width - 1);
+        aligned = true;
+        for (int i = 0; i < 4; ++i)
+            aligned = aligned && linesize[i] % std::max(1, align[i]) == 0;
+    }
+    const ptrdiff_t strides[4] = {linesize[0], linesize[1], linesize[2], linesize[3]};
+    size_t sizes[4]{};
+    if (av_image_fill_plane_sizes(sizes, format, height, strides) < 0)
+        return avcodec_default_get_buffer2(ctx, frame, flags);
+
+    constexpr size_t kPlaneAlign = 256;
+    constexpr size_t kOverread = 128;   // SIMD code may read past a plane's end
+    size_t offsets[4]{}, total = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (sizes[i] == 0) continue;
+        offsets[i] = total;
+        total += (sizes[i] + kOverread + kPlaneAlign - 1) & ~(kPlaneAlign - 1);
+    }
+
+    std::shared_ptr<uint8_t> block = memory->take(total);
+    if (!block) return avcodec_default_get_buffer2(ctx, frame, flags);
+    uint8_t* const base = block.get();
+    auto* owner = new (std::nothrow) std::shared_ptr<uint8_t>(std::move(block));
+    if (!owner) return AVERROR(ENOMEM);
+    const auto giveBack = [](void* opaque, uint8_t*) {
+        delete static_cast<std::shared_ptr<uint8_t>*>(opaque);
+    };
+    frame->buf[0] = av_buffer_create(base, total, giveBack, owner, 0);
+    if (!frame->buf[0]) {
+        delete owner;
+        return AVERROR(ENOMEM);
+    }
+    for (int i = 0; i < 4; ++i) {
+        frame->data[i]     = sizes[i] ? base + offsets[i] : nullptr;
+        frame->linesize[i] = linesize[i];
+    }
+    frame->extended_data = frame->data;
+    return 0;
+}
+
 bool VideoDecoder::initSoftwareDecoder(const char* preferredDecoderName)
 {
     AVStream* vs = m_fmtCtx->streams[m_info.videoStreamIndex];
@@ -1027,6 +1109,10 @@ bool VideoDecoder::initSoftwareDecoder(const char* preferredDecoderName)
     } else {
         m_codecCtx->thread_type = (m_maxThreads > 0)
             ? (FF_THREAD_FRAME | FF_THREAD_SLICE) : FF_THREAD_SLICE;
+    }
+    if (m_pictureMemory && (codec->capabilities & AV_CODEC_CAP_DR1)) {
+        m_codecCtx->opaque      = m_pictureMemory.get();
+        m_codecCtx->get_buffer2 = pictureMemoryBuffer;
     }
 
     ret = avcodec_open2(m_codecCtx, codec, nullptr);

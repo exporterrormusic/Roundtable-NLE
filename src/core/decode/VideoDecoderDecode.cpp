@@ -17,6 +17,7 @@ extern "C" {
 #include "PresentationTime.h"
 #include <spdlog/spdlog.h>
 #include <cstring>
+#include <system_error>
 
 namespace rt {
 
@@ -42,6 +43,7 @@ bool VideoDecoder::seek(double timeSeconds, SeekMode mode)
 {
     std::unique_lock lock(m_mutex);
     if (!m_isOpen) return false;
+    finishDecodeAhead();
 
     // Still-image fast path (single-frame JPG/PNG/etc.). FFmpeg's image2
     // demuxer can't rewind: after the lone packet is read, av_read_frame
@@ -66,7 +68,11 @@ bool VideoDecoder::seek(double timeSeconds, SeekMode mode)
 
     const auto seekDemuxer = [&](double seconds, bool flushDecoder = true) {
         const auto origin=studio2::pictureOrigin(m_fmtCtx,m_info);
-        const int64_t targetTs = origin + static_cast<int64_t>(seconds / av_q2d(vs->time_base));
+        // All-intra: nearest tick. Rounding down can name the tick before
+        // the picture, and the seek then decodes the previous picture too.
+        const double ticks = seconds / av_q2d(vs->time_base);
+        const int64_t targetTs = origin + (m_info.allIntra
+            ? std::llround(ticks) : static_cast<int64_t>(ticks));
         const int flags = AVSEEK_FLAG_BACKWARD;
         int ret = av_seek_frame(m_fmtCtx, m_info.videoStreamIndex, targetTs, flags);
         if (ret < 0) {
@@ -228,6 +234,7 @@ bool VideoDecoder::advanceTo(double timeSeconds)
 {
     std::lock_guard lock(m_mutex);
     if (!m_isOpen) return false;
+    finishDecodeAhead();
     if (m_hasPendingFrame) {
         // A parked picture that already covers the target is the answer.
         const double fps = m_info.fps > 0.0 ? m_info.fps : 30.0;
@@ -249,23 +256,45 @@ bool VideoDecoder::decodeNext(DecodedFrame& outFrame)
 {
     std::lock_guard lock(m_mutex);
     if (!m_isOpen) return false;
+    finishDecodeAhead();
 
-    // The target of the last precise seek.
+    // The target of the last precise seek, or the picture decoded ahead.
     if (m_hasPendingFrame) {
         av_frame_unref(m_frame);
         av_frame_move_ref(m_frame, m_pendingFrame);
         m_hasPendingFrame = false;
-        fillFrameInfo(outFrame, m_frame);
-        return true;
+    } else if (!receiveNext(m_frame)) {
+        return false;
     }
+    fillFrameInfo(outFrame, m_frame);
+    return true;
+}
 
+void VideoDecoder::startDecodeAhead()
+{
+    std::lock_guard lock(m_mutex);
+    if (!m_isOpen || m_audioOnly || m_hasPendingFrame || m_ahead.valid()) return;
+    try {
+        m_ahead = std::async(std::launch::async, [this] {
+            return receiveNext(m_pendingFrame);
+        });
+    } catch (const std::system_error&) {
+        // No thread to spare: the next decodeNext() decodes it itself.
+    }
+}
+
+void VideoDecoder::finishDecodeAhead()
+{
+    if (m_ahead.valid()) m_hasPendingFrame = m_ahead.get();
+}
+
+bool VideoDecoder::receiveNext(AVFrame* frame)
+{
     while (true)
     {
-        int ret = avcodec_receive_frame(m_codecCtx, m_frame);
-        if (ret == 0) {
-            fillFrameInfo(outFrame, m_frame);
+        int ret = avcodec_receive_frame(m_codecCtx, frame);
+        if (ret == 0)
             return true;
-        }
         if (ret == AVERROR_EOF) {
             m_draining = false;
             return false;

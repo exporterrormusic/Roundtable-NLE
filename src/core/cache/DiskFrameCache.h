@@ -1,9 +1,10 @@
 /*
  * DiskFrameCache — persistent disk-backed second-level frame cache.
  *
- * Sits below the in-memory FrameCache. When video frames are decoded they
- * are written to disk asynchronously so that subsequent accesses (even
- * after restarting the application) can read from SSD instead of re-decoding.
+ * Sits below the in-memory FrameCache. Frames decoded while scrubbing media
+ * that has to decode others first (long GOP), and stills, are written to disk
+ * asynchronously, so that later scrubs (even after restarting the application)
+ * can read them from SSD. Playback neither reads nor writes here.
  *
  * Design:
  *   • Frames are written via a background writer thread (putAsync)
@@ -44,10 +45,7 @@ class DiskFrameCache
 {
 public:
     /// @param cacheDir   Root directory for cached frame files
-    /// @param budgetBytes  Maximum disk space to use (default 20 GB)
-    // Default budget: 8 GB on disk.  App::init() normally overrides this
-    // with a size tuned to the system.  The default still exists so
-    // DiskFrameCache is usable without the app's dynamic sizing (tests).
+    /// @param budgetBytes  Maximum disk space to use (the app gives its own)
     explicit DiskFrameCache(const std::filesystem::path& cacheDir,
                             size_t budgetBytes = 4ULL * 1024 * 1024 * 1024);
     ~DiskFrameCache();

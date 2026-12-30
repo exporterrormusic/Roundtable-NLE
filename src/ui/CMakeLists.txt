@@ -28,6 +28,7 @@ add_library(roundtable_ui STATIC
     UpdateChecker.cpp
     QtHelpers.cpp
     MediaTaskQueue.cpp
+    PictureThread.cpp
     NotificationCenter.cpp
 
     # Panels
@@ -126,6 +127,7 @@ add_library(roundtable_ui STATIC
     panels/audio/AudioSyncCards.cpp
     panels/audio/AudioSyncData.cpp
     panels/audio/AudioSyncExport.cpp
+    panels/audio/RoundtableTalk.cpp
     panels/audio/AudioSyncHandlers.cpp
     panels/audio/AudioSyncPersistence.cpp
     panels/audio/AudioSyncState.cpp
@@ -134,8 +136,10 @@ add_library(roundtable_ui STATIC
     panels/audio/AudioSyncPopulateCards.cpp
     panels/audio/AudioSyncSession.cpp
     panels/audio/AudioSyncResegmentAndManual.cpp
+    panels/audio/AudioSyncShow.cpp
     panels/audio/AudioSyncUIScriptPage.cpp
     panels/audio/AudioSyncVoice.cpp
+    panels/audio/ShotLookDialog.cpp
     panels/audio/TranscriptionRunner.cpp
     panels/audio/VideoFrameGrabber.cpp
     panels/comfy/ComfyPanel.cpp
@@ -147,6 +151,7 @@ add_library(roundtable_ui STATIC
     panels/comfy/ComfyRunner.cpp
     panels/comfy/ComfyEventStream.cpp
     panels/comfy/FramingEditor.cpp
+    panels/comfy/ShowFraming.cpp
     corridorkey/CorridorKeyService.cpp
     corridorkey/CorridorKeySetup.cpp
     corridorkey/CorridorKeySetupDialog.cpp
@@ -176,6 +181,7 @@ add_library(roundtable_ui STATIC
     panels/characters/PuppetLibraryPanel.cpp
     panels/library/LibraryPanel.cpp
     panels/library/LibraryImport.cpp
+    panels/library/LibraryThumbnails.cpp
     panels/backgrounds/BackgroundDownloadPanel.cpp
     panels/backgrounds/BackgroundDownloadUI.cpp
     panels/project/ConversionPanel.cpp
@@ -198,6 +204,7 @@ add_library(roundtable_ui STATIC
     panels/timeline/SequenceTabsController.cpp
     panels/timeline/MediaWarmupController.cpp
     panels/timeline/SnapshotSync.cpp
+    panels/timeline/StillRenderer.cpp
     panels/timeline/ClipBindingController.cpp
     panels/timeline/TimelineWorkspacePanels.cpp
     panels/timeline/TimelineWorkspacePanelsCreate.cpp

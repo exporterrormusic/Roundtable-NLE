@@ -9,6 +9,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <QDataStream>
 #include <QLabel>
 #include <QLineEdit>
@@ -16,6 +17,7 @@
 #include <QMimeData>
 #include <QPixmapCache>
 #include <QHash>
+#include <QImage>
 #include <QPushButton>
 #include <QSet>
 #include <QStringList>
@@ -69,7 +71,6 @@ signals:
 private slots:
     void onOpenMegaClicked();
     void toggleInstructions();
-    void processBatch();
     void onSearchChanged();
 
 private:
@@ -77,6 +78,9 @@ private:
     void lazyInit();
     void scanLocalFiles();
     void startPopulateGrid();
+    bool requestThumbnail(int row, const QString& cacheKey);
+    void onThumbnail(uint64_t populate, int row, const QString& cacheKey, const QImage& image);
+    void showLoadingStatus();
     void startWatching();
     void setStatus(const QString& text);
 
@@ -84,12 +88,10 @@ private:
     QHash<QString, QString> m_versions;
     bool          m_initDone = false;
 
-    // ── Batch thumbnail loading ──
-    QList<int>  m_batchQueue;
-    int         m_batchTotal = 0;
-    QTimer*     m_batchTimer{nullptr};
-    static constexpr int kBatchSize = 40;
-    static constexpr int kBatchIntervalMs = 1; // near-instant while yielding to events
+    // ── Thumbnails, made by MediaTaskQueue's workers ──
+    uint64_t    m_taskOwner{0};
+    uint64_t    m_populate{0};   ///< tells the current grid's thumbnails from an earlier one's
+    int         m_loading{0};    ///< thumbnails still to come
 
     // ── File watching ──
     QFileSystemWatcher* m_fileWatcher{nullptr};

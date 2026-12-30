@@ -1,11 +1,18 @@
 /*
- * ComfyPanel — the COMFYUI page: turns the picked green-screen takes of a
- * shot-table script (AUDIO page) into framed 1080p driving clips for the
- * ComfyUI SCAIL workflow.
+ * ComfyPanel — the ASSEMBLE page: frames the picked takes of a shot-table
+ * script (AUDIO page) and puts the finished shots on the timeline.
  *
  *   SHOTS  — every script line with its shot type, picked take, length and
  *            export status; per-recording WIDE / CLOSE-UP framing with
  *            per-shot overrides; tail padding; batch export via ffmpeg.
+ *
+ *            Every shot comes from one of two places: "My recording" (the
+ *            take itself, e.g. an avatar recorded with a transparent
+ *            background, framed over the show's background) or "ComfyUI
+ *            renders" (the take is the driving clip of a SCAIL render). The
+ *            buttons at the top set all shots; the MY RECORDING column
+ *            changes one, so a script can mix both. ComfyUI's controls only
+ *            show while a shot needs them.
  *
  *   QUEUE    — the running batch, ComfyUI's live preview and its console.
  *   SETTINGS — ComfyUI server, workflow, references, shot files, assembly.
@@ -36,7 +43,6 @@
 #include <vector>
 
 class QButtonGroup;
-class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QPlainTextEdit;
@@ -89,9 +95,6 @@ public:
     int assembleIntoTimeline(Timeline* timeline, CommandStack* stack, QString* error);
 
 signals:
-    /// "ASSEMBLE ON TIMELINE" — MainWindow picks the sequence and calls
-    /// assembleIntoTimeline().
-    void assembleRequested();
     /// A finished render was added to its shot. MainWindow writes a recovery
     /// copy of the project so hours of renders survive a crash.
     void renderRecorded();
@@ -143,7 +146,8 @@ private:
     [[nodiscard]] std::vector<int> selectedShotIndices() const;
     void showShotContextMenu(const QPoint& pos);
     /// Columns can be dragged wider/narrower and hidden from the header's
-    /// right-click menu; the layout is remembered under `settingsKey`.
+    /// right-click menu; the layout is remembered under `settingsKey` (kept
+    /// on the header as a property, so it can change; empty = not saved).
     static void makeColumnsAdjustable(QHeaderView* header, const QString& settingsKey);
     /// Live preview: a still frame, or an animated clip (KJNodes MP4 / WebP)
     /// decoded off-thread and looped.
@@ -163,6 +167,12 @@ public:
     /// A ComfyUI batch is running (it holds most of the GPU's memory).
     [[nodiscard]] bool isRendering() const;
 private:
+
+    // ── Recordings used directly (no ComfyUI) ──────────────────────────
+    [[nodiscard]] bool usesRecording(int shotIndex) const;
+    /// Any shot comes from ComfyUI (or a render batch is still running).
+    [[nodiscard]] bool comfyInUse() const;
+    [[nodiscard]] static QSize previewFrameSize(QSize source);
 
     // RENDERS strip (SHOTS pane): every render on disk; click = use + view
     // big, right-click = use / open / show / delete.
@@ -241,7 +251,6 @@ private:
     QImage                             m_sourceFrame;
     std::string                        m_sourcePath;   ///< recording m_sourceFrame came from
     bool                               m_updatingControls{false};
-    bool                               m_pendingBackgroundPreset{false};
 
     // Header
     QLabel*        m_titleLabel{nullptr};
@@ -320,13 +329,6 @@ private:
     void promptSeedForShots(const std::vector<int>& shotIndices);
 
     // Assembly (SETTINGS page + action bar)
-    QLineEdit*       m_backgroundEdit{nullptr};
-    QLineEdit*       m_timelineTemplateEdit{nullptr};
-    QDoubleSpinBox*  m_cuZoomSpin{nullptr};
-    QDoubleSpinBox*  m_cuBackgroundXSpin{nullptr};
-    QDoubleSpinBox*  m_cuBackgroundYSpin{nullptr};
-    QDoubleSpinBox*  m_gapSpin{nullptr};
-    QPushButton*     m_assembleBtn{nullptr};
 
     // SETTINGS / QUEUE pages + action bar
     QLineEdit*       m_urlEdit{nullptr};

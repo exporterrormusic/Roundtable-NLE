@@ -69,7 +69,6 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCache(
     cached->isKeyframe  = decoded.isKeyframe;
     cached->timestamp   = decoded.timestamp;
     cached->pinned      = (task.info.frameCount <= 1);
-    cached->isLoopFrame = task.isLoop;
     cached->origin      = ConverterOrigin::CpuSws;
 
     if (decoded.data[0] && decoded.width > 0 && decoded.height > 0) {
@@ -85,12 +84,7 @@ std::shared_ptr<CachedFrame> MediaPool::convertDecodedToCache(
         const auto tierSize = resolutionTierDimensions(w, h, decodeTier);
         const int dstW = tierSize.width;
         const int dstH = tierSize.height;
-        // NOTE: ProRes 4444 (yuva444p12le) GPU convert is intentionally NOT
-        // wired here — the prefetch path runs on MULTIPLE worker threads, and
-        // the shared Nv12Converter's command pool (GpuContext::m_cmdPool) is
-        // NOT safe for concurrent use.  ProRes goes through the shared CPU
-        // core below (correct, just slower).  The GPU path will be added via
-        // the per-worker convertDecodedToCacheGpu path instead.
+
         if (!convertDecodedToBgra(
                 decoded, static_cast<int>(srcFmt), dstW, dstH,
                 task.info, task.filePath,

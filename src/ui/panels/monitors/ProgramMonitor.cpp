@@ -961,10 +961,7 @@ void ProgramMonitor::updateDisplay()
         const int resDivisor = m_isScrubbing
             ? std::min(m_playbackResDivisor * 2, 8)
             : m_playbackResDivisor;
-        uint32_t vpW = m_outputWidth  / static_cast<uint32_t>(resDivisor);
-        uint32_t vpH = m_outputHeight / static_cast<uint32_t>(resDivisor);
-        vpW = std::clamp(vpW, 64u, 3840u);
-        vpH = std::clamp(vpH, 36u, 2160u);
+        const auto [vpW, vpH] = previewSize(m_outputWidth, m_outputHeight, resDivisor);
         // A7: edit-settle no longer forces scrub=true.  The old behavior
         // ran blocking getFrame() inside resolveMediaFrame, which held the
         // composite mutex for 50–500ms on cold decodes — the visible

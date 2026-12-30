@@ -5,6 +5,7 @@
 
 #include <volk.h>
 #include "vulkan/Texture.h"
+#include "vulkan/Buffer.h"
 #include "vulkan/CommandPool.h"
 
 #define VMA_STATIC_VULKAN_FUNCTIONS 0
@@ -130,6 +131,43 @@ void Texture::recordUploadFromBuffer(VkCommandBuffer cmd, VkBuffer buffer,
                                      VkDeviceSize offset, uint32_t rowLengthTexels)
 {
     recordUpload(cmd, buffer, offset, m_currentLayout, rowLengthTexels);
+}
+
+// ── readback ────────────────────────────────────────────────────────────────
+
+void Texture::recordReadback(VkCommandBuffer cmd, VkBuffer destination, VkImageLayout layout)
+{
+    transitionLayout(cmd, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent      = {m_width, m_height, 1};
+    vkCmdCopyImageToBuffer(cmd, m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           destination, 1, &region);
+    transitionLayout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
+}
+
+bool Texture::readback(CommandPool& cmdPool, VkQueue queue, VkImageLayout layout,
+                       uint32_t bytesPerTexel, std::vector<uint8_t>& outPixels)
+{
+    if (m_image == VK_NULL_HANDLE) return false;
+    const VkDeviceSize bytes =
+        static_cast<VkDeviceSize>(m_width) * m_height * bytesPerTexel;
+
+    // Readback memory is host-CACHED. Read through the uncached memory an
+    // upload buffer gets, a 4K picture took 190 ms instead of 14.
+    Buffer staging;
+    if (!staging.create(m_allocator, bytes, BufferUsage::Readback)) return false;
+
+    VkCommandBuffer cmd = cmdPool.beginSingleTime();
+    if (cmd == VK_NULL_HANDLE) return false;
+    recordReadback(cmd, staging.handle(), layout);
+    if (!cmdPool.endSingleTime(cmd, queue)) return false;
+
+    const auto* mapped = static_cast<const uint8_t*>(staging.map());
+    if (!mapped) return false;
+    staging.invalidate();
+    outPixels.assign(mapped, mapped + static_cast<size_t>(bytes));
+    return true;
 }
 
 // ── Destructor ──────────────────────────────────────────────────────────────
@@ -307,11 +345,10 @@ bool Texture::createFromData(VmaAllocator allocator, VkDevice device,
     }
 
     VkCommandBuffer cmd = cmdPool.beginSingleTime();
-    recordUpload(cmd, stagingBuffer, 0, VK_IMAGE_LAYOUT_UNDEFINED);
-    cmdPool.endSingleTime(cmd, transferQueue);
-
+    if (cmd) recordUpload(cmd, stagingBuffer, 0, VK_IMAGE_LAYOUT_UNDEFINED);
+    const bool uploaded = cmd && cmdPool.endSingleTime(cmd, transferQueue);
     vmaDestroyBuffer(allocator, stagingBuffer, stagingAllocation);
-    return true;
+    return uploaded;
 }
 
 // ── createFromDataBatched (records into external cmd buffer, no submit) ─────

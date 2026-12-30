@@ -9,6 +9,7 @@
 #include "panels/characters/CharacterThumbnailCache.h"
 #include "panels/characters/PuppetLibrary.h"
 #include "panels/library/LibraryImport.h"
+#include "panels/library/LibraryThumbnails.h"
 #include "Theme.h"
 
 #ifdef ROUNDTABLE_HAS_SPINE
@@ -20,7 +21,6 @@
 
 #include <QDir>
 #include <QFileInfo>
-#include <QImage>
 #include <QListWidget>
 #include <QPixmap>
 
@@ -159,27 +159,16 @@ void ShotComposer::refreshPuppetLibrary()
         if (man.variants.contains(QStringLiteral("default")))
             variant = QStringLiteral("default");
 
-        // Thumbnail: the resting face (index 0) of the chosen variant.
-        QPixmap thumb;
-        auto vit = man.variants.find(variant);
-        if (vit != man.variants.end()) {
-            const QString facePath = vit->faces[0];
-            if (!facePath.isEmpty()) {
-                QImage img(facePath);
-                if (!img.isNull())
-                    thumb = QPixmap::fromImage(img.scaled(
-                        m_iconSize, m_iconSize,
-                        Qt::KeepAspectRatio, Qt::SmoothTransformation));
-            }
-        }
-
-        auto* item = new QListWidgetItem(QIcon(thumb),
-            displayName + QStringLiteral("\n(puppet)"));
+        auto* item = new QListWidgetItem(displayName + QStringLiteral("\n(puppet)"));
         item->setData(Qt::UserRole, QStringLiteral("puppet"));
         item->setData(Qt::UserRole + 1, folder);
         item->setData(Qt::UserRole + 2, variant);
         item->setForeground(Theme::colors().accent);
         m_puppetLibrary->addItem(item);
+        // Thumbnail: the resting face (index 0) of the chosen variant.
+        const auto vit = man.variants.find(variant);
+        if (vit != man.variants.end() && !vit->faces[0].isEmpty())
+            m_libraryThumbnails->show(item, vit->faces[0]);
     }
 
     spdlog::debug("ShotComposer: Found {} puppets", m_puppetLibrary->count());
@@ -205,25 +194,11 @@ void ShotComposer::refreshBackgroundLibrary()
         return searchText.isEmpty() || fi.baseName().toLower().contains(searchText);
     };
 
-    // Helper: add a single background item (cached thumbnail).
+    // Helper: add a single background item.
     // For subfolder items, store the relative-from-backgrounds-dir path in UserRole+2
     // so DragAssetList::mimeData() can pass the correct path to addBackground().
     auto addBgItem = [&](const QFileInfo& entry, const QString& subdirName = QString()) {
-        QPixmap thumb;
-        std::string pathKey = entry.absoluteFilePath().toStdString();
-        auto cacheIt = m_bgImageCache.find(pathKey);
-        if (cacheIt != m_bgImageCache.end()) {
-            thumb = QPixmap::fromImage(cacheIt->second.scaled(
-                m_iconSize, m_iconSize, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        } else {
-            QImage img(entry.absoluteFilePath());
-            if (!img.isNull()) {
-                m_bgImageCache[pathKey] = img;
-                thumb = QPixmap::fromImage(img.scaled(
-                    m_iconSize, m_iconSize, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-            }
-        }
-        auto* item = new QListWidgetItem(QIcon(thumb), entry.baseName());
+        auto* item = new QListWidgetItem(entry.baseName());
         // Store absolute path in UserRole+1 so UserRole stays empty,
         // allowing DragAssetList::mimeData() to correctly identify this as a background.
         item->setData(Qt::UserRole + 1, entry.absoluteFilePath());
@@ -236,6 +211,7 @@ void ShotComposer::refreshBackgroundLibrary()
             item->setForeground(tc.textSecondary);  // slightly dimmed for subfolder items
         }
         m_backgroundLibrary->addItem(item);
+        m_libraryThumbnails->show(item, entry.absoluteFilePath());
     };
 
     // ── Step 1: root-level files (user-added backgrounds) ───────────────
@@ -314,7 +290,6 @@ void ShotComposer::refreshVideoLibrary()
 
     for (const auto& entry : entries) {
         std::string lower = entry.fileName().toLower().toStdString();
-        std::string fullPath = entry.absoluteFilePath().toStdString();
         auto it = videoCharacterFiles().find(lower);
         if (it != videoCharacterFiles().end()) {
             // This file belongs to a video character — add as character entry
@@ -325,14 +300,7 @@ void ShotComposer::refreshVideoLibrary()
                 continue;
             addedVideoChars.insert(charName);
 
-            // Extract thumbnail from mute video
-            QPixmap thumb;
-            QImage frame = extractVideoThumbnail(mutePath);
-            if (!frame.isNull())
-                thumb = QPixmap::fromImage(frame.scaled(m_iconSize, m_iconSize,
-                    Qt::KeepAspectRatio, Qt::SmoothTransformation));
-
-            auto* item = new QListWidgetItem(QIcon(thumb),
+            auto* item = new QListWidgetItem(
                 QString::fromStdString(charName) + "\n(video char)");
             item->setData(Qt::UserRole, QStringLiteral("videoChar"));
             item->setData(Qt::UserRole + 1, QString::fromStdString(charName));
@@ -340,22 +308,18 @@ void ShotComposer::refreshVideoLibrary()
             item->setData(Qt::UserRole + 3, QString::fromStdString(talkPath));
             item->setForeground(Theme::colors().accent);
             m_videoLibrary->addItem(item);
+            m_libraryThumbnails->show(item, QString::fromStdString(mutePath),
+                                      &readFirstVideoFrame);
         } else {
             // Regular video — apply search filter on the file base name
             if (!searchText.isEmpty() &&
                 !entry.baseName().toLower().contains(searchText))
                 continue;
-            // extract first frame as thumbnail
-            QPixmap thumb;
-            QImage frame = extractVideoThumbnail(fullPath);
-            if (!frame.isNull())
-                thumb = QPixmap::fromImage(frame.scaled(m_iconSize, m_iconSize,
-                    Qt::KeepAspectRatio, Qt::SmoothTransformation));
-
-            auto* item = new QListWidgetItem(QIcon(thumb), entry.baseName());
+            auto* item = new QListWidgetItem(entry.baseName());
             item->setData(Qt::UserRole, QStringLiteral("video_file"));
             item->setData(Qt::UserRole + 1, entry.absoluteFilePath());
             m_videoLibrary->addItem(item);
+            m_libraryThumbnails->show(item, entry.absoluteFilePath(), &readFirstVideoFrame);
         }
     }
 
@@ -625,17 +589,6 @@ void ShotComposer::showBackgroundProperties(const BackgroundState& bg)
 // ═════════════════════════════════════════════════════════════════════════════
 // Slots
 // ═════════════════════════════════════════════════════════════════════════════
-
-void ShotComposer::onShotListSelectionChanged()
-{
-    auto* current = m_shotList ? m_shotList->currentItem() : nullptr;
-    if (!current) return;
-    auto name = current->data(Qt::UserRole).toString().toStdString();
-    if (name.empty()) return;
-    auto preset = m_presetManager.load(name);
-    if (preset)
-        setCurrentShot(*preset);
-}
 
 void ShotComposer::onLayerListSelectionChanged()
 {

@@ -59,6 +59,10 @@ PerformanceProfile PerformanceProfile::forMachine(size_t deviceVramBytes,
     // same cache category and could consume double-digit VRAM. Leave these at
     // zero so CachePolicy supplies its resolution-agnostic bounded defaults.
 
+    // Page-locked while in use, so no more than a sixteenth of the RAM.
+    if (totalRamBytes != 0)
+        p.pictureMemoryBytes = std::min<size_t>(totalRamBytes / 16, 2ull << 30);
+
     // Background work scales modestly with cores (thumbnail/waveform gen).
     if (logicalCores >= 16)      p.thumbnailThreads = 4;
     else if (logicalCores >= 8)  p.thumbnailThreads = 3;

@@ -286,22 +286,6 @@ bool TransitionRenderer::createDescriptorResources()
 
 bool TransitionRenderer::createPipelines()
 {
-    // Find shaders
-    fs::path searchDirs[] = {
-        fs::path(__FILE__).parent_path().parent_path().parent_path() / "build" / "shaders",
-        fs::current_path() / "shaders",
-        fs::current_path().parent_path() / "shaders",
-        fs::current_path().parent_path() / "build" / "shaders",
-    };
-
-    auto findShader = [&](const std::string& name) -> fs::path {
-        for (auto& dir : searchDirs)
-        {
-            fs::path p = dir / name;
-            if (fs::exists(p)) return p;
-        }
-        return {};
-    };
 
     // Create pipeline layout (shared across all 3 transition types)
     VkPushConstantRange pushRange{};
@@ -440,9 +424,10 @@ TransitionRenderer::RenderTarget* TransitionRenderer::ensureRenderTarget(
     }
 
     VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
+    if (!cmd) return nullptr;
     target->outputTexture.transitionLayout(
         cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    m_cmdPool->endSingleTime(cmd, m_queue);
+    if (!m_cmdPool->endSingleTime(cmd, m_queue)) return nullptr;
 
     RenderTarget* result = target.get();
     m_renderTargets.emplace(key, std::move(target));
@@ -706,8 +691,9 @@ bool TransitionRenderer::renderSync(const TransitionSourceInfo& sourceA,
     if (!m_initialized) return false;
 
     VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
+    if (!cmd) return false;
     bool result = render(cmd, sourceA, sourceB, type, progress, directionOverride, extraParam, softnessOverride);
-    m_cmdPool->endSingleTime(cmd, m_queue);
+    if (!m_cmdPool->endSingleTime(cmd, m_queue)) return false;
 
     // Read GPU timing
     if (result && m_queryPool != VK_NULL_HANDLE)
@@ -803,45 +789,8 @@ bool TransitionRenderer::readbackOutput(std::vector<uint8_t>& outPixels,
     auto it = m_renderTargets.find(
         renderTargetKey(submissionSlot, transitionSlot));
     if (it == m_renderTargets.end()) return false;
-    auto& outputTexture = it->second->outputTexture;
-
-    const uint32_t w = m_config.outputWidth;
-    const uint32_t h = m_config.outputHeight;
-    const VkDeviceSize imageSize = static_cast<VkDeviceSize>(w) * h * 4;
-
-    Buffer staging;
-    if (!staging.create(m_allocator->handle(), imageSize, BufferUsage::Readback))
-        return false;
-
-    VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
-
-    outputTexture.transitionLayout(cmd,
-        VK_IMAGE_LAYOUT_GENERAL,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-
-    VkBufferImageCopy region{};
-    region.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.layerCount     = 1;
-    region.imageExtent = {w, h, 1};
-
-    vkCmdCopyImageToBuffer(cmd, outputTexture.image(),
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           staging.handle(), 1, &region);
-
-    outputTexture.transitionLayout(cmd,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_IMAGE_LAYOUT_GENERAL);
-
-    m_cmdPool->endSingleTime(cmd, m_queue);
-
-    outPixels.resize(static_cast<size_t>(imageSize));
-    void* mapped = staging.map();
-    if (!mapped) { staging.destroy(); return false; }
-    std::memcpy(outPixels.data(), mapped, static_cast<size_t>(imageSize));
-    staging.unmap();
-    staging.destroy();
-
-    return true;
+    return it->second->outputTexture.readback(
+        *m_cmdPool, m_queue, VK_IMAGE_LAYOUT_GENERAL, /*bytesPerTexel=*/4, outPixels);
 }
 
 } // namespace rt

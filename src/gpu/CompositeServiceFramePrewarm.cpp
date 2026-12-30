@@ -221,11 +221,7 @@ void CompositeService::doPrewarmPlaybackResources(int64_t tick, uint32_t outW, u
                 // render path so the warmed frame is the rendered frame.
                 const auto mapped =
                     mapTickToSourceFrame(*videoClip, tick, mediaInfo.get());
-                bool temporal =
-                    videoClip->timeInterpolation() !=
-                        TimeInterpolation::FrameSampling &&
-                    mapped.blendPhase > 0.000001 &&
-                    mapped.lowerFrame != mapped.upperFrame;
+                bool temporal = blendsNeighbours(*videoClip, mapped);
                 int64_t frameNum = temporal
                     ? mapped.lowerFrame : mapped.frame;
                 // Play-start: tell decode-ahead how this clip walks the file
@@ -261,9 +257,12 @@ void CompositeService::doPrewarmPlaybackResources(int64_t tick, uint32_t outW, u
                 }
 
                 if (mediaInfo->frameCount > 1) {
-                    m_mediaPool->schedulePrefetch(
-                        handle, frameNum + 1, 60, /*urgent=*/true, warmTier);
-                    prerollTargets.push_back({handle, frameNum + 1, warmTier});
+                    // Wait for the actual displayed frame. The following frame
+                    // can be beyond EOF or skipped by the playback stride.
+                    prerollTargets.push_back({handle, frameNum, warmTier});
+                    if (frameNum + 1 < mediaInfo->frameCount)
+                        m_mediaPool->schedulePrefetch(
+                            handle, frameNum + 1, 60, /*urgent=*/true, warmTier);
                 }
 
                 if (videoClip->isVideoCharacter() &&
@@ -366,26 +365,8 @@ void CompositeService::doPrewarmPlaybackResources(int64_t tick, uint32_t outW, u
             m_bulkOpenThread.join();
             m_bulkOpenThread.start("Compositor bulk open",
                                    [pool, paths = std::move(pathsToOpen)](std::stop_token) {
-                for (const auto& mediaPath : paths) {
-                    namespace fs = std::filesystem;
-                    fs::path p(mediaPath);
-                    uint64_t handle = 0;
-                    if (p.extension() == ".mov" || p.extension() == ".webm") {
-                        fs::path mp4Path = fs::path(mediaPath).replace_extension(".mp4");
-                        std::error_code ec;
-                        if (fs::exists(mp4Path, ec))
-                            handle = pool->open(mp4Path);
-                        if (handle == 0) {
-                            fs::path mp4InVideos = fs::path("assets") / "videos" / mp4Path.filename();
-                            if (fs::exists(mp4InVideos, ec))
-                                handle = pool->open(mp4InVideos);
-                        }
-                    }
-                    if (handle == 0) {
-                        uint64_t fallbackHandle = pool->open(mediaPath);
-                        (void)fallbackHandle;
-                    }
-                }
+                for (const auto& mediaPath : paths)
+                    (void)pool->open(mediaPath);
                 spdlog::info("[PERF] background bulk-open finished ({} paths)", paths.size());
             });
             lock.lock();
@@ -618,9 +599,18 @@ void CompositeService::prewarmUpcomingShots(
             int64_t srcFrame = 0;
             if (auto* vc = dynamic_cast<VideoClip*>(clip); vc && info->frameCount > 1) {
                 const auto m = mapTickToSourceFrame(*vc, clipIn, info.get());
-                const bool temporal = vc->timeInterpolation() != TimeInterpolation::FrameSampling &&
-                    m.blendPhase > 0.000001 && m.lowerFrame != m.upperFrame;
+                const bool temporal = blendsNeighbours(*vc, m);
                 srcFrame = temporal ? m.lowerFrame : m.frame;
+                if (!isCharacter && info->codecName == "prores" && info->hasAlpha) {
+                    // Successive lines often share one decoder. A speculative
+                    // 30-frame seek cancels the line still playing. Warm just
+                    // the cut head once, without changing the active rate hint.
+                    if (headPass) {
+                        m_mediaPool->prefetchCutFrame(handle, srcFrame, warmTier);
+                        ++prewarmedThisScan;
+                    }
+                    continue;
+                }
                 if (!isCharacter) {
                     if (const auto k = noteVideoClipRate(
                             *m_mediaPool, handle, *vc, clipIn, m, srcFrame, temporal, info.get()))

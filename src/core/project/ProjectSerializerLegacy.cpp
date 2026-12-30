@@ -436,7 +436,6 @@ std::unique_ptr<Project> ProjectSerializer::deserializeLegacy(const std::vector<
             for (uint32_t i = 0; i < count && sr.ok(); ++i)
             {
                 // Read and discard for backward compatibility.
-                // Characters are restored via AssetDatabase::scanCharacters().
                 sr.readString();  // name
                 sr.readPath();     // base path
                 const uint32_t outfitCount = sr.readCount(100000, 4);

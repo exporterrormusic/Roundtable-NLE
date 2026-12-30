@@ -44,7 +44,7 @@ void MainWindow::setupPageTabs()
         {Page::Projects,   NavRail::Icon::Projects,   tr("Projects"),    QColor(255, 200, 40)},
         {Page::Characters, NavRail::Icon::Characters, tr("Characters"),  QColor(180, 100, 255)},
         {Page::Audio,      NavRail::Icon::ScriptSync, tr("Script Sync"), QColor(80, 210, 120)},
-        {Page::ComfyUI,    NavRail::Icon::ComfyUI,    tr("ComfyUI"),     QColor(255, 140, 40)},
+        {Page::ComfyUI,    NavRail::Icon::ComfyUI,    tr("ComfyUI"),    QColor(255, 140, 40)},
         {Page::Timeline,   NavRail::Icon::Timeline,   tr("Timeline"),    QColor(70, 150, 255)},
         {Page::Export,     NavRail::Icon::Export,     tr("Export"),      QColor(240, 70, 70)},
     };

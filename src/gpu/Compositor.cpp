@@ -313,8 +313,9 @@ bool Compositor::compositeSync()
     if (!m_initialized) return false;
 
     VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
+    if (!cmd) return false;
     bool result = composite(cmd);
-    m_cmdPool->endSingleTime(cmd, m_queue);
+    if (!m_cmdPool->endSingleTime(cmd, m_queue)) return false;
 
     // Read back GPU timestamp results
     VkQueryPool queryPool = m_queryPools[m_outputRingIdx];
@@ -410,6 +411,7 @@ bool Compositor::readbackOutput(std::vector<uint8_t>& outPixels)
     }
 
     VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
+    if (!cmd) return false;
 
     // Transition output to TRANSFER_SRC
     m_outputTexture->transitionLayout(cmd,
@@ -437,7 +439,7 @@ bool Compositor::readbackOutput(std::vector<uint8_t>& outPixels)
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_IMAGE_LAYOUT_GENERAL);
 
-    m_cmdPool->endSingleTime(cmd, m_queue);
+    if (!m_cmdPool->endSingleTime(cmd, m_queue)) return false;
 
     // Read from staging buffer
     void* mapped = readbackStaging.map();

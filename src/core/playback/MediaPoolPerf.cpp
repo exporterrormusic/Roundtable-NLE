@@ -25,6 +25,7 @@ void MediaPool::PerfMetrics::reset()
     totalMisses.store(0, std::memory_order_relaxed);
     totalRequests.store(0, std::memory_order_relaxed);
     prefetchScheduled.store(0, std::memory_order_relaxed);
+    prefetchTooLate.store(0, std::memory_order_relaxed);
     avgDecodeUs.store(0, std::memory_order_relaxed);
     gpuResidentDecoded.store(0, std::memory_order_relaxed);
     cpuConvertDecoded.store(0, std::memory_order_relaxed);
@@ -66,6 +67,7 @@ void MediaPool::logPerfReport()
     auto misses   = m_perf.totalMisses.exchange(0, std::memory_order_relaxed);
     auto total    = m_perf.totalRequests.exchange(0, std::memory_order_relaxed);
     auto sched    = m_perf.prefetchScheduled.exchange(0, std::memory_order_relaxed);
+    auto tooLate  = m_perf.prefetchTooLate.exchange(0, std::memory_order_relaxed);
     auto avgUs    = m_perf.avgDecodeUs.load(std::memory_order_relaxed);
 
     if (total == 0) return; // nothing to report
@@ -85,6 +87,7 @@ void MediaPool::logPerfReport()
     spdlog::info("  Frame drop rate:     {:.1f}%", dropPct);
     spdlog::info("  Prefetch scheduled:  {} tasks", sched);
     spdlog::info("  Prefetch delivered:  {} frames", prefetch);
+    spdlog::info("  Skipped as too late: {} frames", tooLate);
     spdlog::info("  Avg decode time:     {} us", avgUs);
     // Cumulative (never reset by this report): any non-zero value means a
     // decode path produced a picture other than the one it was asked for.
@@ -147,9 +150,8 @@ void MediaPool::logPerfReport()
     //   - prefetchQ → MediaPool's prefetch task queue (capped at 32/64;
     //                  if pegged at cap, prefetch is backlogged)
     //   - zcLive → in-flight CUDA↔Vulkan SharedAllocations.  Should
-    //               match in-flight prefetch work (≤ 2 NVDEC workers ×
-    //               kMaxPendingPerWorker=3 = 6).  Growth past that is
-    //               the canonical leak the new mutex fix targets.
+    //               match in-flight prefetch work: a few for each NVDEC
+    //               worker.  Growth past that is a leak.
     //   - zcPool → idle SharedAllocations awaiting reuse (capped at
     //               pool capacity, typically 16 on 24 GB VRAM).
     //   - scrubDec → MediaPool::m_scrubDecoders (one per handle ever
@@ -161,7 +163,7 @@ void MediaPool::logPerfReport()
     size_t zcLive = 0, zcPool = 0;
     auto& ctx = GpuContext::get();
     if (ctx.isInitialized()) {
-        if (auto* interop = ctx.cudaVulkanInterop()) {
+        if (auto* interop = ctx.cudaVulkanInteropIfRunning()) {
             auto s = interop->stats();
             zcLive = s.live;
             zcPool = s.pooled;

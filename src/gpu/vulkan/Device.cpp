@@ -494,32 +494,5 @@ void Device::queryGPUInfo(VkPhysicalDevice device)
     m_gpuInfo.supportsSynchronization2   = features13.synchronization2 == VK_TRUE;
 }
 
-// ── findSupportedFormat ─────────────────────────────────────────────────────
-
-VkFormat Device::findSupportedFormat(const std::vector<VkFormat>& candidates,
-                                      VkImageTiling tiling,
-                                      VkFormatFeatureFlags features) const
-{
-    for (VkFormat format : candidates)
-    {
-        VkFormatProperties props;
-        vkGetPhysicalDeviceFormatProperties(m_physicalDevice, format, &props);
-
-        if (tiling == VK_IMAGE_TILING_LINEAR &&
-            (props.linearTilingFeatures & features) == features)
-        {
-            return format;
-        }
-        if (tiling == VK_IMAGE_TILING_OPTIMAL &&
-            (props.optimalTilingFeatures & features) == features)
-        {
-            return format;
-        }
-    }
-
-    spdlog::error("Failed to find a supported format from {} candidates", candidates.size());
-    return VK_FORMAT_UNDEFINED;
-}
-
 } // namespace rt
 

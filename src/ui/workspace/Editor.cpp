@@ -177,6 +177,8 @@ bool mount(MainWindow &mw, const QString &temporaryDirectory, bool check)
     auto split = mw.audioSync()->findChild<QSplitter *>("ScriptSourceSplit");
     if (!split || split->widget(0) != sources || split->count() != 2 ||
         sources->minimumWidth() == sources->maximumWidth() || split->childrenCollapsible()) return false;
+    auto filter = mw.audioSync()->findChild<QListWidget *>("ScriptCharacterFilter");
+    if (!filter || !filter->isVisibleTo(mw.audioSync()) || !split->widget(1)->isAncestorOf(filter)) return false;
     group->button(int(Page::Timeline))->click();
     group->button(int(Page::Projects))->click();
     if (QCoreApplication::arguments().contains("--check-project-zoom")) {

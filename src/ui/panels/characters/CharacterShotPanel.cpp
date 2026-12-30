@@ -74,15 +74,6 @@ void CharacterShotPanel::setAnimVideoCache(AnimationVideoCache* cache)
 // Mode switching
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CharacterShotPanel::setMode(Mode mode)
-{
-    int idx = static_cast<int>(mode);
-    if (idx >= 0 && idx < 5 && m_railButtons[idx]) {
-        m_railButtons[idx]->setChecked(true);
-        m_contentStack->setCurrentIndex(idx);
-    }
-}
-
 CharacterShotPanel::Mode CharacterShotPanel::currentMode() const noexcept
 {
     int id = m_railGroup ? m_railGroup->checkedId() : 0;

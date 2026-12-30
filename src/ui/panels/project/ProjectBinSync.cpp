@@ -98,11 +98,6 @@ void ProjectBin::fillMetadataColumns(QTreeWidgetItem* row, const ThumbnailItem& 
         row->setText(4, (item.type == MediaType::Video || item.type == MediaType::Image) ? "--" : "");
         row->setText(5, (item.type == MediaType::Audio) ? "--" : "");
     }
-
-    // Store media type and frame count for hover-scrub
-    row->setData(0, kMediaTypeRole, static_cast<int>(item.type));
-    if (info && info->frameCount > 0)
-        row->setData(0, kFrameCountRole, QVariant::fromValue(info->frameCount));
 }
 
 // Keep the tree (and its stable bin IDs) alive across keystrokes. The
@@ -168,7 +163,7 @@ void ProjectBin::syncListView(const std::vector<BinFolderState>* savedFoldersOve
     m_dropHighlightItem = nullptr;  // tree items destroyed by clear()
 
     // -- Sequences (shown at top, like Premiere Pro) ---------------------
-    if (m_project && (m_activeType == MediaType::Unknown)) {
+    if (m_project) {
         for (size_t si = 0; si < m_project->sequenceCount(); ++si) {
             const Timeline* seq = m_project->sequence(si);
             if (!seq) continue;
@@ -249,13 +244,6 @@ void ProjectBin::syncListView(const std::vector<BinFolderState>* savedFoldersOve
             continue;
 
         const bool isAdjustment = projectBinIsAdjustmentPath(item.filePath);
-
-        // Apply type filter (adjustment layers only show on the "All" tab —
-        // they aren't a media type, so they shouldn't appear under Video/etc.)
-        if (m_activeType != MediaType::Unknown) {
-            if (isAdjustment || item.type != m_activeType)
-                continue;
-        }
 
         auto* treeItem = new NaturalTreeWidgetItem();
 

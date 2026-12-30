@@ -17,7 +17,7 @@
 #include "widgets/TransportButton.h"
 #include "playback/PlaybackController.h"
 #include "playback/MediaPool.h"
-#include "playback/MediaSourceService.h"
+#include "FrameTime.h"
 #include "audio/AudioFile.h"
 #include "PathUtils.h"
 #include "audio/AudioEngine.h"
@@ -75,6 +75,11 @@ bool isStillImageSourcePath(const std::filesystem::path& path)
            ext == ".gif"  || ext == ".tif"  || ext == ".tiff" || ext == ".webp" ||
            ext == ".tga"  || ext == ".dds";
 }
+
+/// Without a new scrub event for this long, the drag has paused or ended.
+constexpr qint64 kScrubEndMs = 150;
+/// How long to keep asking for a picture whose media is late.
+constexpr qint64 kPictureWaitMs = 5000;
 } // namespace
 
 void SourceMonitor::refreshDragButtons(bool hasVideo, bool hasAudio)
@@ -171,18 +176,6 @@ void SourceMonitor::loadClip(uint64_t mediaHandle, MediaPool* pool)
     // a .wav has audio but no video. Enable only the applicable buttons.
     const bool clipHasAudio = (info && info->audioStreamIndex >= 0);
     refreshDragButtons(/*hasVideo=*/!m_audioOnly, /*hasAudio=*/clipHasAudio);
-
-    // The first updateFrameDisplay above returns no frame because getFrame()
-    // for !scrubMode schedules an async prefetch and returns null. Without a
-    // retry the viewport stays blank until the user does something that
-    // triggers another paint — for stills that meant dropping a second time.
-    // Run the poll timer briefly so subsequent ticks pick up the cached
-    // frame the prefetch worker delivers. (Mirrors loadSequence's settle.)
-    if (!m_audioOnly) {
-        m_scrubSettleCounter = 100;  // ~1.6s of retries at 16ms
-        if (!m_pollTimer->isActive())
-            m_pollTimer->start();
-    }
 }
 
 size_t SourceMonitor::sequenceIndex() const noexcept
@@ -256,15 +249,6 @@ void SourceMonitor::loadSequence(size_t sequenceIndex, const QString& name,
     }
     m_seqHasAudio = seqHasAudio;
     refreshDragButtons(/*hasVideo=*/true, /*hasAudio=*/seqHasAudio);
-
-    // The first compositeFrame for the inner sequence usually returns an
-    // empty frame because no clips are decoded yet. Kick the poll timer
-    // with a long settle so prefetch can land and a real frame arrives
-    // without the user having to scrub first. (Same mechanism the scrub
-    // path uses; longer counter here = ~1.6s of retries at 16ms.)
-    m_scrubSettleCounter = 100;
-    if (!m_pollTimer->isActive())
-        m_pollTimer->start();
 }
 
 #ifdef ROUNDTABLE_HAS_SPINE
@@ -298,7 +282,7 @@ void SourceMonitor::loadSpineClip(SpineClip* spineClip, CompositeService* compos
     
     // Display the rendered frame directly
     if (m_viewport) {
-        m_viewport->displayFrame(*frame);
+        m_viewport->displayFrame(frame);
         updateTimecodeDisplay();
     }
 
@@ -307,9 +291,17 @@ void SourceMonitor::loadSpineClip(SpineClip* spineClip, CompositeService* compos
 }
 #endif // ROUNDTABLE_HAS_SPINE
 
+void SourceMonitor::finishDrawing()
+{
+    m_pictures.stop();
+}
+
 void SourceMonitor::clearClip()
 {
     m_pollTimer->stop();
+    m_pictures.forget();
+    m_pictureKey = {};
+    m_pictureComplete = true;
 
     auto& mediaTasks = MediaTaskQueue::instance();
     mediaTasks.cancelOwner(m_audioTaskOwner);
@@ -344,6 +336,7 @@ void SourceMonitor::clearClip()
     m_sequenceIndex = 0;
     m_sequenceWidth = 1920;
     m_sequenceHeight = 1080;
+    m_scrubPending = false;
     m_scrubQualityActive = false;
     m_seqHasAudio  = false;
     m_seqFrameProvider = nullptr;
@@ -602,10 +595,7 @@ void SourceMonitor::onScrub(int64_t tick)
     // resumes here. Only decoding/audio scrub work should be deferred.
     m_controller->seekTo(tick);
     m_scrubQualityActive = true;
-
-    // Start settle polling so late prefetch deliveries update the display
-    // after the user stops scrubbing (poll timer is normally off when paused).
-    m_scrubSettleCounter = 10; // ~160ms at 16ms interval
+    m_sinceScrub.start();
     if (!m_pollTimer->isActive())
         m_pollTimer->start();
 }
@@ -624,16 +614,13 @@ void SourceMonitor::onPollTimer()
         emit playheadChanged(m_pendingScrubTick);
     }
 
-    // The last settle cycle deliberately switches back to the selected
-    // quality.  Scrub frames may be reduced, but a parked playhead must get a
-    // true Full-tier still when Full is selected.
-    if (!m_controller->isPlaying() && m_scrubQualityActive &&
-        !hadPendingScrub && m_scrubSettleCounter <= 1) {
+    // Scrub frames may be reduced, but a parked playhead must get a true
+    // Full-tier still when Full is selected.
+    if (m_scrubQualityActive && m_sinceScrub.elapsed() >= kScrubEndMs)
         m_scrubQualityActive = false;
-    }
 
     (void)m_controller->pollPosition();
-    updateFrameDisplay();
+    updateFrameDisplay(/*poll=*/!hadPendingScrub);
 
     // For sequence playback, periodically refresh the audio decode window
     // so audio keeps playing past the initial 16-second look-ahead — same
@@ -651,29 +638,56 @@ void SourceMonitor::onPollTimer()
         });
     }
 
-    // Stop polling if playback ended (but honour scrub settle window)
-    if (!m_controller->isPlaying()) {
-        if (m_scrubSettleCounter > 0) {
-            --m_scrubSettleCounter;
-        } else {
-            m_pollTimer->stop();
-        }
-    }
+    // Parked with the picture complete, or its media isn't coming.
+    const bool pictureComing = m_pictures.busy() ||
+        (!m_pictureComplete && m_pictureAge.elapsed() < kPictureWaitMs);
+    if (!m_controller->isPlaying() && !m_scrubQualityActive && !pictureComing)
+        m_pollTimer->stop();
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Internal helpers
 // ═════════════════════════════════════════════════════════════════════════════
 
-void SourceMonitor::updateFrameDisplay()
+// False while the picture asked for last is under way, and once it is shown
+// complete. Until then the poll timer asks again.
+bool SourceMonitor::wantsPicture(const PictureKey& key)
+{
+    if (key == m_pictureKey) return !m_pictureComplete && !m_pictures.busy();
+    m_pictureKey = key;
+    m_pictureComplete = false;
+    m_pictureAge.start();
+    if (!m_pollTimer->isActive()) m_pollTimer->start();
+    return true;
+}
+
+void SourceMonitor::requestPicture(PictureJob draw)
+{
+    if (!draw) {
+        m_pictureComplete = true;
+        return;
+    }
+    m_pictures.request([this, key = m_pictureKey, draw = std::move(draw)]() -> PictureThread::Show {
+        Picture picture = draw();
+        if (picture.frame) picture.frame->ensurePixels();   // a read-back takes its time too
+        return [this, key, picture = std::move(picture)] {
+            if (key == m_pictureKey) m_pictureComplete = picture.complete;
+            if (picture.frame) m_viewport->displayFrame(picture.frame);
+        };
+    });
+}
+
+void SourceMonitor::updateFrameDisplay(bool poll)
 {
     if (!m_hasClip || !m_controller) return;
+    if (!poll) m_pictureKey = {};
 
     int64_t tick = m_controller->currentTick();
     m_miniTimeline->setPlayhead(tick);
 
     const bool playing = m_controller->isPlaying();
     const bool scrubPreview = !playing && m_scrubQualityActive;
+    const bool parked = !playing && !scrubPreview;
     int resolutionIndex = m_playbackResCombo
         ? m_playbackResCombo->currentIndex()
         : QSettings().value(QStringLiteral("playback/resolutionIndex"), 1).toInt();
@@ -707,11 +721,12 @@ void SourceMonitor::updateFrameDisplay()
             64u, m_sequenceWidth / static_cast<uint32_t>(resolutionDivisor));
         const uint32_t outH = std::max(
             36u, m_sequenceHeight / static_cast<uint32_t>(resolutionDivisor));
-        auto frame = m_seqFrameProvider(
-            tick, outW, outH, scrubPreview, requestTier,
-            /*still=*/!playing && !scrubPreview);
-        if (frame)
-            m_viewport->displayFrame(frame);
+        // One picture per frame of the sequence, however often this polls.
+        const int64_t pictureTick = playing
+            ? frameStartAtOrBefore(tick, canonicalFrameRate(m_fps)) : tick;
+        if (wantsPicture({pictureTick, requestTier, outW, parked}))
+            requestPicture(m_seqFrameProvider(pictureTick, outW, outH, scrubPreview,
+                                              requestTier, /*still=*/parked));
     }
     else if (m_pool && m_pool->isValid(m_mediaHandle))
     {
@@ -725,29 +740,16 @@ void SourceMonitor::updateFrameDisplay()
                 (static_cast<double>(tick) / 48000.0) * m_fps);
         frameNum = std::clamp(frameNum, int64_t(0), std::max(int64_t(0), m_frameCount - 1));
 
-        std::shared_ptr<CachedFrame> frame;
-        if (m_mediaSources) {
-            auto result = m_mediaSources->requestFrame({
-                m_mediaHandle, frameNum,
-                RenderRequestType::SourceMonitor,
-                RenderQuality::Auto,
-                (playing || scrubPreview)
-                    ? RenderExactness::BestEffortAllowed
-                    : RenderExactness::ExactRequired,
-                requestTier
+        // As the Program Monitor asks for its layers.
+        const FramePolicy policy = playing      ? FramePolicy::BestEffort
+                                 : scrubPreview ? FramePolicy::Scrub
+                                                : FramePolicy::ExactOrStandIn;
+        if (wantsPicture({frameNum, requestTier, 0, parked}))
+            requestPicture([pool = m_pool, request = FrameRequest{
+                                m_mediaHandle, frameNum, requestTier, policy}] {
+                const FrameResult result = pool->requestFrame(request);
+                return Picture{result.frame, result.exact};
             });
-            frame = result.frame;
-        } else if (m_pool) {
-            frame = playing
-                ? m_pool->tryGetFrame(m_mediaHandle, frameNum, requestTier)
-                : m_pool->getFrame(m_mediaHandle, frameNum, requestTier,
-                                   /*scrubMode=*/true,
-                                   /*forceExact=*/!scrubPreview);
-        }
-        if (frame) {
-            frame->ensurePixels();
-            m_viewport->displayFrame(*frame);
-        }
     }
 
     updateTimecodeDisplay();
@@ -792,18 +794,10 @@ void SourceMonitor::resizeEvent(QResizeEvent* event)
     };
     forceRepaint();
 
-    // Produce a fresh decoded frame at the new widget size so the viewport
-    // content is correct during/after resize even when paused.  Without
-    // this, the poll timer stops (when not playing) and the old stretched
-    // frame remains — the "echo" effect.
+    // Show the picture again, so the viewport content is correct during and
+    // after a resize even when paused.  Without this the old stretched frame
+    // remains — the "echo" effect.
     updateFrameDisplay();
-    // Keep the poll timer alive briefly after resize to settle, so any
-    // late decodes or paint corrections take effect.
-    if (!m_controller->isPlaying()) {
-        m_scrubSettleCounter = 10;
-        if (!m_pollTimer->isActive())
-            m_pollTimer->start();
-    }
 
     QTimer::singleShot(0, this, [this]() {
         if (m_destroying.load(std::memory_order_acquire)) return;

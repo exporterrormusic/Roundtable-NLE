@@ -17,6 +17,7 @@
 #include "panels/monitors/ScopesPanel.h"
 #include "panels/monitors/ProgramMonitor.h"
 #include "panels/monitors/SourceMonitor.h"
+#include "panels/timeline/StillRenderer.h"
 #include "panels/timeline/TimelinePanel.h"
 #include "widgets/MiniTimeline.h"
 #include "timeline/EditOperations.h"
@@ -178,6 +179,8 @@ void TimelineWorkspace::wirePlaybackSignals()
             if (auto* pl = m_programMonitor->pipeline())
                 pl->notifyStateChange();
         }
+        if (m_stills && (state == PlayState::Stopped || state == PlayState::Paused))
+            m_stills->playbackStopped();
     };
 
     m_playbackController->onPlayStarting = [this](int64_t startTick) {

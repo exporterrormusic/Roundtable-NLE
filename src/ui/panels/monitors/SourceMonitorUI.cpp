@@ -105,7 +105,6 @@ SourceMonitor::SourceMonitor(QWidget* parent)
             // let a queued scrub burst replace the audio we are starting now.
             m_scrubPending = false;
             m_scrubQualityActive = false;
-            m_scrubSettleCounter = 0;
             m_pollTimer->start();
             startSourceAudio();
         } else {

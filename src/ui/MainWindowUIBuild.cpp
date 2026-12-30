@@ -24,6 +24,7 @@
 
 // Pages / panels
 #include "panels/audio/AudioSync.h"
+#include "panels/audio/RoundtableTalk.h"
 #include "panels/audio/VoiceGenerationPanel.h"
 #include "panels/audio/VoiceGenerationService.h"
 #include "panels/characters/CharacterBrowser.h"
@@ -274,6 +275,18 @@ void MainWindow::buildPanels()
                     originals.emplace_back(utf8ToPath(clip.sourceFile));
             }
             bin->addMissingFilesToNamedBin(originals, QStringLiteral("Raw Audio"), QString());
+            std::set<std::filesystem::path> shared;
+            for (size_t i = 0; i < targetTimeline->trackCount(); ++i) {
+                auto* track = targetTimeline->track(i);
+                for (size_t j = 0; j < track->clipCount(); ++j) {
+                    auto* clip = track->clip(j);
+                    if (!talk::generated(*clip)) continue;
+                    if (auto* v = dynamic_cast<VideoClip*>(clip)) shared.insert(utf8ToPath(v->mediaPath()));
+                    if (auto* a = dynamic_cast<AudioClip*>(clip)) shared.insert(utf8ToPath(a->mediaPath()));
+                }
+            }
+            if (!shared.empty())
+                bin->addMissingFilesToNamedBin({shared.begin(), shared.end()}, QStringLiteral("ROUNDTABLE TALK"), QString());
             bin->refreshSequences();
         }
 
@@ -315,6 +328,12 @@ void MainWindow::buildPanels()
                 finishAudioSyncExport(current,count,true);
                 statusBar()->showMessage("Timing placeholder appended. Use Replace selected linked takes after recording.",6000);
             }
+            return;
+        }
+
+        // Recordings used as they are: whole shots, not just their sound.
+        if (m_audioSync->usesShowAssembly()) {
+            assembleShow();
             return;
         }
 
@@ -371,6 +390,9 @@ void MainWindow::buildPanels()
         // one.  Always shown (even with a single sequence) so the user can
         // route the export wherever they want, or start a fresh sequence.
         Timeline* targetTimeline = nullptr;
+        talk::Options layout;
+        const auto& scriptSession = m_audioSync->audioSessions()->current();
+        const bool buildTalk = talk::eligible(m_audioSync->currentShow(), scriptSession.script.get());
         {
             const QString kCreateNew =
                 QStringLiteral("+  Create new sequence...");
@@ -403,7 +425,8 @@ void MainWindow::buildPanels()
             QString chosen = QInputDialog::getItem(
                 this, "Export to Timeline",
                 "Choose the sequence to export into:",
-                items, activeIdx, /*editable=*/false, &ok);
+                items, buildTalk && m_currentProject->timeline() && m_currentProject->timeline()->duration() > 0
+                    ? createRow : activeIdx, /*editable=*/false, &ok);
             if (!ok) return;
 
             const int chosenRow = items.indexOf(chosen);
@@ -432,7 +455,13 @@ void MainWindow::buildPanels()
                 }
                 return;
             }
-            if (chosen == kCreateNew || chosenRow == createRow) {
+            const bool create = chosen == kCreateNew || chosenRow == createRow;
+            if (buildTalk && (create || (chosenRow >= 0 && m_currentProject->sequence(chosenRow)->duration() == 0))) {
+                const auto* script = scriptSession.script.get();
+                const auto plan = audiosync::planExport(script, audiosync::exportedClips(script, scriptSession.clips));
+                if (!talk::chooseLayout(this, layout, audioSyncProjectKey(), *script, plan)) return;
+            }
+            if (create) {
                 // Prompt for a name, then create + switch to a fresh sequence.
                 bool nameOk = false;
                 const QString defaultName =
@@ -460,7 +489,11 @@ void MainWindow::buildPanels()
 
         int count = 0;
         if(!studio2::confirmSync(*m_audioSync,*targetTimeline)) return;
-        count = m_audioSync->exportToTimeline(targetTimeline);
+        count = m_audioSync->exportToTimeline(targetTimeline, &layout);
+        if (count == 0 && !m_audioSync->lastExportError().isEmpty()) {
+            QMessageBox::warning(this, "Sync to Timeline", m_audioSync->lastExportError());
+            return;
+        }
         if (count == AudioSync::kExportBlockedByLockedTrack) {
             QMessageBox::warning(this, "Locked Tracks",
                 m_audioSync->lastExportError().isEmpty()
@@ -505,6 +538,7 @@ void MainWindow::buildPanels()
         if (m_destroying.load(std::memory_order_acquire)) return;
         if (!m_audioSync || !m_currentProject) return;
 
+        if (m_audioSync->usesShowAssembly()) return;
         QSettings settings;
         const QString storedProj =
             settings.value("AudioSyncReExport/project").toString();
@@ -552,6 +586,10 @@ void MainWindow::buildPanels()
         int count = 0;
         if(!studio2::confirmSync(*m_audioSync,*targetTimeline)) return;
         count = m_audioSync->exportToTimeline(targetTimeline);
+        if (count == 0 && !m_audioSync->lastExportError().isEmpty()) {
+            QMessageBox::warning(this, "Re-export", m_audioSync->lastExportError());
+            return;
+        }
         if (count == AudioSync::kExportBlockedByLockedTrack) {
             QMessageBox::warning(this, "Locked Tracks",
                 m_audioSync->lastExportError().isEmpty()
@@ -867,43 +905,23 @@ void MainWindow::buildPanels()
     m_exportPanel->setPreviewCallback(
         [this](int64_t tick, uint32_t w, uint32_t h, bool scrub)
             -> std::shared_ptr<CachedFrame> {
-            if (m_destroying.load(std::memory_order_acquire)) return nullptr;
-            if (m_timelineWorkspace) {
-                // Phase 4.2 — export 16F passthrough: if this tick is a single
-                // full-frame opaque >8-bit clip, return a dual-payload frame
-                // (RGBA16F for the 10-bit encoder + dithered 8-bit BGRA for
-                // this preview).  RenderQueue routes depth==16 frames to
-                // encodeFrame16f; on any miss this returns null and we fall
-                // through to the normal 8-bit composite below.
-                if (auto pf = m_timelineWorkspace->compositeFrame16f(tick, w, h))
-                    return pf;   // single-clip passthrough already preserves source alpha
-
-                // Alpha and full-resolution behavior travel with this preview
-                // request; the Program and Source monitors keep their policy.
-                const bool wantAlpha = m_exportPanel && m_exportPanel->exportAlphaRequested();
-
-                RenderRequest request;
-                request.type = RenderRequestType::Export;
-                request.quality = RenderQuality::Full;
-                request.exactness = RenderExactness::ExactRequired;
-                request.timelineTick = tick;
-                request.outputWidth = w;
-                request.outputHeight = h;
-                request.scrubMode = scrub;
-                request.stillFrame = true;
-                request.preferGpuOutput = false;
-                request.forceFullResolution = true;
-                request.preserveAlpha = wantAlpha;
-                request.caller = "MainWindow::exportPreview";
-                // Export preview/render is an exact-frame request.  Passing
-                // stillMode prevents the compositor from satisfying a failed
-                // tick with the last good composite; RenderQueue can then retry the
-                // same tick or fail cleanly instead of encoding a stale frame.
-                auto result = m_timelineWorkspace->compositeFrame(request);
-                if (result) result->preservesAlpha = wantAlpha;
-                return result;
-            }
-            return nullptr;
+            // On the preview's own thread: only the workspace's renderer here.
+            if (m_destroying.load(std::memory_order_acquire) || !m_timelineWorkspace)
+                return nullptr;
+            RenderRequest request;
+            request.type = RenderRequestType::Still;
+            request.quality = RenderQuality::Full;
+            request.exactness = RenderExactness::ExactRequired;
+            request.timelineTick = tick;
+            request.outputWidth = w;
+            request.outputHeight = h;
+            request.scrubMode = scrub;
+            request.stillFrame = true;
+            request.preferGpuOutput = false;
+            request.forceFullResolution = true;
+            request.gpuSourceConvert = true;
+            request.caller = "MainWindow::exportPreview";
+            return m_timelineWorkspace->compositeFrame(request);
         });
     // Each queue run gets one isolated owner for preflight, snapshot-bound
     // compositing, and segment-cache write-through. Project switches can
@@ -945,67 +963,6 @@ void MainWindow::buildPanels()
     });
     // The controller queues capture with the current project generation.
     connect(m_comfyPanel, &ComfyPanel::renderRecorded, this, &MainWindow::onAutoSave);
-    connect(m_comfyPanel, &ComfyPanel::assembleRequested, this, [this]() {
-        if (m_destroying.load(std::memory_order_acquire)) return;
-        if (!m_currentProject || !m_comfyPanel) return;
-        struct ModalGuard {
-            ~ModalGuard() { CompositeService::setModalDialogActive(false); }
-        };
-        CompositeService::setModalDialogActive(true);
-        ModalGuard modalGuard;
-
-        // Same sequence picker as the AUDIO page's export.
-        const QString kCreateNew = QStringLiteral("+  Create new sequence...");
-        QStringList items;
-        const int activeIdx = static_cast<int>(m_currentProject->activeSequenceIndex());
-        for (size_t i = 0; i < m_currentProject->sequenceCount(); ++i) {
-            auto* seq = m_currentProject->sequence(i);
-            items << (seq ? QString::fromStdString(seq->name()) : QStringLiteral("Sequence %1").arg(i + 1));
-        }
-        const int createRow = items.size();
-        items << kCreateNew;
-        bool ok = false;
-        const QString chosen = QInputDialog::getItem(
-            this, "Assemble SCAIL shots", "Put the shots at the end of which sequence?",
-            items, activeIdx, /*editable=*/false, &ok);
-        if (!ok) return;
-
-        Timeline* target = nullptr;
-        const int row = items.indexOf(chosen);
-        if (row == createRow) {
-            bool nameOk = false;
-            const QString defaultName = m_audioSync->activeScriptName().isEmpty()
-                ? QString::fromStdString(m_currentProject->nextSequenceName())
-                : m_audioSync->activeScriptName();
-            QString name = QInputDialog::getText(this, "New Sequence", "Sequence name:",
-                                                 QLineEdit::Normal, defaultName, &nameOk);
-            if (!nameOk) return;
-            if (name.trimmed().isEmpty()) name = defaultName;
-            target = m_currentProject->addSequence(name.toStdString());
-            if (!target) return;
-            switchSequence(m_currentProject->sequenceCount() - 1);
-        } else {
-            const size_t idx = static_cast<size_t>(row < 0 ? activeIdx : row);
-            target = m_currentProject->sequence(idx);
-            if (idx != m_currentProject->activeSequenceIndex()) switchSequence(idx);
-        }
-        if (!target) return;
-
-        QString note;
-        const int placed = m_comfyPanel->assembleIntoTimeline(target, m_commandStack, &note);
-        if (placed <= 0) {
-            QMessageBox::warning(this, "Assemble SCAIL shots", note);
-            return;
-        }
-        if (m_timelineWorkspace && m_timelineWorkspace->timelinePanel()) {
-            m_timelineWorkspace->timelinePanel()->rebuildTracks();
-            m_timelineWorkspace->timelinePanel()->notifyZoomChanged();
-        }
-        setCurrentPage(Page::Timeline);
-        if (!note.isEmpty())
-            QMessageBox::information(this, "Assemble SCAIL shots",
-                                     QString("Placed %1 shot(s).\n\n%2").arg(placed).arg(note));
-    });
 
     // Feed long-running work into the application-wide activity center.
     connect(m_exportPanel, &ExportPanel::exportStarted, this,
@@ -1091,9 +1048,9 @@ void MainWindow::buildPanels()
     }
 
     // Suspend the Program Monitor's playback pipeline while the Export
-    // panel is driving its own UI-thread preview render loop.  Without
+    // panel is playing its own preview.  Without
     // this, the shared PlaybackController makes the main FrameClock
-    // keep firing, and the producer thread races the UI thread on
+    // keep firing, and the producer thread races that preview on
     // CompositeService::m_compositeMutex — the choppy-video /
     // smooth-audio bug on 60 fps ProRes preview playback.
     connect(m_exportPanel, &ExportPanel::previewPlaybackToggled,
@@ -1229,6 +1186,87 @@ void MainWindow::buildPanels()
     setUpdatesEnabled(true);
     updateGeometry();
     repaint();
+}
+
+// Lays the show's shots out on a sequence. Script Sync and the Assemble page
+// share it, so both buttons do the same.
+void MainWindow::assembleShow()
+{
+    if (m_destroying.load(std::memory_order_acquire)) return;
+    if (!m_currentProject || !m_comfyPanel) return;
+    struct ModalGuard {
+        ~ModalGuard() { CompositeService::setModalDialogActive(false); }
+    };
+    CompositeService::setModalDialogActive(true);
+    ModalGuard modalGuard;
+
+    const QString kCreateNew = QStringLiteral("+  Create new sequence...");
+    QStringList items;
+    const int activeIdx = static_cast<int>(m_currentProject->activeSequenceIndex());
+    for (size_t i = 0; i < m_currentProject->sequenceCount(); ++i) {
+        auto* seq = m_currentProject->sequence(i);
+        items << QStringLiteral("%1 · %2").arg(i + 1).arg(seq ? QString::fromStdString(seq->name()) : tr("Sequence"));
+    }
+    const int createRow = items.size();
+    items << kCreateNew;
+    // A finished cut is rarely continued: offer a new sequence unless this one is empty.
+    bool empty = true;
+    if (const auto* active = m_currentProject->timeline())
+        for (size_t t = 0; t < active->trackCount(); ++t)
+            empty = empty && (!active->track(t) || active->track(t)->clipCount() == 0);
+    bool ok = false;
+    const QString chosen = QInputDialog::getItem(
+        this, "Sync to Timeline", "Put the shots at the end of which sequence?",
+        items, empty ? activeIdx : createRow, /*editable=*/false, &ok);
+    if (!ok) return;
+
+    std::unique_ptr<Timeline> incoming;
+    Timeline* target = nullptr;
+    const int row = items.indexOf(chosen);
+    if (row < 0) return;
+    if (row == createRow) {
+        bool nameOk = false;
+        const QString defaultName = m_audioSync->activeScriptName().isEmpty()
+            ? QString::fromStdString(m_currentProject->nextSequenceName())
+            : m_audioSync->activeScriptName();
+        QString name = QInputDialog::getText(this, "New Sequence", "Sequence name:",
+                                             QLineEdit::Normal, defaultName, &nameOk);
+        if (!nameOk) return;
+        if (name.trimmed().isEmpty()) name = defaultName;
+        incoming = std::make_unique<Timeline>();
+        incoming->setName(name.toStdString());
+        incoming->setSettings(m_currentProject->defaultSettings());
+        incoming->addVideoTrack("Video 1");
+        incoming->addAudioTrack("Audio 1");
+        target = incoming.get();
+    } else {
+        target = m_currentProject->sequence(static_cast<size_t>(row));
+    }
+    if (!target) return;
+
+    QString note;
+    const int placed = m_comfyPanel->assembleIntoTimeline(target, incoming ? nullptr : m_commandStack, &note);
+    if (placed <= 0) {
+        QMessageBox::warning(this, "Sync to Timeline", note);
+        return;
+    }
+    if (incoming) {
+        if (!projectBin() || !projectBin()->addSyncedSequence(std::move(incoming))) {
+            QMessageBox::warning(this, tr("Sync to Timeline"), tr("Could not add the new sequence."));
+            return;
+        }
+    } else if (row != activeIdx) {
+        switchSequence(static_cast<size_t>(row));
+    }
+    if (m_timelineWorkspace && m_timelineWorkspace->timelinePanel()) {
+        m_timelineWorkspace->timelinePanel()->rebuildTracks();
+        m_timelineWorkspace->timelinePanel()->notifyZoomChanged();
+        m_timelineWorkspace->ensureAudioSourcesLoaded();
+    }
+    setCurrentPage(Page::Timeline);
+    if (!note.isEmpty())
+        QMessageBox::information(this, "Sync to Timeline",
+                                 QString("Placed %1 shot(s).\n\n%2").arg(placed).arg(note));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

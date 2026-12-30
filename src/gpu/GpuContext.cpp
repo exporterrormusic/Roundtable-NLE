@@ -7,7 +7,6 @@
 #include "EffectProcessor.h"
 #include "GpuResourceManager.h"
 #include "GpuScheduler.h"
-#include "Nv12Converter.h"
 #include "SpineRenderer.h"
 #include "TransitionRenderer.h"
 #include "cuda/CudaVulkanInterop.h"
@@ -28,21 +27,6 @@
 #include <spdlog/spdlog.h>
 
 namespace rt {
-
-struct GpuContext::Nv12ConverterGeneration
-{
-    // Shared decode can reach different generations from different worker
-    // threads. Each generation owns its command pool; queue submission itself
-    // remains serialized centrally by GpuScheduler.
-    CommandPool commandPool;
-    std::unique_ptr<Nv12Converter> converter;
-
-    ~Nv12ConverterGeneration()
-    {
-        if (converter)
-            converter->shutdown(GpuTeardownMode::SessionScoped);
-    }
-};
 
 namespace {
 
@@ -242,10 +226,6 @@ void GpuContext::shutdown()
     // The global wait above is the single synchronization boundary for every
     // cached resolution generation. Explicit scoped shutdown prevents each
     // helper destructor from issuing another device-wide wait.
-    m_nv12Converters.forEach([](uint64_t, const auto& generation) {
-        if (generation && generation->converter)
-            generation->converter->shutdown(GpuTeardownMode::SessionScoped);
-    });
     m_transitionRenderers.forEach([](uint64_t, const auto& renderer) {
         if (renderer)
             renderer->shutdown(GpuTeardownMode::SessionScoped);
@@ -276,7 +256,6 @@ void GpuContext::shutdown()
     // the VMA allocator is already freed → ACCESS_VIOLATION in nvoglv64.dll.
     m_resourceManager.reset();
     m_cudaVulkanInterop.reset();
-    (void)m_nv12Converters.clear();
     (void)m_transitionRenderers.clear();
     (void)m_spineRenderers.clear();
     (void)m_effectProcessors.clear();
@@ -290,9 +269,6 @@ void GpuContext::shutdown()
     m_effectProcessorRequests = 0;
     m_effectProcessorCacheHits = 0;
     m_effectProcessorCreations = 0;
-    m_nv12ConverterRequests = 0;
-    m_nv12ConverterCacheHits = 0;
-    m_nv12ConverterCreations = 0;
 
     m_initialized = false;
     spdlog::info("GpuContext: Vulkan shutdown complete");
@@ -583,16 +559,6 @@ std::shared_ptr<TransitionRenderer> GpuContext::transitionRenderer(
     return result;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  Shared Nv12Converter
-// ═════════════════════════════════════════════════════════════════════════════
-
-std::shared_ptr<Nv12Converter> GpuContext::nv12Converter(
-    uint32_t width, uint32_t height)
-{
-    return nv12Converter(width, height, width, height);
-}
-
 GpuGenerationWorkingSetStats GpuContext::generationCacheStats() const
 {
     std::lock_guard lock(m_subsystemMutex);
@@ -600,99 +566,8 @@ GpuGenerationWorkingSetStats GpuContext::generationCacheStats() const
         m_compositors.stats(),
         m_effectProcessors.stats(),
         m_spineRenderers.stats(),
-        m_transitionRenderers.stats(),
-        m_nv12Converters.stats()
+        m_transitionRenderers.stats()
     };
-}
-
-std::shared_ptr<Nv12Converter> GpuContext::nv12Converter(
-    uint32_t srcWidth, uint32_t srcHeight,
-    uint32_t dstWidth, uint32_t dstHeight)
-{
-    if (!m_initialized) return nullptr;
-
-    std::unique_lock lock(m_subsystemMutex);
-    ++m_nv12ConverterRequests;
-
-    // Vulkan image dimensions are at most 16 bits on the supported devices,
-    // so all four generation dimensions fit losslessly in one 64-bit key.
-    if (srcWidth > 0xffffu || srcHeight > 0xffffu ||
-        dstWidth > 0xffffu || dstHeight > 0xffffu) {
-        return nullptr;
-    }
-    const uint64_t key = (static_cast<uint64_t>(srcWidth) << 48)
-                       | (static_cast<uint64_t>(srcHeight) << 32)
-                       | (static_cast<uint64_t>(dstWidth) << 16)
-                       | static_cast<uint64_t>(dstHeight);
-    auto cached = m_nv12Converters.find(key);
-    if (cached) {
-        ++m_nv12ConverterCacheHits;
-        if (m_nv12ConverterRequests % 120 == 0) {
-            const uint64_t misses = m_nv12ConverterRequests - m_nv12ConverterCacheHits;
-            const double hitRate = m_nv12ConverterRequests > 0
-                ? (100.0 * static_cast<double>(m_nv12ConverterCacheHits)
-                   / static_cast<double>(m_nv12ConverterRequests))
-                : 0.0;
-            spdlog::info("[PERF] GpuContext Nv12Converter cache: req={} hit={} miss={} hitRate={:.1f}% entries={}",
-                         m_nv12ConverterRequests, m_nv12ConverterCacheHits,
-                         misses, hitRate, m_nv12Converters.size());
-        }
-        return cached->converter
-            ? std::shared_ptr<Nv12Converter>(cached, cached->converter.get())
-            : std::shared_ptr<Nv12Converter>{};
-    }
-
-    auto generation = std::make_shared<Nv12ConverterGeneration>();
-
-    Nv12ConverterConfig cfg;
-    cfg.width        = srcWidth;
-    cfg.height       = srcHeight;
-    cfg.outputWidth  = dstWidth;
-    cfg.outputHeight = dstHeight;
-
-    VkQueue queue = m_device.computeQueue()
-                        ? m_device.computeQueue()
-                        : m_device.graphicsQueue();
-
-    const auto& families = m_device.queueFamilies();
-    const uint32_t queueFamily = m_device.computeQueue()
-        ? families.compute.value_or(families.graphics.value_or(0))
-        : families.graphics.value_or(0);
-    if (!generation->commandPool.create(m_device.handle(), queueFamily)) {
-        spdlog::warn("GpuContext: private Nv12Converter command pool failed");
-        return nullptr;
-    }
-
-    generation->converter = std::make_unique<Nv12Converter>();
-    if (!generation->converter->init(
-            m_device, m_allocator, generation->commandPool, queue, cfg)) {
-        spdlog::warn("GpuContext: Nv12Converter init failed for {}x{} -> "
-                     "{}x{} — falling back to CPU sws_scale",
-                     srcWidth, srcHeight, dstWidth, dstHeight);
-        return nullptr;
-    }
-
-    spdlog::info("GpuContext: Shared Nv12Converter generation created "
-                 "({}x{} -> {}x{})",
-                 srcWidth, srcHeight, dstWidth, dstHeight);
-    auto result = std::shared_ptr<Nv12Converter>(generation,
-                                                 generation->converter.get());
-    const size_t srcBytes = estimatedGpuImageBytes(srcWidth, srcHeight, 2, 2);
-    const size_t dstBytes = estimatedGpuImageBytes(dstWidth, dstHeight, 4, 2);
-    auto retired = m_nv12Converters.insert(
-        key, std::move(generation), srcBytes + dstBytes);
-    ++m_nv12ConverterCreations;
-    const size_t resident = m_nv12Converters.size();
-    const uint64_t requests = m_nv12ConverterRequests;
-    const uint64_t hits = m_nv12ConverterCacheHits;
-    const uint64_t creations = m_nv12ConverterCreations;
-    lock.unlock();
-    spdlog::info("[PERF] GpuContext Nv12Converter cache MISS: {}x{} -> "
-                 "{}x{} created entry {} (requests={}, hits={}, creations={}, retired={})",
-                 srcWidth, srcHeight, dstWidth, dstHeight,
-                 resident, requests, hits, creations, retired.size());
-
-    return result;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -733,6 +608,12 @@ CudaVulkanInterop* GpuContext::cudaVulkanInterop()
 #endif
 }
 
+CudaVulkanInterop* GpuContext::cudaVulkanInteropIfRunning() const noexcept
+{
+    const std::unique_lock lock(m_subsystemMutex, std::try_to_lock);
+    return lock ? m_cudaVulkanInterop.get() : nullptr;
+}
+
 bool GpuContext::cudaAvailable() const noexcept
 {
 #ifdef ROUNDTABLE_HAS_CUDA
@@ -754,7 +635,6 @@ bool GpuContext::cudaAvailable() const noexcept
 // ═════════════════════════════════════════════════════════════════════════════
 
 bool GpuContext::readbackTexture(void* texturePtr,
-                                  uint32_t width, uint32_t height,
                                   std::vector<uint8_t>& outPixels)
 {
     if (!m_initialized || !texturePtr) return false;
@@ -765,52 +645,9 @@ bool GpuContext::readbackTexture(void* texturePtr,
     // would crash in vkAllocateCommandBuffers / vkBeginCommandBuffer.
     std::lock_guard lk(m_readbackMutex);
 
-    auto* tex = static_cast<Texture*>(texturePtr);
-    const VkDeviceSize bufSz = static_cast<VkDeviceSize>(width) * height * 4;
-
-    // Create CPU-visible staging buffer
-    VkBufferCreateInfo bci{};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size  = bufSz;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-    VmaAllocationCreateInfo aci{};
-    aci.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-    VkBuffer sb{VK_NULL_HANDLE};
-    VmaAllocation sa{nullptr};
-    if (vmaCreateBuffer(m_allocator.handle(), &bci, &aci,
-                        &sb, &sa, nullptr) != VK_SUCCESS)
-        return false;
-
-    // Record copy commands
-    VkCommandBuffer cmd = m_cmdPool.beginSingleTime();
-
-    tex->transitionLayout(cmd,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-
-    VkBufferImageCopy rgn{};
-    rgn.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    rgn.imageExtent      = {width, height, 1};
-    vkCmdCopyImageToBuffer(cmd, tex->image(),
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sb, 1, &rgn);
-
-    tex->transitionLayout(cmd,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-
-    m_cmdPool.endSingleTime(cmd, computeQueue());
-
-    // Map, copy, cleanup
-    outPixels.resize(static_cast<size_t>(bufSz));
-    void* mapped = nullptr;
-    vmaMapMemory(m_allocator.handle(), sa, &mapped);
-    std::memcpy(outPixels.data(), mapped, bufSz);
-    vmaUnmapMemory(m_allocator.handle(), sa);
-    vmaDestroyBuffer(m_allocator.handle(), sb, sa);
-
-    return true;
+    return static_cast<Texture*>(texturePtr)->readback(
+        m_cmdPool, computeQueue(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        /*bytesPerTexel=*/4, outPixels);
 }
 
 } // namespace rt

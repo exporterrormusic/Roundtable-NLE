@@ -53,6 +53,14 @@ class SequenceClip;
 /// Both the compositor and its cache key must resolve the same child.
 using SequenceLookup = std::function<const Timeline*(const SequenceClip&)>;
 
+/// Folded into every hash. Bump to force every cached segment to re-render
+/// after the hash algorithm or its coverage changes (old keys can never
+/// collide with new ones; SegmentRenderCache deletes their files).
+/// v2: nested-sequence inner config now folds in.
+/// v4: transition offset and parameters (wipe softness) fold in.
+/// v5: transition peers, loaded LUT content and watched source revisions.
+inline constexpr uint32_t kRenderStateHashVersion = 5;
+
 enum RenderStateFlag : uint32_t {
     RenderStateNone           = 0,
     RenderStatePreserveAlpha  = 1u << 0,

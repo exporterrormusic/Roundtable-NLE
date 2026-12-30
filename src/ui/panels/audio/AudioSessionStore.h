@@ -39,6 +39,8 @@ struct ScriptSession : AudioSessionFields {
     static uint64_t nextIdentity() noexcept;
     uint64_t identity{nextIdentity()};
     ShowPipelineState pipeline;
+    // Undo commands follow relinks without bringing back stale path keys.
+    std::unordered_map<std::string, std::shared_ptr<std::string>> framingPaths;
     std::unique_ptr<Script> script;
     mutable std::unordered_map<std::string, AudioSampleData> audioSamples;
 
@@ -76,7 +78,8 @@ private:
     ScriptSession& edit(const std::string& key);
     ScriptSession& add(const std::string& key, ScriptSession session);
     void remove(const std::string& key);
-    ShowPipelineState& writablePipeline() noexcept;
+    ShowPipelineState& writablePipeline() noexcept { return writablePipeline(activeKey); }
+    ShowPipelineState& writablePipeline(const std::string& key) noexcept;
 
     struct Checkpoint {
         std::optional<AudioSessionFields> before; // empty for a newly added script

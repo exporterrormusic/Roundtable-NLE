@@ -25,9 +25,6 @@
 #include <cstdlib>
 #include <cstring>
 
-#define VMA_STATIC_VULKAN_FUNCTIONS 0
-#define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
-#include <vk_mem_alloc.h>
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -73,22 +70,6 @@ EffectProcessor::~EffectProcessor()
     shutdown();
 }
 
-// =============================================================================
-//  Helper: locate SPIR-V shader file
-// =============================================================================
-
-static fs::path findShader(const char* name)
-{
-    fs::path candidates[] = {
-        fs::path(__FILE__).parent_path().parent_path().parent_path() / "build" / "shaders" / name,
-        fs::current_path() / "shaders" / name,
-        fs::current_path().parent_path() / "shaders" / name,
-        fs::current_path().parent_path() / "build" / "shaders" / name,
-    };
-    for (auto& p : candidates)
-        if (fs::exists(p)) return p;
-    return {};
-}
 
 // =============================================================================
 //  Shared, size-independent pipeline set
@@ -314,7 +295,7 @@ bool EffectProcessor::init(Device& device,
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     if (vkCreateFence(device.handle(), &fci, nullptr, &m_syncFence) != VK_SUCCESS)
-        m_syncFence = VK_NULL_HANDLE; // non-fatal, will fall back to endSingleTime
+        m_syncFence = VK_NULL_HANDLE; // async processing remains available
 
     m_initialized = true;
     spdlog::info("EffectProcessor initialized ({}x{})", m_config.width, m_config.height);
@@ -585,61 +566,64 @@ bool EffectProcessor::processSync(const VkDescriptorImageInfo& sourceImage,
     if (!m_initialized || !m_cmdPool) return false;
     if (effects.empty()) return true;
 
-    VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
-    bool ok = process(cmd, sourceImage, effects);
-    vkEndCommandBuffer(cmd);
-
-    // Use persistent fence (reset + reuse) to avoid per-call create/destroy.
-    // A5: 100ms bounded fence waits.  These calls are on the synchronous
-    // single-shot EffectProcessor path (compositeSync, test code) — the
-    // per-frame DAG path does not reach here.  Even so, an infinite wait
-    // could deadlock the test runner or export pipeline if the GPU hangs.
-    if (ok && m_syncFence != VK_NULL_HANDLE) {
-        constexpr uint64_t kFenceTimeoutNs = 100'000'000ull;
-        if (vkWaitForFences(m_device->handle(), 1, &m_syncFence,
-                             VK_TRUE, kFenceTimeoutNs) == VK_TIMEOUT)
-        {
-            spdlog::error("[EFFECT] pre-submit fence timeout — bailing");
-            m_cmdPool->freeBuffer(cmd);
-            return false;
-        }
-        vkResetFences(m_device->handle(), 1, &m_syncFence);
-
-        // P1.1: route through GpuScheduler, which owns the locking
-        // discipline.
-        rt::GpuSubmission sub{};
-        sub.cmd             = cmd;
-        sub.queue           = queueKind(m_queue);
-        sub.completionFence = m_syncFence;
-        sub.tag             = "EffectProcessor::sync";
-        rt::GpuContext::get().scheduler().submit(sub);
-        if (vkWaitForFences(m_device->handle(), 1, &m_syncFence,
-                             VK_TRUE, kFenceTimeoutNs) == VK_TIMEOUT)
-        {
-            spdlog::error("[EFFECT] post-submit fence timeout — GPU hang");
-            m_cmdPool->freeBuffer(cmd);
-            return false;
-        }
-
-        m_cmdPool->freeBuffer(cmd);
-    } else {
-        // Fallback: use CommandPool's single-time path
-        m_cmdPool->endSingleTime(cmd, m_queue);
+    // Check the previous submission BEFORE updating descriptors or recording
+    // another dispatch. A timeout does not cancel the GPU's use of them.
+    constexpr uint64_t kWaitNs = 1'500'000'000ull; // same budget as GpuWorkSubmission
+    if (!m_syncFence || !waitForOwnedWork(kWaitNs)) {
+        spdlog::error("[EFFECT] previous work unavailable or still in flight");
+        return false;
     }
 
+    VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
+    if (!cmd) return false;
+    if (!process(cmd, sourceImage, effects) || vkEndCommandBuffer(cmd) != VK_SUCCESS ||
+        vkResetFences(m_device->handle(), 1, &m_syncFence) != VK_SUCCESS) {
+        m_cmdPool->freeBuffer(cmd);
+        return false;
+    }
+
+    GpuSubmission sub{};
+    sub.cmd             = cmd;
+    sub.queue           = queueKind(m_queue);
+    sub.completionFence = m_syncFence;
+    sub.tag             = "EffectProcessor::sync";
+    const VkResult submitted = GpuContext::get().scheduler().submit(sub);
+    if (submitted != VK_SUCCESS) {
+        // Nothing can signal the reset fence. Never wait on it.
+        vkDestroyFence(m_device->handle(), m_syncFence, nullptr);
+        m_syncFence = VK_NULL_HANDLE;
+        m_cmdPool->freeBuffer(cmd);
+        if (submitted == VK_ERROR_DEVICE_LOST) GpuContext::get().signalDeviceLost();
+        spdlog::error("[EFFECT] submit failed ({})", static_cast<int>(submitted));
+        return false;
+    }
+    if (!waitForOwnedWork(100'000'000ull)) {
+        // A busy shared queue can exceed 100 ms. Allow the remaining budget
+        // only for a pending fence, never for a lost device.
+        if (vkGetFenceStatus(m_device->handle(), m_syncFence) == VK_ERROR_DEVICE_LOST ||
+            !waitForOwnedWork(kWaitNs - 100'000'000ull)) {
+            // Leave this buffer with its pool until teardown. Releasing a
+            // submitted command buffer before its fence signals is invalid.
+            spdlog::error("[EFFECT] dispatch did not complete within the fence budget");
+            return false;
+        }
+        spdlog::warn("[EFFECT] dispatch completed after more than 100 ms");
+    }
+    m_cmdPool->freeBuffer(cmd);
+
     // Read back GPU timestamps
-    if (ok && m_queryPool) {
+    if (m_queryPool) {
         uint64_t ts[2]{};
         VkResult qr = vkGetQueryPoolResults(
             m_device->handle(), m_queryPool,
             0, 2, sizeof(ts), ts, sizeof(uint64_t),
-            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            VK_QUERY_RESULT_64_BIT);
         if (qr == VK_SUCCESS)
             m_stats.gpuTimeMs = static_cast<float>(ts[1] - ts[0])
                               * m_timestampPeriod / 1e6f;
     }
 
-    return ok;
+    return true;
 }
 
 // =============================================================================
@@ -762,54 +746,10 @@ VkDescriptorImageInfo EffectProcessor::outputDescriptorInfo() const
 
 bool EffectProcessor::readbackOutput(std::vector<uint8_t>& outPixels)
 {
-    if (!m_initialized) return false;
-
-    const VkDeviceSize bufSize = static_cast<VkDeviceSize>(m_config.width)
-                               * m_config.height * 4;
-
-    // Create staging buffer
-    VkBufferCreateInfo bci{};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size  = bufSize;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-    VmaAllocationCreateInfo aci{};
-    aci.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-    VkBuffer stagingBuf{VK_NULL_HANDLE};
-    VmaAllocation stagingAlloc{nullptr};
-    if (vmaCreateBuffer(m_allocator->handle(), &bci, &aci,
-                        &stagingBuf, &stagingAlloc, nullptr) != VK_SUCCESS)
-        return false;
-
-    // Copy image → buffer
-    VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
-
-    m_storageTextures[m_currentOutput].transitionLayout(
-        cmd, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-
-    VkBufferImageCopy region{};
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.layerCount = 1;
-    region.imageExtent = {m_config.width, m_config.height, 1};
-    vkCmdCopyImageToBuffer(cmd, m_storageTextures[m_currentOutput].image(),
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           stagingBuf, 1, &region);
-
-    m_storageTextures[m_currentOutput].transitionLayout(
-        cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-
-    m_cmdPool->endSingleTime(cmd, m_queue);
-
-    // Map and copy to CPU
-    void* mapped = nullptr;
-    vmaMapMemory(m_allocator->handle(), stagingAlloc, &mapped);
-    outPixels.resize(static_cast<size_t>(bufSize));
-    std::memcpy(outPixels.data(), mapped, bufSize);
-    vmaUnmapMemory(m_allocator->handle(), stagingAlloc);
-
-    vmaDestroyBuffer(m_allocator->handle(), stagingBuf, stagingAlloc);
-    return true;
+    return m_initialized &&
+           m_storageTextures[m_currentOutput].readback(
+               *m_cmdPool, m_queue, VK_IMAGE_LAYOUT_GENERAL,
+               /*bytesPerTexel=*/4, outPixels);
 }
 
 // =============================================================================
@@ -837,9 +777,10 @@ bool EffectProcessor::createStorageTextures()
 
         // Transition to GENERAL for compute shader read/write
         VkCommandBuffer cmd = m_cmdPool->beginSingleTime();
+        if (!cmd) return false;
         m_storageTextures[i].transitionLayout(
             cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-        m_cmdPool->endSingleTime(cmd, m_queue);
+        if (!m_cmdPool->endSingleTime(cmd, m_queue)) return false;
     }
 
     // The placeholder is dimension-independent. Keep it across resize;

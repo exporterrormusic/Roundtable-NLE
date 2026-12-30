@@ -92,6 +92,10 @@ struct Collection {
         for(auto &[key,framing]:pipe.recordings)
             recordings.emplace(media(key),framing);
         pipe.recordings=std::move(recordings);
+        decltype(pipe.direct.recordings) direct;
+        for(const auto &[key,framing]:pipe.direct.recordings)
+            direct.emplace(media(key),framing);
+        pipe.direct.recordings=std::move(direct);
         for(auto &[key,shot]:pipe.shots) {
             shot.exportedFile=media(shot.exportedFile);
             shot.reviewedRender=media(shot.reviewedRender);

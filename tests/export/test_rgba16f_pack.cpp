@@ -243,6 +243,39 @@ TEST(PackChroma, Yuv422HalfWidthBoxAverage)
 }
 
 
+TEST(PackChroma, EightPixelGroupsMatchScalarWithPaddingAndSpecialValues)
+{
+    // An extra, unpaired column forces the scalar implementation. It cannot
+    // affect any preceding pair. Include every half bit pattern as input.
+    constexpr int width = 256, height = 256, stride = (width + 2) * 4;
+    std::vector<uint16_t> pixels(stride * height);
+    for (int j = 0; j < height; ++j) {
+        for (int i = 0; i < width; ++i) {
+            auto* px = &pixels[j * stride + 4 * i];
+            const int n = j * width + i;
+            px[0] = static_cast<uint16_t>(n);
+            px[1] = static_cast<uint16_t>(n * 197);
+            px[2] = static_cast<uint16_t>(n * 131 + 31);
+        }
+    }
+    const auto pack = [&](int w) {
+        constexpr int pitch = width + 5;
+        std::vector<uint16_t> out(3 * pitch * height, 0xffff);
+        PackPlanes pl;
+        pl.y = out.data() + 1;
+        pl.u = pl.y + pitch * height;
+        pl.v = pl.u + pitch * height;
+        pl.yStride = pl.uStride = pl.vStride = pitch * 2;
+        packRgba16fToYuv(pixels.data(), stride * 2, w, height, PackTarget::YUV422P10LE, pl);
+        for (int row = 0; row < height; ++row) {
+            pl.y[row * pitch + width] = 0xffff;
+            pl.u[row * pitch + width / 2] = pl.v[row * pitch + width / 2] = 0xffff;
+        }
+        return out;
+    };
+    EXPECT_EQ(pack(width), pack(width + 1));
+}
+
 TEST(PackThreads, LargeFrameMatchesStripByStripPacking)
 {
     // A 4K-class frame is packed on several threads in row bands. Packing

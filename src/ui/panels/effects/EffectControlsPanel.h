@@ -41,6 +41,8 @@
 
 #pragma once
 
+#include "timeline/Keyframe.h"
+
 #include <QWidget>
 #include <QSplitter>
 #include <QScrollArea>
@@ -214,6 +216,7 @@ public:
     /// The track holding the clip. Its transitions widen the keyframe area
     /// to where the clip is actually seen (clipVisibleLocalRange).
     void setOwnerTrack(const Track* track) noexcept { m_ownerTrack = track; update(); }
+    void setTimeline(const Timeline* timeline) noexcept { m_timeline = timeline; }
 
     /// Clip-local ticks [first, last] the keyframe area spans: 0..duration,
     /// plus the part of a cross-dissolve where the clip is still on screen.
@@ -321,6 +324,7 @@ private:
     [[nodiscard]] int rowY(const QWidget* row) const;
 
     Clip*                      m_clip{nullptr};
+    const Timeline*            m_timeline{nullptr};
     const Track*               m_ownerTrack{nullptr};
     /// clipRange() as last laid out; a change (a transition added, removed or
     /// resized) refits or re-clamps the view on the next paint/press.
@@ -374,11 +378,8 @@ private:
     int64_t m_dragAnchorTick{0};
     struct DragEntry {
         KeyframeTrack<float>* track;
-        int64_t origTime;
+        Keyframe<float> original;
         int64_t currentTime;
-        float value;
-        InterpMode interp;
-        float biX, biY, boX, boY;
     };
     std::vector<DragEntry> m_dragEntries;
     struct MaskDragEntry {
@@ -471,6 +472,7 @@ public:
     {
         if (tl != m_timeline) m_widgetEdit.commit();   // outgoing sequence still alive
         m_timeline = tl;
+        if (m_kfTimeline) m_kfTimeline->setTimeline(tl);
     }
 
     /// Sequence resolution used to convert the internal REF-1920 Position
@@ -742,7 +744,7 @@ protected:
     void onGoToNextKeyframe(KeyframeTrack<float>* track);
 
     /// Clip-relative playhead tick (for keyframe ops).
-    [[nodiscard]] int64_t clipRelativeTick() const noexcept;
+    [[nodiscard]] int64_t clipRelativeTick(const KeyframeTrack<float>* track = nullptr) const noexcept;
 
     /// Cover-fit factor for the current clip (Premiere-style native-pixel
     /// Scale display).  For normal media (Image / non-character Video /

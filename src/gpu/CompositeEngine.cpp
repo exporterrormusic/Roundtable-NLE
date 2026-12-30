@@ -189,23 +189,6 @@ void CompositeEngine::resolveTimingsForSlot(int slotIdx)
 
 }
 
-VkSemaphore CompositeEngine::acquireFrameSemaphore()
-{
-    // Delegate to the GpuContext-owned pool so the presenter (VulkanViewport,
-    // running on the GUI thread) can return semaphores to the same pool we
-    // pull from here on the FrameProducer thread.  The previous design had
-    // the pool living locally on CompositeEngine, with the presenter pushing
-    // consumed semaphores onto an unrelated `m_recycledSemaphores` vector
-    // that was never drained — the result was a ~60 VkSemaphore/sec leak
-    // over the whole session.
-    return GpuContext::get().acquireBinarySemaphore();
-}
-
-void CompositeEngine::releaseFrameSemaphore(VkSemaphore sem)
-{
-    GpuContext::get().releaseBinarySemaphore(sem);
-}
-
 void CompositeEngine::shutdown(GpuTeardownMode mode)
 {
     const bool deviceLost = GpuContext::get().gpuState() != GpuState::Healthy;

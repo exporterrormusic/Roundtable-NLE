@@ -34,6 +34,7 @@
 #include "playback/PlaybackController.h"
 #include "panels/timeline/ClipBindingController.h"
 #include "panels/timeline/SnapshotSync.h"
+#include "panels/timeline/StillRenderer.h"
 #include "spine/ModelManager.h"
 #include "timeline/EditOperations.h"
 #include "timeline/MediaRelinker.h"
@@ -134,6 +135,8 @@ void TimelineWorkspace::setTimeline(Timeline* timeline) {
     // new sequence's still-image layers are opening.
     if (m_programMonitor && m_timeline != timeline)
         m_programMonitor->stopPolling();
+    m_stills->finish();   // from the outgoing sequence, before the compositor leaves it
+    if (m_sourceMonitor) m_sourceMonitor->finishDrawing();
 
     // Reset audio service state for the new timeline
     if (m_audioPlayback) {

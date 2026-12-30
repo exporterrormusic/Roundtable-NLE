@@ -167,16 +167,6 @@ size_t computeSegmentCacheBudget()
     return std::clamp(budget, kMin, kMax);
 }
 
-/// Compute the DiskFrameCache budget.  Disk is much cheaper than RAM,
-/// but a huge cache triggers expensive full-directory rescans during
-/// LRU enforcement (recursive_directory_iterator + sort + rebuild
-/// index on every overflow).  Keep it modest.
-size_t computeDiskFrameCacheBudget()
-{
-    constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
-    return 8 * kGiB;
-}
-
 } // namespace
 
 App* App::s_instance = nullptr;

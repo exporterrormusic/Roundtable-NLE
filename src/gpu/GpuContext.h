@@ -46,7 +46,6 @@ namespace rt {
 class Compositor;
 class EffectProcessor;
 class GpuTextureCache;
-class Nv12Converter;
 class SpineRenderer;
 class TransitionRenderer;
 
@@ -219,19 +218,6 @@ public:
     /// Sized to match the given output resolution.
     std::shared_ptr<TransitionRenderer> transitionRenderer(uint32_t width = 1920, uint32_t height = 1080);
 
-    // ── Shared Nv12Converter ────────────────────────────────────────────
-
-    /// Get or lazily create the shared NV12 → BGRA GPU converter.
-    /// Sized to match the given frame resolution.
-    std::shared_ptr<Nv12Converter> nv12Converter(uint32_t width = 1920, uint32_t height = 1080);
-
-    /// Source/destination-specific converter generation for scaled decode.
-    /// Keeping both dimensions in the key prevents input or output textures
-    /// from being resized while an earlier conversion is still in flight.
-    std::shared_ptr<Nv12Converter> nv12Converter(
-        uint32_t srcWidth, uint32_t srcHeight,
-        uint32_t dstWidth, uint32_t dstHeight);
-
     /// Read-only snapshot for diagnostics and renderer soak tests.
     /// Cache access is serialized with lazy generation creation.
     [[nodiscard]] GpuGenerationWorkingSetStats generationCacheStats() const;
@@ -241,6 +227,11 @@ public:
     /// Get or lazily create the shared CUDA↔Vulkan interop module.
     /// Returns nullptr if CUDA is not available.
     CudaVulkanInterop* cudaVulkanInterop();
+
+    /// The interop module if something has needed it already, else null. For
+    /// statistics: starting CUDA takes a third of a second, and this neither
+    /// does that nor waits for it.
+    [[nodiscard]] CudaVulkanInterop* cudaVulkanInteropIfRunning() const noexcept;
 
     /// True if the NVIDIA CUDA driver is available on this system.
     /// Quick check — does not initialize the full CUDA context.
@@ -258,9 +249,7 @@ public:
     /// The texture must be in SHADER_READ_ONLY_OPTIMAL layout.
     /// Returns true on success.  Safe to call from any thread
     /// (uses computeQueue with internal cmd buffer).
-    bool readbackTexture(void* texturePtr,
-                         uint32_t width, uint32_t height,
-                         std::vector<uint8_t>& outPixels);
+    bool readbackTexture(void* texturePtr, std::vector<uint8_t>& outPixels);
 
     // ── Shared binary-semaphore pool ────────────────────────────────────
     //
@@ -303,8 +292,6 @@ public:
         { return m_gpuTextureCacheDiag.load(std::memory_order_acquire); }
 
 private:
-    struct Nv12ConverterGeneration;
-
     GpuContext() = default;
     ~GpuContext();
 
@@ -329,7 +316,6 @@ private:
                        SpineRendererCacheKeyHash>
         m_spineRenderers{{6, 768ull * 1024ull * 1024ull}};
     GpuGenerationCache<TransitionRenderer> m_transitionRenderers{{3, 128ull * 1024ull * 1024ull}};
-    GpuGenerationCache<Nv12ConverterGeneration> m_nv12Converters{{8, 384ull * 1024ull * 1024ull}};
     std::unique_ptr<CudaVulkanInterop>   m_cudaVulkanInterop;
     std::unique_ptr<GpuResourceManager>  m_resourceManager;
 
@@ -373,10 +359,6 @@ private:
     uint64_t m_effectProcessorRequests{0};
     uint64_t m_effectProcessorCacheHits{0};
     uint64_t m_effectProcessorCreations{0};
-    uint64_t m_nv12ConverterRequests{0};
-    uint64_t m_nv12ConverterCacheHits{0};
-    uint64_t m_nv12ConverterCreations{0};
-
 };
 
 } // namespace rt

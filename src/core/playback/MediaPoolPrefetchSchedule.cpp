@@ -41,12 +41,11 @@ namespace rt {
 
 void MediaPool::scheduleExactPrefetch(MediaHandle handle,
                                       int64_t frameNumber,
-                                      ResolutionTier tier)
+                                      ResolutionTier tier, bool upcoming)
 {
     std::filesystem::path path;
     VideoStreamInfo info;
     bool packed = false;
-    bool isLooping = false;
     std::shared_ptr<MediaRevision> revision;
     {
         std::lock_guard lock(m_mutex);
@@ -57,7 +56,6 @@ void MediaPool::scheduleExactPrefetch(MediaHandle handle,
         info = entry->info;
         path = entry->path;
         packed = entry->packedAlpha;
-        isLooping = entry->loopPreDecodeStarted;
     }
 
     if (info.frameCount <= 1) {
@@ -67,8 +65,6 @@ void MediaPool::scheduleExactPrefetch(MediaHandle handle,
                                  info.frameCount - 1);
     }
     if (m_cache->contains(handle, frameNumber, tier)) return;
-
-    m_scheduler.setPlayhead(frameNumber);
 
     PrefetchTask task;
     task.revision = revision;
@@ -81,12 +77,11 @@ void MediaPool::scheduleExactPrefetch(MediaHandle handle,
     task.packedAlpha = packed;
     task.urgent = true;
     task.exactRequest = true;
-    task.isLoop = isLooping;
 
     bool inserted = false;
     {
         std::lock_guard lock(m_prefetchMutex);
-        m_handlePlayheadFrame[handle] = task.frameNumber;
+        if (!upcoming) m_handlePlayheadFrame[handle] = task.frameNumber;
         inserted = prefetch_detail::mergeExactTask(m_prefetchQueue,
                                                     std::move(task));
     }
@@ -107,7 +102,7 @@ void MediaPool::topUpDecodeAhead(MediaHandle handle, int64_t frameNumber,
     // Probe the frame playback will need half a window ahead — for a
     // sped-up clip that is a SHOWN frame, not frameNumber + window/2.
     const DecodeAheadRate rate = decodeAheadRate(handle, sourceFps);
-    const int window = m_scheduler.maxLookahead();
+    const int window = perfProfile().prefetchAheadFrames;
     const auto ahead = plannedDecodeAheadFrames(rate, frameNumber + 1,
                                                 std::max(2, window / 2));
     if (ahead.empty())
@@ -137,23 +132,29 @@ void MediaPool::schedulePrefetch(MediaHandle handle, int64_t afterFrame, int cou
     {
         auto now = std::chrono::steady_clock::now();
         std::lock_guard lock(m_prefetchMutex);
-        m_handlePlayheadFrame[handle] = afterFrame;
-        auto it = m_lastScheduleTime.find(handle);
-        if (it != m_lastScheduleTime.end()) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second);
+        auto& playhead = m_handlePlayheadFrame[handle];
+        // A jump to another take can occur inside the ordinary refill cooldown.
+        // Keep throttling adjacent frames, but replace the obsolete window at a cut.
+        const bool jumped = urgent && (playhead - afterFrame > 3 || afterFrame - playhead > 16);
+        playhead = afterFrame;
+        auto it = m_lastPlan.find(handle);
+        if (it != m_lastPlan.end()) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.at);
             const int cooldownMs = interactivePlayback ? 120 : 40;
-            if (elapsed.count() < cooldownMs) {
+            // Playback gets past a short plan (a cut asks for a few frames)
+            // before the cooldown is over; nothing is queued there yet.
+            const bool pastPlan = urgent && afterFrame > it->second.through;
+            if (!jumped && !pastPlan && elapsed.count() < cooldownMs) {
                 m_prefetchCv.notify_all();
                 return;
             }
         }
-        m_lastScheduleTime[handle] = now;
+        m_lastPlan[handle] = {now};
     }
 
     std::filesystem::path path;
     VideoStreamInfo info;
     bool packed = false;
-    bool isLooping = false;
     std::shared_ptr<MediaRevision> revision;
     {
         std::lock_guard lock(m_mutex);
@@ -164,10 +165,8 @@ void MediaPool::schedulePrefetch(MediaHandle handle, int64_t afterFrame, int cou
         info = entry->info;
         path = entry->path;
         packed = entry->packedAlpha;
-        isLooping = entry->loopPreDecodeStarted;
     }
     const int64_t maxFrame = info.frameCount > 0 ? info.frameCount - 1 : INT64_MAX;
-    const int64_t fc = info.frameCount;
 
     if (info.frameCount <= 1) {
         if (m_cache->contains(handle, 0, tier))
@@ -227,10 +226,10 @@ void MediaPool::schedulePrefetch(MediaHandle handle, int64_t afterFrame, int cou
         // shuttle) — see DecodeAheadPlan.h.
         const DecodeAheadRate rate = decodeAheadRate(handle, info.fps);
         // Bound the lookahead window in DISPLAYED frames, not source frames, so
-        // a strided prefetch still buffers ~maxLookahead frames ahead (without
-        // this, stride N would shrink the buffer to maxLookahead/N → stutter).
+        // a strided prefetch still buffers a whole window ahead (without this,
+        // stride N would shrink the buffer to window/N → stutter).
         const int64_t lookaheadWindow = static_cast<int64_t>(std::ceil(
-            static_cast<double>(m_scheduler.maxLookahead()) *
+            static_cast<double>(perfProfile().prefetchAheadFrames) *
             std::max(1.0, rate.step)));
         const int effectiveCount = interactivePlayback ? std::min(count, 16) : count;
         std::vector<int64_t> plan =
@@ -239,21 +238,15 @@ void MediaPool::schedulePrefetch(MediaHandle handle, int64_t afterFrame, int cou
         // plan even if the rate hint's phase predicted a neighbour.
         if (urgent && (plan.empty() || plan.front() != afterFrame))
             plan.insert(plan.begin(), afterFrame);
-        // Update scheduler playhead for lookahead bounding.
-        m_scheduler.setPlayhead(afterFrame);
+        int64_t through = afterFrame - 1;
         for (int i = 0; i < static_cast<int>(plan.size()); ++i) {
-            int64_t fn = plan[static_cast<size_t>(i)];
+            const int64_t fn = plan[static_cast<size_t>(i)];
+            if (fn > maxFrame) break;
 
-            if (fn > maxFrame) {
-                if (isLooping && fc > 1) {
-                    fn = ((fn % fc) + fc) % fc;
-                } else {
-                    break;
-                }
-            }
-
-            if (m_cache->contains(handle, fn, tier))
+            if (m_cache->contains(handle, fn, tier)) {
+                through = fn;
                 continue;
+            }
 
             // Lookahead gate (stride-scaled): skip frames outside the bounded
             // displayed-frame window (unless this is the urgent target frame).
@@ -272,15 +265,15 @@ void MediaPool::schedulePrefetch(MediaHandle handle, int64_t afterFrame, int cou
             task.info        = info;
             task.packedAlpha = packed;
             task.urgent      = (urgent && i == 0);
-            task.isLoop      = isLooping;
             // A protected exact endpoint may already occupy this key. Do not
             // add a strided lookahead duplicate behind it.
-            if (prefetch_detail::containsTaskKey(m_prefetchQueue, task))
-                continue;
-            if (m_prefetchQueue.size() >=
-                prefetch_detail::kMaxExactQueueDepth) {
+            if (prefetch_detail::containsTaskKey(m_prefetchQueue, task)) {
+                through = fn;
                 continue;
             }
+            if (m_prefetchQueue.size() >= prefetch_detail::kMaxExactQueueDepth)
+                break;
+            through = fn;
             if (task.urgent) {
                 m_prefetchQueue.push_front(task);
             } else {
@@ -302,6 +295,8 @@ void MediaPool::schedulePrefetch(MediaHandle handle, int64_t afterFrame, int cou
             }
             m_perf.prefetchScheduled.fetch_add(1, std::memory_order_relaxed);
         }
+        if (const auto it = m_lastPlan.find(handle); it != m_lastPlan.end())
+            it->second.through = through;
     }
     m_prefetchCv.notify_all();
 }
@@ -365,6 +360,8 @@ void MediaPool::prefetchWorker(int workerId)
         // Lazy retry: if GpuContext became initialised since worker start,
         // arm WorkerGpuState now.  No-op when already ready.
         if (!wgs.ready()) tryInitWgs();
+        wgs.pollAndCleanup();
+        m_pictureMemory->releaseIdle(prefetch_detail::kIdleDecoderRelease);
 
         // Release decoders this worker hasn't used for a while (beyond the
         // few kept warm). They used to live until 8 other files pushed them
@@ -542,6 +539,13 @@ void MediaPool::prefetchWorker(int workerId)
                 m_prefetchCv.wait_for(lock, std::chrono::milliseconds(2));
                 continue;
             }
+            // Playback went past this frame while the task waited. Decoding
+            // it now would only make the next ones late as well.
+            if (playbackIsPast(*pick, pick->frameNumber)) {
+                m_prefetchQueue.erase(pick);
+                m_perf.prefetchTooLate.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             m_prefetchPackedOwner.emplace(pick->handle, workerId);
             task = *pick;
             m_prefetchQueue.erase(pick);
@@ -602,6 +606,7 @@ void MediaPool::prefetchWorker(int workerId)
         if (!state.decoder) {
             auto openT0 = std::chrono::steady_clock::now();
             state.decoder = std::make_unique<VideoDecoder>();
+            state.decoder->setPictureMemory(m_pictureMemory);
             const bool useHwDecode =
                 (workerId < nvdecWorkers ||
                  (m_anyWorkerMayUseNvdec.load(std::memory_order_acquire) &&
@@ -611,8 +616,15 @@ void MediaPool::prefetchWorker(int workerId)
             // (ProRes, DNxHR, CineForm) falls back to software inside open(),
             // and with 0 it got slice threads only — one core for CineForm,
             // which threads by frame.
-            const int swThreads = prefetchSoftwareDecodeThreads();
-            if (!state.decoder->open(task.filePath, /*forceSoftware=*/!useHwDecode, /*maxThreads=*/swThreads)) {
+            // ProRes frames are independent. Slice workers avoid a frame-thread
+            // pipeline of additional full-resolution alpha frames at each cut.
+            const bool sliceOnly = task.info.codecName == "prores" && task.info.hasAlpha;
+            // The 60 fps portrait alpha recordings need more than the usual
+            // eight threads to leave room for conversion within 16.7 ms.
+            const int swThreads = sliceOnly && task.info.fps >= 50 &&
+                                  std::thread::hardware_concurrency() >= 32
+                ? 16 : prefetchSoftwareDecodeThreads();
+            if (!state.decoder->open(task.filePath, /*forceSoftware=*/!useHwDecode, swThreads, sliceOnly)) {
                 spdlog::warn("MediaPool prefetch[{}]: failed to open decoder for handle {} '{}'",
                              workerId, task.handle, pathToUtf8(task.filePath.filename()));
                 state.decoder.reset();
@@ -633,8 +645,8 @@ void MediaPool::prefetchWorker(int workerId)
             acceptFreshProbe(task.handle, task.revision, task.info);
         }
         auto frame = decodePrefetchFrame(state, task, &wgs);
-        auto decMs = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - decT0).count();
+        auto took = std::chrono::steady_clock::now() - decT0;
+        const auto decMs = std::chrono::duration<double, std::milli>(took).count();
         if (decMs > 80.0) {
             spdlog::info("[PERF SLOW DECODE] prefetch[{}] handle={} frame={} took {:.0f}ms "
                          "(packedAlpha={} hasAlpha={})",
@@ -642,10 +654,7 @@ void MediaPool::prefetchWorker(int workerId)
                          task.packedAlpha, task.info.hasAlpha);
         }
         if (frame) {
-            if (!task.revision->publish([&] {
-                m_cache->put(frame);
-                if (m_diskCache) m_diskCache->putAsync(frame);
-            })) continue;
+            if (!task.revision->publish([&] { m_cache->put(frame); })) continue;
             m_perf.prefetchDeliveries.fetch_add(1, std::memory_order_relaxed);
             ++decodedCount;
             if (decodedCount % 30 == 1) {
@@ -699,6 +708,7 @@ void MediaPool::prefetchWorker(int workerId)
                       decodeAheadRate(task.handle, task.info.fps),
                       task.frameNumber + 1, kMaxFollowUp)
                 : std::vector<int64_t>{};
+            auto tookBefore = took;
 
             for (int f = 1; f <= static_cast<int>(followPlan.size()); ++f) {
                 const int64_t nextFn = followPlan[static_cast<size_t>(f - 1)];
@@ -715,10 +725,20 @@ void MediaPool::prefetchWorker(int workerId)
                     for (const auto& qt : m_prefetchQueue) {
                         if (qt.urgent &&
                             (qt.exactRequest ||
+                             (qt.handle == task.handle && task.info.allIntra &&
+                              (qt.frameNumber < task.frameNumber || qt.frameNumber > nextFn + 3)) ||
                              (f > 3 && qt.handle != task.handle))) {
                             goto endFollowUp;
                         }
                     }
+                }
+
+                // Go on to the first frame that will still be in time. The
+                // shorter of the last two decodes, so that one slow one
+                // doesn't skip more than it has to.
+                if (playbackIsPast(task, nextFn, std::min(took, tookBefore))) {
+                    m_perf.prefetchTooLate.fetch_add(1, std::memory_order_relaxed);
+                    continue;
                 }
 
                 PrefetchTask followTask = task;
@@ -726,12 +746,11 @@ void MediaPool::prefetchWorker(int workerId)
                 followTask.tier        = followTier;
                 followTask.urgent      = false;
 
+                const auto followT0 = std::chrono::steady_clock::now();
                 auto followFrame = decodePrefetchFrame(state, followTask, &wgs);
+                tookBefore = std::exchange(took, std::chrono::steady_clock::now() - followT0);
                 if (followFrame) {
-                    if (!task.revision->publish([&] {
-                        m_cache->put(followFrame);
-                        if (m_diskCache) m_diskCache->putAsync(followFrame);
-                    })) break;
+                    if (!task.revision->publish([&] { m_cache->put(followFrame); })) break;
                     m_perf.prefetchDeliveries.fetch_add(1, std::memory_order_relaxed);
                     ++decodedCount;
                 } else {

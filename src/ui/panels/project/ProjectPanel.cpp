@@ -14,14 +14,13 @@
  *                                 applyNewPanelResponsiveLayout
  *   ProjectPanelSidePanel.cpp   — toggleSidePanel, showSidePanel, hideSidePanel,
  *                                 onCreateClicked, onSearchTextChanged,
- *                                 onSortChanged, onFileTreeDoubleClicked,
- *                                 onOpenListItemDoubleClicked, populateOpenList
+ *                                 onSortChanged, onOpenListItemDoubleClicked,
+ *                                 populateOpenList
  *   ProjectPanelContextMenu.cpp — showContextMenu, showOpenListContextMenu
  *   ProjectPanelEvents.cpp      — keyPressEvent, mousePressEvent, eventFilter,
  *                                 resizeEvent
  *   ProjectPanelThumbnails.cpp  — thumbnailPathForProject, removeThumbnailForProject,
- *                                 setThumbnailForProject, setThumbnailFromPixels,
- *                                 setThumbnailFromImage
+ *                                 setThumbnailForProject, writeThumbnail
  */
 
 #include "panels/project/ProjectPanel.h"

@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NV12 and P010 -> 8-bit BGRA (Qt's ARGB32 byte order). See yuv_to_rgb.glsl.
+
+#define INTERLEAVED_CHROMA
+#include "yuv_to_rgb.glsl"
+
+layout(binding = OUTPUT_BINDING, rgba8) uniform writeonly image2D outputImage;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (!insideOutput(pixel)) return;
+    imageStore(outputImage, pixel, rgbaAt(pixel).bgra);
+}

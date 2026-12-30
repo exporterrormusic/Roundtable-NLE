@@ -31,7 +31,7 @@ void AudioSync::setVoiceGenerationPanel(QWidget* panel)
         m_audioSidePanelStack->removeWidget(m_voiceGenerationPage);
     m_voiceGenerationPage = panel;
     m_voiceGenerationPage->setObjectName(QStringLiteral("AudioTtsPanel"));
-    m_audioSidePanelStack->insertWidget(5, m_voiceGenerationPage);
+    m_audioSidePanelStack->addWidget(m_voiceGenerationPage);
 }
 
 void AudioSync::showVoiceGenerationPanel()

@@ -68,7 +68,6 @@ public:
 
     enum Mode { Library = 0, Puppets = 1, Convert = 2, Compose = 3, Settings = 4 };
 
-    void setMode(Mode mode);
     [[nodiscard]] Mode currentMode() const noexcept;
 
 private:

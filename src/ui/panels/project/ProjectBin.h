@@ -82,6 +82,7 @@ class ProjectBin : public QWidget
     Q_OBJECT
 
 public:
+    bool addSyncedSequence(std::unique_ptr<Timeline> sequence);
     explicit ProjectBin(QWidget* parent = nullptr);
     ~ProjectBin() override;
 
@@ -239,9 +240,6 @@ public:
     /// Get the zoom slider.
     [[nodiscard]] QSlider* zoomSlider() const noexcept { return m_zoomSlider; }
 
-    /// Current active tab type.
-    [[nodiscard]] MediaType activeTabType() const noexcept { return m_activeType; }
-
     // ── View mode ───────────────────────────────────────────────────────
 
     /// Whether the bin is currently showing list view or icon view.
@@ -343,7 +341,6 @@ signals:
     void projectCreated(class Project* project);
 
 private slots:
-    void onFilterChanged(int index);
     void onSearchChanged(const QString& text);
     void onZoomChanged(int value);
     void onItemDoubleClicked(int index, const std::filesystem::path& filePath);
@@ -467,7 +464,6 @@ private:
 
     // State
     bool        m_listView{true};  // Default to list view (Premiere style)
-    MediaType   m_activeType{MediaType::Unknown}; // Unknown = All
     QStringList m_iconBinPath;     // Current folder path in icon view
     MediaPool*  m_pool{nullptr};
     struct ProbePool {

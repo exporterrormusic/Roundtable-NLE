@@ -23,7 +23,6 @@
 #include "decode/PixelOps.h"
 extern "C" {
 #include <libswscale/swscale.h>
-#include <libavutil/imgutils.h>
 }
 #endif
 
@@ -77,94 +76,59 @@ extern "C" {
 namespace rt {
 
 // ═════════════════════════════════════════════════════════════════════════════
-// AVFrame → QImage conversion helper  (YUV420P / NV12 / HW → BGRA)
+// DecodedFrame → QImage conversion helper
 // ═════════════════════════════════════════════════════════════════════════════
 #ifdef ROUNDTABLE_HAS_FFMPEG
-// Thread-local cached SwsContext — safe with async video decode threads
-static thread_local SwsContext* s_swsCtx    = nullptr;
-static thread_local int         s_swsSrcW   = 0;
-static thread_local int         s_swsSrcH   = 0;
-static thread_local int         s_swsDstW   = 0;
-static thread_local int         s_swsDstH   = 0;
-static thread_local AVPixelFormat s_swsFmt  = AV_PIX_FMT_NONE;
+namespace {
 
-/// Maximum preview decode resolution.
-/// Frames are downscaled during sws_scale so we never convert at full ProRes
-/// 4444 resolution (~8 MP) just for preview.  Cap each axis independently at
-/// 1920 to support both landscape AND portrait content without aggressive
-/// downscaling.  The WebM transcodes are already 1080px wide, so portrait
-/// content (e.g. 1080×1888) passes through at full quality instead of being
-/// squashed to ~411×720 by the old 1280×720 cap.
-static constexpr int PREVIEW_MAX_WIDTH  = 1920;
-static constexpr int PREVIEW_MAX_HEIGHT = 1920;
+/// The scaler of one clip. Clips can't share one: it holds the clip's colour
+/// matrix, which isn't part of its key (SwsCacheRef).
+struct PreviewScaler {
+    PreviewScaler() = default;
+    PreviewScaler(const PreviewScaler&) = delete;
+    PreviewScaler& operator=(const PreviewScaler&) = delete;
+    ~PreviewScaler() { sws_freeContext(static_cast<SwsContext*>(ctx)); }
 
-static QImage decodeFrameToQImage(DecodedFrame& df, VideoDecoder* decoder)
+    void* ctx{nullptr};
+    int   srcW{0}, srcH{0}, srcFmt{-1}, dstW{0}, dstH{0};
+};
+
+/// The picture in the colours playback and export give it, at most 1920 a side
+/// (so that a portrait 1080x1888 clip keeps its size).
+QImage decodeFrameToQImage(DecodedFrame& df, VideoDecoder& decoder, PreviewScaler& scaler)
 {
     // If hardware frame, transfer to CPU first
     DecodedFrame cpuFrame;
     DecodedFrame* src = &df;
-    if (df.isHardware && decoder) {
-        if (!decoder->transferHardwareFrame(df, cpuFrame))
+    if (df.isHardware) {
+        if (!decoder.transferHardwareFrame(df, cpuFrame))
             return {};
         src = &cpuFrame;
     }
-
-    AVFrame* avf = src->avFrame;
-    if (!avf || !avf->data[0])
+    if (!src->data[0] || src->width == 0 || src->height == 0)
         return {};
 
-    int w = avf->width;
-    int h = avf->height;
-    if (w <= 0 || h <= 0)
+    constexpr int kMaxSide = 1920;
+    int dstW = static_cast<int>(src->width);
+    int dstH = static_cast<int>(src->height);
+    if (const int side = std::max(dstW, dstH); side > kMaxSide) {
+        const double scale = static_cast<double>(kMaxSide) / side;
+        dstW = std::max(1, static_cast<int>(dstW * scale));
+        dstH = std::max(2, static_cast<int>(dstH * scale) & ~1);   // even: packed-alpha halves
+    }
+
+    CachedFrame converted;
+    if (!convertDecodedToBgra(*src, resolveDecodedAvFormat(*src), dstW, dstH,
+                              decoder.info(), /*sourceFile=*/{},   // the callers key green screens
+                              {scaler.ctx, scaler.srcW, scaler.srcH, scaler.srcFmt,
+                               scaler.dstW, scaler.dstH},
+                              /*pool=*/nullptr, converted, /*swsThreads=*/4))
         return {};
-
-    // Use the AVFrame's actual pixel format — handles all formats correctly
-    AVPixelFormat srcFmt = static_cast<AVPixelFormat>(avf->format);
-
-    // If already BGRA at a reasonable size, create QImage directly
-    if (srcFmt == AV_PIX_FMT_BGRA && w <= PREVIEW_MAX_WIDTH && h <= PREVIEW_MAX_HEIGHT) {
-        QImage img(avf->data[0], w, h, avf->linesize[0],
-                   QImage::Format_ARGB32);
-        return img.copy();
-    }
-
-    // Downscale to preview dimensions during sws_scale.
-    // This is the key optimisation for ProRes 4444 (YUVA444P10LE → BGRA):
-    // converting+scaling at 640×360 is ~9× less work than at 1920×1080.
-    int dstW = w, dstH = h;
-    if (dstW > PREVIEW_MAX_WIDTH || dstH > PREVIEW_MAX_HEIGHT) {
-        float scaleX = static_cast<float>(PREVIEW_MAX_WIDTH)  / static_cast<float>(w);
-        float scaleY = static_cast<float>(PREVIEW_MAX_HEIGHT) / static_cast<float>(h);
-        float scale  = std::min(scaleX, scaleY);
-        dstW = std::max(1, static_cast<int>(w * scale));
-        dstH = std::max(2, static_cast<int>(h * scale) & ~1);   // even: packed-alpha halves
-    }
-
-    // Re-use cached SwsContext when dimensions and format haven't changed
-    if (s_swsCtx && (w != s_swsSrcW || h != s_swsSrcH ||
-                     dstW != s_swsDstW || dstH != s_swsDstH || srcFmt != s_swsFmt)) {
-        sws_freeContext(s_swsCtx);
-        s_swsCtx = nullptr;
-    }
-    if (!s_swsCtx) {
-        s_swsCtx = sws_getContext(
-            w, h, srcFmt,
-            dstW, dstH, AV_PIX_FMT_BGRA,
-            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-        s_swsSrcW = w;  s_swsSrcH = h;
-        s_swsDstW = dstW; s_swsDstH = dstH;
-        s_swsFmt  = srcFmt;
-    }
-    if (!s_swsCtx) return {};
-
-    QImage result(dstW, dstH, QImage::Format_ARGB32);
-    uint8_t* dstData[1] = { result.bits() };
-    int dstStride[1] = { static_cast<int>(result.bytesPerLine()) };
-
-    sws_scale(s_swsCtx, avf->data, avf->linesize, 0, h, dstData, dstStride);
-
-    return result;
+    return QImage(converted.pixels.data(), dstW, dstH,
+                  static_cast<qsizetype>(converted.stride), QImage::Format_ARGB32).copy();
 }
+
+} // namespace
 #endif
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -178,11 +142,16 @@ QImage ShotComposer::extractVideoThumbnail(const std::string& path)
     if (it != m_videoFrameCache.end())
         return it->second;
 
-    spdlog::info("ShotComposer: extractVideoThumbnail called for '{}'", path);
+    const QImage frame = readFirstVideoFrame(QString::fromStdString(path));
+    if (!frame.isNull())
+        m_videoFrameCache[path] = frame;
+    return frame;
+}
 
-
+QImage ShotComposer::readFirstVideoFrame(const QString& path)
+{
     // Resolve video path to absolute (try .webm first, fall back to .mov)
-    QString videoPath = QString::fromStdString(path);
+    QString videoPath = path;
     auto resolveVideoPath = [](const QString& vp) -> QString {
         if (QFileInfo::exists(vp))
             return QFileInfo(vp).absoluteFilePath();
@@ -203,7 +172,7 @@ QImage ShotComposer::extractVideoThumbnail(const std::string& path)
         }
     }
     if (resolved.isEmpty()) {
-        spdlog::error("ShotComposer: video file not found: '{}'", path);
+        spdlog::error("ShotComposer: video file not found: '{}'", path.toStdString());
         return {};
     }
     videoPath = resolved;
@@ -218,8 +187,9 @@ QImage ShotComposer::extractVideoThumbnail(const std::string& path)
         VideoDecoder decoder;
         if (decoder.open(utf8ToPath(videoPath.toStdString()), /*forceSoftware=*/true)) {
             DecodedFrame df;
+            PreviewScaler scaler;
             if (decoder.decodeNext(df))
-                frame = decodeFrameToQImage(df, &decoder);
+                frame = decodeFrameToQImage(df, decoder, scaler);
         } else {
             spdlog::warn("ShotComposer: cannot open '{}' for a thumbnail: {}",
                          videoPath.toStdString(), decoder.lastError());
@@ -230,12 +200,11 @@ QImage ShotComposer::extractVideoThumbnail(const std::string& path)
         frame = frame.convertToFormat(QImage::Format_ARGB32);
         // Chroma-key generated H264_Green cache entries and legacy
         // GREEN-suffixed media so thumbnails never expose the key colour.
-        if (isGreenScreenMediaPath(utf8ToPath(path)))
+        if (isGreenScreenMediaPath(utf8ToPath(path.toStdString())))
             chromaKeyInPlace(frame.bits(),
                              static_cast<size_t>(frame.width()) * frame.height());
-        m_videoFrameCache[path] = frame;
         spdlog::info("ShotComposer: extracted video thumbnail {}x{} from '{}'",
-            frame.width(), frame.height(), path);
+            frame.width(), frame.height(), path.toStdString());
     } else {
         spdlog::warn("ShotComposer: no thumbnail frame decoded from '{}'",
                      videoPath.toStdString());
@@ -309,7 +278,8 @@ ShotComposer::getOrCreateVideoPlayer(const std::string& path)
     // Decode the first frame
     DecodedFrame df;
     if (state->decoder->decodeNext(df)) {
-        QImage firstFrame = decodeFrameToQImage(df, state->decoder.get());
+        PreviewScaler scaler;
+        QImage firstFrame = decodeFrameToQImage(df, *state->decoder, scaler);
         if (!firstFrame.isNull()) {
             // Unpack packed-alpha immediately so the initial display is correct
             if (firstFrame.height() > firstFrame.width() &&
@@ -336,6 +306,7 @@ ShotComposer::getOrCreateVideoPlayer(const std::string& path)
     // then goes back to sleep. No per-frame thread creation overhead.
     std::weak_ptr<VideoPlaybackState> wp = state;
     state->workerThread.start("Shot composer video", [wp](std::stop_token stop) {
+        PreviewScaler scaler;
         while (true) {
             auto sp = wp.lock();
             if (!sp) return;
@@ -364,7 +335,7 @@ ShotComposer::getOrCreateVideoPlayer(const std::string& path)
                 ok = sp->decoder->decodeNext(df);
             }
             if (ok) {
-                QImage frame = decodeFrameToQImage(df, sp->decoder.get());
+                QImage frame = decodeFrameToQImage(df, *sp->decoder, scaler);
                 if (!frame.isNull()) {
                     // Unpack packed-alpha on the worker thread (not the UI thread)
                     // to avoid blocking the 16ms paint timer.

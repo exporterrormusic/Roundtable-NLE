@@ -133,6 +133,8 @@ void AudioSync::populateCards()
     m_cardWidgets.clear();
     m_cardClipIndices.clear();
     m_takePreviewLabels.clear();
+    m_showView.reset();   // every card is rebuilt: nothing to compare with
+    refreshShow();
     setHighlightedCard(nullptr);
     m_selectedLeftCard = nullptr;
 
@@ -172,7 +174,7 @@ void AudioSync::populateCards()
         return;
     }
 
-    // Character filter from MATCH side panel list
+    // Character filter beside the script lines
     QString filterChar;
     bool filterUnmatched = false;
     if (m_charFilterList && m_charFilterList->currentRow() > 0) {
@@ -262,7 +264,7 @@ void AudioSync::populateCards()
     // and one slightly delayed to overwrite any focus-driven auto-scroll
     // that QScrollArea performs when widgets are re-parented in.
     auto restoreScroll = [this, savedScrollPos]() {
-        if (!m_rightScrollArea) return;
+        if (!m_rightScrollArea || m_highlightedCard || m_cardBuild.pendingScrollLine >= 0) return;
         auto* sb = m_rightScrollArea->verticalScrollBar();
         if (!sb) return;
         sb->blockSignals(true);
@@ -947,15 +949,8 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
             preview->setFixedSize(192, 108);
             preview->setCursor(Qt::PointingHandCursor);
             preview->setHoverScrubEnabled(true);
-            preview->setToolTip(QStringLiteral(
-                "Hover and move left/right to scrub this take.\n"
-                "Click to open the take player (big view + in/out points)."));
             QPointer<VideoFrameView> previewGuard(preview);
-            frameGrabber()->requestStill(
-                preview, clip.sourceFile, clip.start + 0.35 * std::max(0.0, clip.end - clip.start),
-                preview->requestSize(), [previewGuard](const QImage& image) {
-                    if (previewGuard) previewGuard->setPoster(image);
-                });
+            requestTakePoster(preview, clipIdx);
             connect(preview, &VideoFrameView::hoverScrubbed, this,
                     [this, clipIdx, previewGuard](double fraction) {
                 // Playback owns the preview while this take plays.
@@ -965,23 +960,21 @@ void AudioSync::fillCard(QFrame* card, const ScriptLine& line, int cardIdx,
                 const auto& c = session().clips[clipIdx];
                 frameGrabber()->requestLive(
                     previewGuard, c.sourceFile, c.start + fraction * std::max(0.0, c.end - c.start),
-                    previewGuard->requestSize(), [previewGuard](const QImage& image) {
+                    takeFrameSize(*previewGuard, clipIdx), [this, clipIdx, previewGuard](const QImage& image) {
                         if (previewGuard && previewGuard->isHoverScrubbing())
-                            previewGuard->setFrame(image);
+                            previewGuard->setFrame(framedTake(clipIdx, image, previewGuard->requestSize()));
                     }, VideoFrameGrabber::HoverScrub);
             });
             connect(preview, &VideoFrameView::hoverEnded, this, [this, clipIdx, previewGuard]() {
                 if (previewGuard && m_playingClipIdx != static_cast<int>(clipIdx))
                     previewGuard->showPoster();
             });
-            connect(preview, &VideoFrameView::clicked, this, [this, clipIdx]() {
-                // Deferred: the dialog's result may rebuild this card.
-                QTimer::singleShot(0, this, [this, clipIdx]() {
-                    if (!m_destroying.load(std::memory_order_acquire)) openTakePlayer(clipIdx);
-                });
-            });
             m_takePreviewLabels[primaryClipIdx] = preview;
-            mediaRow->addWidget(preview);
+            auto* picture = new QVBoxLayout;
+            picture->setSpacing(4);
+            picture->addWidget(preview, 0, Qt::AlignLeft);
+            addPictureControls(picture, leftWidget, preview, clipIdx);
+            mediaRow->addLayout(picture);
             mediaRow->addWidget(waveform, 1);
             leftLayout->addLayout(mediaRow);
         } else {
@@ -1438,6 +1431,7 @@ void AudioSync::rebuildCardsForLines(const std::vector<int>& lineNumbers)
         return;
     }
 
+    refreshShow();
     const CardBuildContext ctx = makeCardBuildContext();
     for (int lineNumber : lineNumbers) {
         const ScriptLine* line = nullptr;
@@ -1465,6 +1459,10 @@ void AudioSync::rebuildCardsForLines(const std::vector<int>& lineNumbers)
             fillCard(card, *line, cardIdx, ctx, waveform, clipIdx);
             if (i < m_cardWaveforms.size())   m_cardWaveforms[i]   = waveform;
             if (i < m_cardClipIndices.size()) m_cardClipIndices[i] = clipIdx;
+            if (m_highlightedCard == card) {
+                m_selectedClipIdx = clipIdx;
+                setHighlightedCard(card);
+            }
             for (auto* child : card->findChildren<QWidget*>()) {
                 if (qobject_cast<QLineEdit*>(child) || qobject_cast<QComboBox*>(child))
                     continue;

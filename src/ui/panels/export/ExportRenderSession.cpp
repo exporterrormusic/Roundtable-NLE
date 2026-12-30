@@ -336,7 +336,10 @@ RenderResult ExportRenderSession::renderFrame(
 
     bindSnapshot(snapshot);
 
-    result.frame = m_compositeService->tryBuild16fPassthrough(tick, outW, outH, preserveAlpha);
+    // Decodes the source itself, so only for an encoder that can use the result.
+    if (snapshot->deepColorOutput)
+        result.frame = m_compositeService->tryBuild16fPassthrough(
+            tick, outW, outH, preserveAlpha);
     if (result.frame) {
         result.status = RenderResultStatus::Ready;
         result.diagnostics.status = result.status;

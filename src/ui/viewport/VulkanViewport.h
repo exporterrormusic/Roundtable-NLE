@@ -74,7 +74,6 @@ public:
 
     /// Display a CPU frame (fallback when GPU is unavailable).
     void displayFrame(std::shared_ptr<CachedFrame> frame);
-    void displayFrame(const CachedFrame& frame);
 
     /// Clear to black.
     void clearFrame();

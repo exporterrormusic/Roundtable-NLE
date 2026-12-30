@@ -4,6 +4,7 @@
 // Extracted from ExportPanel.cpp for file size (behavior-preserving).
 
 #include "panels/export/ExportPanel.h"
+#include "ExportFileName.h"
 #include "panels/export/ExportMiniTimeline.h"
 #include "PathUtils.h"
 
@@ -97,8 +98,9 @@ void ExportPanel::syncPartsFromOutputPath()
 void ExportPanel::syncOutputPathFromParts()
 {
     if (!m_outputPath || !m_fileNameEdit) return;
-    const QString name = m_fileNameEdit->text().trimmed();
-    if (name.isEmpty()) return;
+    if (m_fileNameEdit->text().trimmed().isEmpty()) return;
+    const QString name = exportFileName(m_fileNameEdit->text());
+    if (name != m_fileNameEdit->text()) m_fileNameEdit->setText(name);
 
     QString dir = QFileInfo(m_outputPath->text()).path();
     if (dir.isEmpty() || dir == QStringLiteral(".")) {
@@ -147,8 +149,7 @@ void ExportPanel::onBrowseOutput()
         } else if (m_project) {
             defaultName = QString::fromStdString(m_project->name());
         }
-        if (defaultName.isEmpty())
-            defaultName = QStringLiteral("export");
+        defaultName = exportFileName(defaultName);
         if (audioOnly && QFileInfo(defaultName).suffix().isEmpty())
             defaultName += audioExt;
 
@@ -828,18 +829,10 @@ void ExportPanel::onPollProgress()
             frameIdx, j->config.encoderConfig.fpsNum,
             std::max<uint32_t>(j->config.encoderConfig.fpsDen, 1u));
 
-        // Pixels are already on the CPU (the worker encoded them), so no
-        // ensurePixels() — its lazy readback is not safe off the render thread.
-        auto frame = m_renderQueue->latestFrame();
-        if (frame && !frame->pixels.empty() && frame->width > 0 && frame->height > 0) {
-            uint32_t stride = frame->stride > 0 ? frame->stride : frame->width * 4;
-            QImage img(frame->pixels.data(), static_cast<int>(frame->width),
-                       static_cast<int>(frame->height), static_cast<int>(stride),
-                       QImage::Format_ARGB32);
-            QPixmap pix = QPixmap::fromImage(img).scaled(
-                m_previewImageLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            m_previewImageLabel->setPixmap(pix);
-        }
+        // Its pixels are already on the CPU (the worker encoded them); the
+        // preview's thread only scales them.
+        if (auto frame = m_renderQueue->latestFrame(); frame && !frame->pixels.empty() && isVisible())
+            requestPreview([frame = std::move(frame)] { return frame; });
 
         if (m_miniTimeline)
             m_miniTimeline->setPlayhead(tick);

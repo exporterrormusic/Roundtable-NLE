@@ -177,17 +177,6 @@ public:
     /// the next composite re-uploads the freshly decoded pixels.
     void invalidateMediaPoolSlots(uint64_t mediaId);
 
-    // ── Semaphore pool (inter-queue compute->graphics sync) ──────────────
-    /// Each composite frame acquires a dedicated binary semaphore to
-    /// avoid the ring-buffer wrap race: the per-slot semaphore in
-    /// GpuWorkSubmission can be re-signalled before the presenter has
-    /// consumed it — undefined behaviour in Vulkan.  A pool of
-    /// dedicated semaphores ensures each frame gets a unique handle
-    /// that is never re-signalled while still pending on the graphics
-    /// queue.  The pool starts small and grows as needed.
-    [[nodiscard]] VkSemaphore acquireFrameSemaphore();
-    void releaseFrameSemaphore(VkSemaphore sem);
-
     // ── GPU timing telemetry (per-stage VkQueryPool) ────────────────────
     /// Most recent resolved per-stage GPU timings, in milliseconds.  Updated
     /// once per frame, lagging by kRingSize submissions (we read the slot

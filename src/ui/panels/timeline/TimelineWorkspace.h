@@ -27,6 +27,7 @@
  * *, which take the workspace itself:
  *   SnapshotSync             when the edited model is copied for render
  *                            threads (history, commits, idle check)
+ *   StillRenderer            a picture drawn beside the monitor (thumbnail)
  *   ClipBindingController    which clip the clip panels show: selection,
  *                            clearing, letting go of removed clips
  *   SequenceTabsController   the sequence tab bar
@@ -134,6 +135,7 @@ class AnimationVideoCache;
 class Clip;
 class CompositeService;
 class SnapshotSync;
+class StillRenderer;
 class ExportRenderSession;
 struct OpacityMask;
 struct Marker;
@@ -344,6 +346,10 @@ public:
     std::shared_ptr<struct CachedFrame> compositeFrame(
         const RenderRequest& request);
     [[nodiscard]] RenderResult renderFrame(const RenderRequest& request);
+    /// Draw one picture without making the window wait: `use` gets it on the
+    /// thread that drew it (null if it couldn't be drawn). See StillRenderer.
+    void drawStill(const RenderRequest& request,
+                   std::function<void(const std::shared_ptr<struct CachedFrame>&)> use);
 
     /// Create one isolated renderer/preflight/cache owner for an export queue
     /// run. TimelineWorkspace itself keeps only the live Program Monitor
@@ -355,12 +361,6 @@ public:
     /// playhead frame at the active sequence's full resolution.
     void exportCurrentFrame();
 
-    /// Phase 4.2 — export 16F passthrough (see CompositeService::tryBuild16f-
-    /// Passthrough).  Returns a dual-payload (RGBA16F + 8-bit BGRA) frame when
-    /// the tick is a single opaque 1:1 >8-bit clip, else nullptr (caller falls
-    /// back to compositeFrame).  Used only by the ExportPanel preview callback.
-    std::shared_ptr<struct CachedFrame> compositeFrame16f(int64_t tick,
-                                                          uint32_t outW, uint32_t outH);
 
     /// Re-probe the segment cache and repaint the timeline render bar.  Call
     /// after anything that changes cache state behind the timeline's back —
@@ -462,6 +462,8 @@ private:
 
     // Composite service (GPU compositing + spine rendering)
     std::unique_ptr<CompositeService> m_compositeService;
+    // Draws with it on a thread of its own: finished before it is changed.
+    std::unique_ptr<StillRenderer> m_stills;
     // Guards re-entrant renderInToOut() (its processEvents pump could redispatch
     // the Ctrl+Shift+R action mid-render).
     bool m_renderingInToOut{false};

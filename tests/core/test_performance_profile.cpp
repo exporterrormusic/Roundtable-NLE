@@ -17,6 +17,17 @@ TEST(PerformanceProfileTest, WorkstationDoesNotHoardDecodedFrames)
     EXPECT_EQ(profile.frameCacheMaxEntries, 0u);
 }
 
+TEST(PerformanceProfileTest, PictureMemoryIsASixteenthOfTheRamAtMost)
+{
+    const auto memory = [](size_t ram) {
+        return rt::PerformanceProfile::forMachine(GiB(24), ram, 24, false).pictureMemoryBytes;
+    };
+    EXPECT_EQ(memory(GiB(16)), GiB(1));
+    EXPECT_EQ(memory(GiB(32)), GiB(2));
+    EXPECT_EQ(memory(GiB(256)), GiB(2));
+    EXPECT_EQ(memory(0), 512ull * 1024 * 1024);   // size unknown
+}
+
 TEST(PerformanceProfileTest, DefaultVramWorkingSetIsBounded)
 {
     const auto previous = rt::perfProfile();

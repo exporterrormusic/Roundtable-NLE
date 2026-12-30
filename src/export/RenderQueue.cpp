@@ -7,6 +7,7 @@
 #include "Muxer.h"
 #include "Encoder.h"
 #include "ExportIntegrity.h"
+#include "Rgba16fPack.h"
 #include "SmartRenderAnalyzer.h"
 #include "PacketDemuxer.h"
 
@@ -70,6 +71,28 @@ std::shared_ptr<CachedFrame> nv12PreviewFrame(const CachedFrame& src, uint32_t s
             row[x * 4 + 1] = toByte(luma - 0.21325f * cb - 0.53291f * cr);
             row[x * 4 + 2] = toByte(luma + 1.79274f * cr);
             row[x * 4 + 3] = 255;
+        }
+    }
+    return out;
+}
+
+/// The same of a half-float export frame (CachedFrame::rgba16f).
+std::shared_ptr<CachedFrame> rgba16fPreviewFrame(const CachedFrame& src, uint32_t step)
+{
+    auto out = std::make_shared<CachedFrame>();
+    out->width  = std::max(1u, src.width / step);
+    out->height = std::max(1u, src.height / step);
+    out->stride = out->width * 4;
+    out->pixels.resize(static_cast<size_t>(out->stride) * out->height);
+    for (uint32_t y = 0; y < out->height; ++y) {
+        const auto* from = reinterpret_cast<const uint16_t*>(
+            src.rgba16f.data() + static_cast<size_t>(y) * step * src.rgba16fStride);
+        uint8_t* to = out->pixels.data() + static_cast<size_t>(y) * out->stride;
+        for (uint32_t x = 0; x < out->width; ++x) {
+            const uint16_t* rgba = from + static_cast<size_t>(x) * step * 4;
+            for (int c = 0; c < 4; ++c)   // to BGRA
+                to[x * 4 + c] = static_cast<uint8_t>(std::clamp(
+                    halfToFloat(rgba[c == 3 ? 3 : 2 - c]) * 255.0f + 0.5f, 0.0f, 255.0f));
         }
     }
     return out;
@@ -798,17 +821,19 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx, Timeline* timel
     // An 8-bit 4:2:0 encoder takes the composite as NV12, converted on the
     // GPU: 1.5 bytes/pixel read back instead of 4, and no CPU colour
     // conversion. The video snapshot carries the format to the compositor;
-    // a frame that still comes back BGRA (a cached, blank or 16F frame)
-    // takes the BGRA path.
+    // a frame that still comes back BGRA (a cached or blank frame) takes the
+    // BGRA path.
     // A hardware encoder leaves the CPU free, so decoded source frames are
     // converted on the GPU too (RenderSnapshot::gpuSourceConvert).
     const bool nv12Output = encoder->acceptsNv12() && !job.config.preserveAlpha;
     const bool gpuSourceConvert = encoder->isHardwareAccelerated();
+    const bool deepColorOutput = encoder->is10BitTarget();
     std::shared_ptr<const ExportRenderSnapshot> videoSnapshot = job.renderSnapshot;
-    if ((nv12Output || gpuSourceConvert) && videoSnapshot) {
+    if ((nv12Output || gpuSourceConvert || deepColorOutput) && videoSnapshot) {
         auto withFormat = std::make_shared<ExportRenderSnapshot>(*videoSnapshot);
         if (nv12Output) withFormat->outputFormat = RenderOutputFormat::Nv12;
         withFormat->gpuSourceConvert = gpuSourceConvert;
+        withFormat->deepColorOutput = deepColorOutput;
         videoSnapshot = std::move(withFormat);
     }
 
@@ -1041,7 +1066,7 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx, Timeline* timel
         }
         return true;
     };
-    int64_t lastNv12PreviewFrame = -1;
+    int64_t lastPreviewFrame = -1;
 
     for (int64_t f = startFrame; f < endFrame; ++f) {
         // Check cancellation (per-job atomic on the job itself — no map race)
@@ -1171,22 +1196,21 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx, Timeline* timel
             m_latestFrame = cframe;
         }
 
-        // §4.2 export 16F passthrough: a single full-frame opaque >8-bit clip
-        // arrives as a dual-payload frame (RGBA16F + an 8-bit BGRA copy).  For
-        // a 10-bit encoder, feed the RGBA16F directly — real 10-bit, no lossy
-        // BGRA round-trip — and SKIP the 8-bit segment write-through (the cache
-        // is BGRA-only).  8-bit encoders / non-passthrough frames fall through
-        // to the normal path below.
-        if (frameValidation.useNv12) {
+        if (frameValidation.useNv12 || frameValidation.useRgba16f) {
             // The export panel's preview needs BGRA; a small one every few
             // frames is plenty (it polls ten times a second).
-            constexpr int64_t kNv12PreviewEvery = 8;
-            if (lastNv12PreviewFrame < 0 || f - lastNv12PreviewFrame >= kNv12PreviewEvery) {
-                auto preview = nv12PreviewFrame(*cframe, /*step=*/4);
+            constexpr int64_t kPreviewEvery = 8;
+            if (lastPreviewFrame < 0 || f - lastPreviewFrame >= kPreviewEvery) {
+                auto preview = frameValidation.useNv12
+                    ? nv12PreviewFrame(*cframe, /*step=*/4)
+                    : rgba16fPreviewFrame(*cframe, /*step=*/4);
                 std::lock_guard<std::mutex> lk(m_mutex);
                 m_latestFrame = std::move(preview);
-                lastNv12PreviewFrame = f;
+                lastPreviewFrame = f;
             }
+        }
+
+        if (frameValidation.useNv12) {
             const uint32_t stride = cframe->nv12Stride;
             const uint8_t* y = cframe->nv12.get();
             const int64_t submissionsBefore = encoder->framesSubmitted();
@@ -1200,6 +1224,10 @@ void RenderQueue::processJob(ExportJob& job, JobRunContext& ctx, Timeline* timel
             continue;
         }
 
+        // §4.2 export 16F passthrough: a single full-frame opaque >8-bit clip
+        // arrives as RGBA16F.  Feed it to the 10-bit encoder directly — real
+        // 10-bit, no lossy BGRA round-trip — and SKIP the 8-bit segment
+        // write-through (the cache is BGRA-only).
         if (frameValidation.useRgba16f) {
             const int64_t submissionsBefore = encoder->framesSubmitted();
             const bool got = encoder->encodeFrame16f(

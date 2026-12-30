@@ -8,6 +8,7 @@
 #include "panels/characters/ShotComposerInternal.h"
 #include "panels/backgrounds/BackgroundDownloadPanel.h"
 #include "panels/library/LibraryImport.h"
+#include "panels/library/LibraryThumbnails.h"
 
 #include "Theme.h"
 #include "Settings.h"
@@ -356,7 +357,7 @@ QWidget* ShotComposer::createLeftPanel()
     zoomRow->addWidget(zoomMinus);
 
     m_iconZoomSlider = new QSlider(Qt::Horizontal);
-    m_iconZoomSlider->setRange(80, 280);
+    m_iconZoomSlider->setRange(80, LibraryThumbnails::kSide);
     m_iconZoomSlider->setValue(m_iconSize);
     m_iconZoomSlider->setFixedWidth(100);
     m_iconZoomSlider->setToolTip("Thumbnail Size");
@@ -406,6 +407,7 @@ QWidget* ShotComposer::createLeftPanel()
     };
 
     m_libraryTabs = new QTabWidget;
+    m_libraryThumbnails = new LibraryThumbnails(this);
 
     // ── Characters tab ──────────────────────────────────────────────────
     auto* charTab = new QWidget;

@@ -1,9 +1,9 @@
 /*
  * Rgba16fPack — pure RGBA16F → 10-bit planar YUV packing (Phase 4.2).
  *
- * The inverse of the GPU decode shaders (shaders/p010_to_bgra.comp,
- * yuva444p12_to_bgra.comp): those expand a 10/12-bit YUV source to non-linear
- * BT.709 R'G'B' in an RGBA16F texture; this packs that same R'G'B' back into
+ * The inverse of the GPU decode shaders (shaders/semiplanar_to_rgba16f.comp,
+ * planar_to_rgba16f.comp): those expand a 10/12-bit YUV source to non-linear
+ * R'G'B' in an RGBA16F texture; this packs that same R'G'B' back into
  * the encoder's native 10-bit planar YUV WITHOUT going through the lossy 8-bit
  * BGRA stage.  Used only by the targeted export passthrough (a single
  * full-frame opaque >8-bit clip exported to ProRes / DNxHR), so it lives in the

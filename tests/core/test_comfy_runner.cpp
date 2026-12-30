@@ -52,6 +52,8 @@ public:
     QStringList kept;
     QStringList cancelled;
     QByteArray video{"FAKE-MP4-BYTES"};
+    int         cutShortN{0};             ///< the first N downloads break off halfway
+    bool        stallDownloads{false};    ///< downloads stop halfway and never end
     QStringList sweeps;
     bool        batchNodesInstalled{true};
     QStringList nodeQueries;
@@ -167,6 +169,12 @@ private:
         }
         if (path.startsWith(QLatin1String("/view"))) {
             downloads << QUrlQuery(QUrl(path)).queryItemValue("filename");
+            if (stallDownloads || downloads.size() <= cutShortN) {
+                s->write("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: " +
+                         QByteArray::number(video.size()) + "\r\n\r\n" + video.left(video.size() / 2));
+                if (!stallDownloads) s->disconnectFromHost();
+                return;
+            }
             reply(s, 200, video, "video/mp4"); return;
         }
         if (path.startsWith(QLatin1String("/object_info/"))) {   // real shape: {type: info}, or {} if unknown
@@ -904,6 +912,74 @@ TEST_F(ComfyRunnerTest, AttachedRetryDoesNotRunConfiguredLauncherAndStreamsLarge
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
     EXPECT_EQ(file.readAll(), fake.video);
     EXPECT_EQ(fake.frees, 0);
+}
+
+TEST_F(ComfyRunnerTest, AVideoThatBreaksOffWhileDownloadingIsRenderedAgain)
+{
+    FakeComfy fake;
+    fake.video = QByteArray(3 * 1024 * 1024 + 1, 'v');
+    fake.cutShortN = 1;
+    QStringList log;
+    ComfyRunner runner;
+    QObject::connect(&runner, &ComfyRunner::log, [&](const QString& line) { log << line; });
+    runner.start(config(fake), {twoJobs().front()});
+    ASSERT_TRUE(waitFinished(runner));
+    const RenderJob& job = runner.jobs().front();
+    EXPECT_EQ(job.state, RenderJob::State::Done) << job.status.toStdString();
+    EXPECT_EQ(job.attempt, 1);
+    EXPECT_TRUE(log.join('\n').contains("download failed")) << log.join('\n').toStdString();
+    QFile file(job.outputFile);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), fake.video);
+    // The first try left nothing behind.
+    EXPECT_EQ(QDir(dir.filePath("renders")).entryList(QDir::Files).size(), 1);
+}
+
+TEST_F(ComfyRunnerTest, AVideoThatCannotBeSavedIsNotRenderedAgain)
+{
+    FakeComfy fake;
+    auto cfg = config(fake);
+    QFile inTheWay(cfg.rendersDir);
+    ASSERT_TRUE(inTheWay.open(QIODevice::WriteOnly));   // a file where the folder belongs
+    inTheWay.close();
+    ComfyRunner runner;
+    bool stopped = true;
+    runner.start(cfg, twoJobs());
+    ASSERT_TRUE(waitFinished(runner, &stopped));
+    EXPECT_FALSE(stopped);
+    EXPECT_EQ(fake.prompts.size(), 2);
+    for (const auto& job : runner.jobs()) {
+        EXPECT_EQ(job.state, RenderJob::State::Failed);
+        EXPECT_EQ(job.attempt, 0);
+        EXPECT_TRUE(job.status.contains("cannot save")) << job.status.toStdString();
+    }
+}
+
+TEST_F(ComfyRunnerTest, EndingInTheMiddleOfADownloadLeavesNoHalfVideo)
+{
+    for (const bool stopFirst : {true, false}) {
+        FakeComfy fake;
+        fake.video = QByteArray(3 * 1024 * 1024, 'v');
+        fake.stallDownloads = true;
+        const QDir renders(dir.filePath("renders"));
+        {
+            ComfyRunner runner;
+            runner.start(config(fake), {twoJobs().front()});
+            ASSERT_TRUE(QTest::qWaitFor([&]() { return fake.downloads.size() == 1; }, 10000));
+            QTest::qWait(100);   // half the video goes into QSaveFile's temporary file
+            ASSERT_FALSE(renders.entryList(QDir::Files).isEmpty());
+            if (stopFirst) {
+                bool stopped = false;
+                QObject::connect(&runner, &ComfyRunner::finished, [&](int, int, bool s) { stopped = s; });
+                runner.stop();
+                EXPECT_TRUE(stopped);
+                EXPECT_FALSE(runner.isRunning());
+            }
+        }
+        EXPECT_EQ(fake.downloads.size(), 1);
+        EXPECT_TRUE(renders.entryList(QDir::Files).isEmpty())
+            << renders.entryList(QDir::Files).join(' ').toStdString();
+    }
 }
 
 // ─── ComfyUI event feed (WebSocket frames) ─────────────────────────────────

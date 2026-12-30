@@ -462,7 +462,7 @@ void VulkanViewport::recycleSemaphores()
     if (m_recycledSemaphores.empty())
         return;
     // Return semaphores to GpuContext's shared binary-semaphore pool so
-    // CompositeEngine's next acquireFrameSemaphore() can reuse them
+    // the next composite can reuse them
     // instead of allocating a fresh VkSemaphore every frame (~60/sec of
     // leaked handles over a session — eventually starves the driver).
     //
@@ -664,30 +664,6 @@ void VulkanViewport::displayFrame(std::shared_ptr<CachedFrame> frame)
     update();
 }
 
-void VulkanViewport::displayFrame(const CachedFrame& frame)
-{
-    if (frame.pixels.empty()) {
-        clearFrame();
-        return;
-    }
-
-    m_frameWidth  = frame.width;
-    m_frameHeight = frame.height;
-
-    if (!m_gpuActive) {
-        uint32_t stride = frame.stride > 0 ? frame.stride : frame.width * 4;
-        m_cpuImage = QImage(static_cast<int>(frame.width),
-                            static_cast<int>(frame.height),
-                            QImage::Format_ARGB32);
-        for (uint32_t y = 0; y < frame.height; ++y) {
-            std::memcpy(m_cpuImage.scanLine(static_cast<int>(y)),
-                        frame.pixels.data() + y * stride,
-                        static_cast<size_t>(frame.width) * 4);
-        }
-        m_cpuFrameRef.reset();
-        update();
-    }
-}
 
 void VulkanViewport::clearFrame()
 {

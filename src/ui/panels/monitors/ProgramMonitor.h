@@ -25,6 +25,7 @@
 #pragma once
 
 #include "playback/EngineContracts.h"
+#include "playback/PreviewSize.h"
 
 #include <QComboBox>
 #include <QLabel>
@@ -146,14 +147,12 @@ public:
     [[nodiscard]] uint32_t outputWidth() const noexcept { return m_outputWidth; }
     [[nodiscard]] uint32_t outputHeight() const noexcept { return m_outputHeight; }
 
-    /// Actual composite resolution (outputWidth / playback quality divisor).
+    /// The size the sequence is drawn at, for the playback quality chosen.
     [[nodiscard]] uint32_t compositeWidth() const noexcept {
-        uint32_t w = m_outputWidth / static_cast<uint32_t>(m_playbackResDivisor);
-        return std::clamp(w, 64u, 3840u);
+        return previewSize(m_outputWidth, m_outputHeight, m_playbackResDivisor).width;
     }
     [[nodiscard]] uint32_t compositeHeight() const noexcept {
-        uint32_t h = m_outputHeight / static_cast<uint32_t>(m_playbackResDivisor);
-        return std::clamp(h, 36u, 2160u);
+        return previewSize(m_outputWidth, m_outputHeight, m_playbackResDivisor).height;
     }
 
     // ── Viewport access ─────────────────────────────────────────────────

@@ -75,9 +75,6 @@ public:
     [[nodiscard]] std::vector<const ShortcutAction*> actionsInCategory(
         const QString& category) const;
 
-    /// Get all registered action IDs.
-    [[nodiscard]] std::vector<QString> actionIds() const;
-
     /// Get all categories.
     [[nodiscard]] std::vector<QString> categories() const;
 

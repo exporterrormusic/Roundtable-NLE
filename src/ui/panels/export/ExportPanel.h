@@ -36,11 +36,13 @@
 
 #include "Encoder.h"
 #include "AudioMixdown.h"
+#include "PictureThread.h"
 #include "RenderQueue.h"
 #include "timeline/TimelineObserver.h"
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QGroupBox>
 #include <QImage>
 
@@ -105,7 +107,8 @@ public:
     /// Build and return the current export job config from UI state.
     [[nodiscard]] ExportJobConfig buildJobConfig() const;
 
-    /// Callback that renders a composited frame at a given tick.
+    /// Renders a composited frame at a given tick. Runs on the preview's own
+    /// thread, so it must not touch widgets or the live timeline.
     using PreviewCallback = std::function<std::shared_ptr<struct CachedFrame>(int64_t tick, uint32_t w, uint32_t h, bool scrub)>;
     void setPreviewCallback(PreviewCallback cb);
 
@@ -157,6 +160,10 @@ public:
     /// Update the preview thumbnail (called when panel becomes visible).
     void refreshPreview();
 
+    /// Wait for the picture the preview is rendering, if any, and forget it.
+    /// For before the media it may be reading is closed.
+    void stopPreview();
+
 private:
     /// Snapshot current in/out points + range-combo selection, apply new
     /// values, refresh the preview, and push a LambdaCommand so Ctrl+Z
@@ -186,8 +193,6 @@ public:
 
     /// True when the user requested an alpha export AND the current target
     /// supports it (the checkbox is only enabled for alpha-capable targets).
-    /// The Export Panel preview callback reads this to put the compositor in
-    /// straight-alpha mode for the export.
     [[nodiscard]] bool exportAlphaRequested() const;
     [[nodiscard]] QLineEdit*   outputPath()     const { return m_outputPath; }
     [[nodiscard]] QPushButton* startButton()    const { return m_startButton; }
@@ -210,7 +215,7 @@ signals:
     /// Emitted when the in-panel preview play/pause state changes.
     /// MainWindow uses this to suspend the Program Monitor's playback
     /// pipeline so it doesn't double-composite while the Export panel
-    /// runs its own UI-thread render loop.
+    /// plays its own preview.
     void previewPlaybackToggled(bool playing);
 
 private slots:
@@ -248,6 +253,7 @@ private slots:
 
 protected:
     void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
@@ -305,8 +311,21 @@ private:
     void initializeSavedSettings();
     QString customPresetsDir() const;
     void syncMatchSequenceSettings();
+    /// Select exactly this rate; one the list doesn't offer is added to it.
+    void selectFrameRate(double fps);
     void schedulePreviewRefresh();
-    bool renderPreviewFrame(int64_t tick, bool scrub = true);
+    /// Stop playing and give the shared transport back to the main timeline.
+    void stopPlayback();
+    /// Where playback is now, in ticks: with the sound.
+    [[nodiscard]] int64_t playbackPosition() const;
+    /// Render the picture at `tick` in the background and show it when it is
+    /// ready. `reportEmpty`: say so when there is none.
+    void renderPreviewFrame(int64_t tick, bool reportEmpty = false);
+
+    /// Show what `render` returns, scaled down to the preview. Both happen on
+    /// the preview's thread.
+    void requestPreview(std::function<std::shared_ptr<const CachedFrame>()> render,
+                        bool reportEmpty = false);
 
     // ── Queue run helpers ────────────────────────────────────────────────
     /// Wire the render-queue callbacks, reset the composite pipeline, start
@@ -394,11 +413,14 @@ private:
     QPushButton*  m_clearInOutBtn{nullptr};
     QTimer*       m_playbackTimer{nullptr};
     bool          m_playing{false};
+    int64_t       m_playbackStart{0};          ///< where playback began (ticks)
+    QElapsedTimer m_playbackTime;              ///< since then
 
-    // Saved main timeline playhead — restored when export playback stops
-    // so the main timeline stays where the user left it.
+    // The shared transport as the main timeline had it, put back when the
+    // preview stops.
     int64_t       m_savedMainPlayhead{-1};
-    double        m_savedMainFrameRate{0.0};   ///< transport rate before preview play
+    double        m_savedMainFrameRate{0.0};
+    bool          m_savedMainLoop{false};
 
     // Output
     QLineEdit*    m_outputPath{nullptr};
@@ -439,6 +461,8 @@ private:
     /// seen with QDialog::exec during paint events).
     bool m_refreshing{false};
     bool m_refreshPending{false};
+
+    PictureThread m_previewPictures{"Export preview"};   ///< last: joined first
 };
 
 } // namespace rt

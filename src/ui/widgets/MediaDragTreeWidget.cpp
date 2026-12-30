@@ -38,6 +38,57 @@ void restoreDragSelection(QTreeWidget* tree,
         tree->setCurrentItem(currentItem, 0, QItemSelectionModel::NoUpdate);
 }
 
+/// What hangs under the mouse while dragging: the name of a single item, or
+/// a small badge with their number.
+QPixmap dragPixmap(const QFont& font, const QList<QTreeWidgetItem*>& items)
+{
+    const auto& tc = Theme::colors();
+    QPixmap pix;
+    if (items.size() == 1) {
+        QString label = items.first()->text(0);
+        QFontMetrics fm(font);
+        int w = qBound(80, fm.horizontalAdvance(label) + 16, 200);
+        int h = 22;
+        pix = QPixmap(w, h);
+        pix.fill(Qt::transparent);
+        QPainter p(&pix);
+        p.setRenderHint(QPainter::Antialiasing);
+        QColor bg = tc.surface2;
+        bg.setAlpha(200);
+        p.setPen(Qt::NoPen);
+        p.setBrush(bg);
+        p.drawRoundedRect(QRect(0, 0, w, h), 4, 4);
+        p.setBrush(tc.accent);
+        p.drawRoundedRect(QRect(0, 0, 4, h), 2, 2);
+        p.setPen(tc.text);
+        p.setFont(font);
+        p.drawText(QRect(8, 0, w - 12, h), Qt::AlignVCenter | Qt::AlignLeft, label);
+        p.end();
+    } else {
+        // Tiny count badge — stays out of the way
+        int sz = 20;
+        pix = QPixmap(sz, sz);
+        pix.fill(Qt::transparent);
+        QPainter p(&pix);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        QColor badgeBg = tc.accent;
+        badgeBg.setAlpha(200);
+        p.setBrush(badgeBg);
+        p.drawEllipse(QRect(0, 0, sz, sz));
+        QColor badgeText = tc.textBright;
+        badgeText.setAlpha(240);
+        p.setPen(badgeText);
+        QFont f = p.font();
+        f.setPixelSize(Theme::typography().sizeXxs);
+        f.setBold(true);
+        p.setFont(f);
+        p.drawText(QRect(0, 0, sz, sz), Qt::AlignCenter, QString::number(items.size()));
+        p.end();
+    }
+    return pix;
+}
+
 } // namespace
 
 MediaDragTreeWidget::MediaDragTreeWidget(QWidget* parent)
@@ -359,55 +410,9 @@ void MediaDragTreeWidget::startDrag(Qt::DropActions /*supportedActions*/)
         }
         mime->setData("application/x-roundtable-tree-item-ptrs", itemPtrData);
 
-        const auto& tc = Theme::colors();
-        // Minimal drag pixmap — single item shows name, multi-item shows tiny count badge
-        QPixmap pix;
-        if (items.size() == 1) {
-            QString label = items.first()->text(0);
-            QFont font = this->font();
-            QFontMetrics fm(font);
-            int w = qBound(80, fm.horizontalAdvance(label) + 16, 200);
-            int h = 22;
-            pix = QPixmap(w, h);
-            pix.fill(Qt::transparent);
-            QPainter p(&pix);
-            p.setRenderHint(QPainter::Antialiasing);
-            QColor bg = tc.surface2;
-            bg.setAlpha(200);
-            p.setPen(Qt::NoPen);
-            p.setBrush(bg);
-            p.drawRoundedRect(QRect(0, 0, w, h), 4, 4);
-            p.setBrush(tc.accent);
-            p.drawRoundedRect(QRect(0, 0, 4, h), 2, 2);
-            p.setPen(tc.text);
-            p.setFont(font);
-            p.drawText(QRect(8, 0, w - 12, h), Qt::AlignVCenter | Qt::AlignLeft, label);
-            p.end();
-        } else {
-            // Tiny count badge — stays out of the way
-            int sz = 20;
-            pix = QPixmap(sz, sz);
-            pix.fill(Qt::transparent);
-            QPainter p(&pix);
-            p.setRenderHint(QPainter::Antialiasing);
-            p.setPen(Qt::NoPen);
-            QColor badgeBg = tc.accent;
-            badgeBg.setAlpha(200);
-            p.setBrush(badgeBg);
-            p.drawEllipse(QRect(0, 0, sz, sz));
-            QColor badgeText = tc.textBright;
-            badgeText.setAlpha(240);
-            p.setPen(badgeText);
-            QFont f = p.font();
-            f.setPixelSize(Theme::typography().sizeXxs);
-            f.setBold(true);
-            p.setFont(f);
-            p.drawText(QRect(0, 0, sz, sz), Qt::AlignCenter, QString::number(items.size()));
-            p.end();
-        }
-
         auto* drag = new QDrag(this);
         drag->setMimeData(mime);
+        const QPixmap pix = dragPixmap(font(), items);
         drag->setPixmap(pix);
         drag->setHotSpot(QPoint(pix.width() / 2, pix.height() / 2));
         spdlog::info("ProjectBinDrag: start bin drag ({} selected)", items.size());
@@ -487,55 +492,9 @@ void MediaDragTreeWidget::startDrag(Qt::DropActions /*supportedActions*/)
     if (!urls.isEmpty())
         mime->setUrls(urls);
 
-    // Minimal drag pixmap — single item shows name, multi-item shows tiny count badge
-    const auto& tc = Theme::colors();
-    QPixmap pix;
-    if (mediaItems.size() == 1) {
-        QString label = mediaItems.first()->text(0);
-        QFont font = this->font();
-        QFontMetrics fm(font);
-        int w = qBound(80, fm.horizontalAdvance(label) + 16, 200);
-        int h = 22;
-        pix = QPixmap(w, h);
-        pix.fill(Qt::transparent);
-        QPainter p(&pix);
-        p.setRenderHint(QPainter::Antialiasing);
-        QColor bg = tc.surface2;
-        bg.setAlpha(200);
-        p.setPen(Qt::NoPen);
-        p.setBrush(bg);
-        p.drawRoundedRect(QRect(0, 0, w, h), 4, 4);
-        p.setBrush(tc.accent);
-        p.drawRoundedRect(QRect(0, 0, 4, h), 2, 2);
-        p.setPen(tc.text);
-        p.setFont(font);
-        p.drawText(QRect(8, 0, w - 12, h), Qt::AlignVCenter | Qt::AlignLeft, label);
-        p.end();
-    } else {
-        // Tiny count badge — stays out of the way
-        int sz = 20;
-        pix = QPixmap(sz, sz);
-        pix.fill(Qt::transparent);
-        QPainter p(&pix);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setPen(Qt::NoPen);
-        QColor badgeBg = tc.accent;
-        badgeBg.setAlpha(200);
-        p.setBrush(badgeBg);
-        p.drawEllipse(QRect(0, 0, sz, sz));
-        QColor badgeText = tc.textBright;
-        badgeText.setAlpha(240);
-        p.setPen(badgeText);
-        QFont f = p.font();
-        f.setPixelSize(Theme::typography().sizeXxs);
-        f.setBold(true);
-        p.setFont(f);
-        p.drawText(QRect(0, 0, sz, sz), Qt::AlignCenter, QString::number(mediaItems.size()));
-        p.end();
-    }
-
     auto* drag = new QDrag(this);
     drag->setMimeData(mime);
+    const QPixmap pix = dragPixmap(font(), mediaItems);
     drag->setPixmap(pix);
     drag->setHotSpot(QPoint(pix.width() / 2, pix.height() / 2));
     spdlog::info("ProjectBinDrag: start media drag ({} selected)", mediaItems.size());

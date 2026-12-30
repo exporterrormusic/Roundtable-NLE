@@ -88,6 +88,7 @@ add_library(roundtable_core STATIC
     playback/MediaPoolPrefetchConvert.cpp
     playback/MediaPoolPrefetchConvertGpu.cpp
     playback/MediaPoolPrefetchDecode.cpp
+    playback/GpuPictureMemory.cpp
     playback/MediaPoolRequest.cpp
     cache/PrefetchTexturePool.cpp
     decode/VideoDecoder.cpp
@@ -110,9 +111,9 @@ add_library(roundtable_core STATIC
     playback/PlaybackScheduler.cpp
     playback/PlaybackTelemetry.cpp
     playback/FrameClock.cpp
+    playback/AdaptiveQuality.cpp
     playback/FrameProducer.cpp
     playback/FramePresenter.cpp
-    playback/FrameScheduler.cpp
     playback/SnapshotPublisher.cpp
     playback/CompositeHold.cpp
     audiosync/AutoSync.cpp

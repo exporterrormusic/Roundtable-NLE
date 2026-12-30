@@ -90,9 +90,9 @@ void AudioSessionStore::remove(const std::string& key)
     }
 }
 
-ShowPipelineState& AudioSessionStore::writablePipeline() noexcept
+ShowPipelineState& AudioSessionStore::writablePipeline(const std::string& key) noexcept
 {
-    auto it = sessions.find(activeKey);
+    auto it = sessions.find(key);
     auto& s = it == sessions.end() ? scratch : it->second;
     m_watchPipelines = true;
     s.pipelineExposed = true;

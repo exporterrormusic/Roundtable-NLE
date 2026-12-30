@@ -25,11 +25,6 @@ add_library(roundtable_gpu STATIC
     TemporalInterpolator.cpp
     EffectProcessor.cpp
     Nv12Converter.cpp
-    Nv12ConverterPipeline.cpp
-    Nv12ConverterYuv420p.cpp
-    Nv12ConverterConvert.cpp
-    Nv12ConverterP010.cpp
-    Nv12ConverterYuva444p12.cpp
     RgbToNv12Converter.cpp
     GpuTextureCache.cpp
     StagingRing.cpp

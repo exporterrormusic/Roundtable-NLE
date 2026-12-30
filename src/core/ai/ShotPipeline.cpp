@@ -19,7 +19,7 @@ namespace rt {
 
 namespace {
 
-constexpr uint32_t kPipelineBlockVersion = 8;   // v8: timeline assembly template
+constexpr uint32_t kPipelineBlockVersion = 13;   // v13: line resolution and explicit empty background/layout
 
 void writeFraming(BinaryWriter& w, const ShotFraming& f)
 {
@@ -28,7 +28,7 @@ void writeFraming(BinaryWriter& w, const ShotFraming& f)
     w.writeF64(f.centerY);
 }
 
-ShotFraming readFraming(BinaryReader& r)
+ShotFraming readFraming(BinaryReader& r, bool direct = false)
 {
     ShotFraming f;
     f.scale   = r.readF64();
@@ -36,7 +36,9 @@ ShotFraming readFraming(BinaryReader& r)
     f.centerY = r.readF64();
     // Dragging allows centres beyond the source rectangle. Do not clamp
     // an intentional off-screen crop to the spin boxes' display limits.
-    if (!(f.scale > 0.01 && f.scale < 20.0) ||
+    // Direct shots can be rescaled to the reference height on disk.
+    if (!(direct ? (f.scale >= 0.000001 && f.scale <= 10000.0)
+                 : (f.scale > 0.01 && f.scale < 20.0)) ||
         !std::isfinite(f.centerX) || !std::isfinite(f.centerY))
         r.invalidate();
     return f;
@@ -81,6 +83,131 @@ std::string formatSeconds(double s)
 }
 
 } // namespace
+
+// ─── Recordings used directly ───────────────────────────────────────────────
+
+namespace {
+std::optional<DirectFraming> g_lastUsedLooks;
+}
+
+DirectFraming DirectFraming::rescaled(int fromH, int toH) const
+{
+    DirectFraming f = *this;
+    const double k = static_cast<double>(fromH) / std::max(1, toH);
+    f.wide.scale *= k;
+    f.closeUp.scale *= k;
+    return f;
+}
+
+DirectFraming DirectFraming::builtInFor(int srcH)
+{
+    DirectFraming f;
+    f.wide    = {1080.0 / kLookHeight, 0.5, 0.5};
+    // Measured on the finished SKY and MARIA-N episodes: belt at 915, 984 with
+    // the ears just below the title bar.
+    f.closeUp = {0.49, 0.546, 0.3143};
+    return f.rescaled(kLookHeight, srcH > 0 ? srcH : kLookHeight);
+}
+
+DirectFraming DirectFraming::defaultsFor(int /*srcW*/, int srcH)
+{
+    return g_lastUsedLooks ? g_lastUsedLooks->rescaled(kLookHeight, srcH > 0 ? srcH : kLookHeight)
+                           : builtInFor(srcH);
+}
+
+void DirectFraming::setLastUsed(const std::optional<DirectFraming>& looks)
+{
+    g_lastUsedLooks = looks;
+}
+
+std::optional<DirectFraming> DirectFraming::lastUsed()
+{
+    return g_lastUsedLooks;
+}
+
+DirectFraming DirectRecordingState::recordingFraming(const std::string& sourceFile, int srcW, int srcH) const
+{
+    DirectFraming rec = looks ? looks->rescaled(kLookHeight, srcH > 0 ? srcH : kLookHeight)
+                              : DirectFraming::defaultsFor(srcW, srcH);
+    const auto it = recordings.find(sourceFile);
+    if (it == recordings.end()) return rec;
+    const RecordingLooks& own = it->second;
+    // The file can have been replaced by one of another size since.
+    const double k = own.height > 0 && srcH > 0 ? static_cast<double>(own.height) / srcH : 1.0;
+    if (own.wide)        { rec.wide = *own.wide;       rec.wide.scale *= k; }
+    if (own.closeUp)     { rec.closeUp = *own.closeUp; rec.closeUp.scale *= k; }
+    if (own.sideOffsetX) rec.sideOffsetX = *own.sideOffsetX;
+    return rec;
+}
+
+ShotFraming DirectRecordingState::framingFor(const std::string& shotKey, const std::string& sourceFile,
+                                             DirectShotType type, int srcW, int srcH) const
+{
+    if (const auto it = shots.find(shotKey); it != shots.end()) {
+        auto f = it->second;
+        if (const auto h = shotHeights.find(shotKey); h != shotHeights.end() && srcH > 0)
+            f.scale *= static_cast<double>(h->second) / srcH;
+        return f;
+    }
+    const DirectFraming rec = recordingFraming(sourceFile, srcW, srcH);
+    if (type == DirectShotType::CloseUp) return rec.closeUp;
+    ShotFraming f = rec.wide;
+    // Moving the picture right on screen = looking further left in the source.
+    if (type == DirectShotType::WideSide && srcW > 0)
+        f.centerX -= rec.sideOffsetX / (srcW * f.scale);
+    return f;
+}
+
+void DirectRecordingState::setRecordingFraming(const std::string& sourceFile, DirectShotType type,
+                                               const ShotFraming& framing, int srcW, int srcH, LookScope scope)
+{
+    const bool every = scope != LookScope::ThisRecording;
+    // Every recording: what this one sets apart must not leak into the others.
+    DirectFraming rec = recordingFraming(every ? std::string{} : sourceFile, srcW, srcH);
+    if (type == DirectShotType::CloseUp) {
+        rec.closeUp = framing;
+    } else if (type == DirectShotType::Wide) {
+        rec.wide = framing;
+    } else {
+        // Zoom and height belong to every WIDE; only the sideways move is ours.
+        rec.sideOffsetX = (rec.wide.centerX - framing.centerX) * srcW * framing.scale;
+        rec.wide.scale = framing.scale;
+        rec.wide.centerY = framing.centerY;
+    }
+    if (every) {
+        looks = rec.rescaled(srcH > 0 ? srcH : kLookHeight, kLookHeight);
+        if (scope == LookScope::Shared) return;
+        for (auto it = recordings.begin(); it != recordings.end();) {
+            const auto next = std::next(it);
+            clearRecordingFraming(std::string(it->first), type);
+            it = next;
+        }
+        return;
+    }
+    RecordingLooks& own = recordings[sourceFile];
+    if (own.height > 0 && srcH > 0 && own.height != srcH) {
+        const double k = static_cast<double>(own.height) / srcH;
+        if (own.wide) own.wide->scale *= k;
+        if (own.closeUp) own.closeUp->scale *= k;
+    }
+    own.height = std::max(0, srcH);
+    if (type == DirectShotType::CloseUp) {
+        own.closeUp = rec.closeUp;
+    } else {
+        own.wide = rec.wide;
+        if (type == DirectShotType::WideSide) own.sideOffsetX = rec.sideOffsetX;
+    }
+}
+
+void DirectRecordingState::clearRecordingFraming(const std::string& sourceFile, DirectShotType type)
+{
+    const auto it = recordings.find(sourceFile);
+    if (it == recordings.end()) return;
+    if (type == DirectShotType::CloseUp) it->second.closeUp.reset();
+    else                                 it->second.wide.reset();
+    if (type == DirectShotType::WideSide) it->second.sideOffsetX.reset();
+    if (it->second.empty()) recordings.erase(it);
+}
 
 // ─── ShotSettings / ShowPipelineState ───────────────────────────────────────
 
@@ -207,6 +334,36 @@ void ShowPipelineState::write(BinaryWriter& w) const
     w.writeF64(closeUpBackgroundOffsetY);
     w.writeU32(backgroundFramingRevision);
     w.writeString(timelineTemplate);
+    // v9
+    w.writeU8(direct.enabled ? 1 : 0);
+    w.writeU32(static_cast<uint32_t>(direct.recordings.size()));
+    for (const auto& [path, rec] : direct.recordings) {
+        w.writeString(path);
+        writeFraming(w, rec.wide.value_or(ShotFraming{}));
+        writeFraming(w, rec.closeUp.value_or(ShotFraming{}));
+        w.writeF64(rec.sideOffsetX.value_or(0.0));
+        // v12: which of them are set, and for what height
+        w.writeU8(static_cast<uint8_t>((rec.wide ? 1 : 0) | (rec.closeUp ? 2 : 0) | (rec.sideOffsetX ? 4 : 0)));
+        w.writeU32(static_cast<uint32_t>(std::max(0, rec.height)));
+    }
+    w.writeU32(static_cast<uint32_t>(direct.shots.size()));
+    for (const auto& [key, framing] : direct.shots) {
+        w.writeString(key);
+        writeFraming(w, framing);
+        const auto h = direct.shotHeights.find(key);
+        w.writeU32(h == direct.shotHeights.end() ? 0u : static_cast<uint32_t>(h->second));
+    }
+    // v10
+    w.writeU32(static_cast<uint32_t>(direct.exceptions.size()));
+    for (const auto& key : direct.exceptions) w.writeString(key);
+    // v11
+    w.writeU8(direct.looks ? 1 : 0);
+    if (direct.looks) {
+        writeFraming(w, direct.looks->wide);
+        writeFraming(w, direct.looks->closeUp);
+        w.writeF64(direct.looks->sideOffsetX);
+    }
+    w.writeU8(static_cast<uint8_t>((noBackground ? 1 : 0) | (noTemplate ? 2 : 0)));
 }
 
 void ShowPipelineState::read(BinaryReader& r)
@@ -336,6 +493,85 @@ try
     }
     if (version >= 7) pending.backgroundFramingRevision = r.readU32();
     if (version >= 8) pending.timelineTemplate = r.readString(budget);
+    if (version >= 9) {
+        const auto enabled = r.readU8();
+        if (!r.ok() || enabled > 1) return reject();
+        pending.direct.enabled = enabled == 1;
+        const uint32_t count = r.readBudgetedCount(
+            budget, sizeof(decltype(direct.recordings)::value_type) + nodeOverhead, 60);
+        if (!r.ok()) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            auto path = r.readString(budget);
+            RecordingLooks rec;
+            rec.wide = readFraming(r, true);
+            rec.closeUp = readFraming(r, true);
+            rec.sideOffsetX = r.readF64();
+            const bool finite = std::isfinite(*rec.sideOffsetX);
+            if (version >= 12) {
+                const auto set = r.readU8();
+                const uint32_t height = r.readU32();
+                if (!r.ok() || set == 0 || set > 7 || height > 100000) return reject();
+                if (!(set & 1)) rec.wide.reset();
+                if (!(set & 2)) rec.closeUp.reset();
+                if (!(set & 4)) rec.sideOffsetX.reset();
+                rec.height = static_cast<int>(height);
+            }
+            if (!r.ok() || !finite ||
+                !pending.direct.recordings.emplace(std::move(path), rec).second)
+                return reject();
+        }
+        const uint32_t overrides = r.readBudgetedCount(
+            budget, sizeof(decltype(direct.shots)::value_type) + nodeOverhead, 28);
+        if (!r.ok()) return false;
+        for (uint32_t i = 0; i < overrides; ++i) {
+            auto key = r.readString(budget);
+            const ShotFraming framing = readFraming(r, true);
+            if (version >= 13) {
+                const auto h = r.readU32();
+                if (!r.ok() || h > 100000) return reject();
+                if (h) pending.direct.shotHeights.emplace(key, static_cast<int>(h));
+            }
+            if (!r.ok() || !pending.direct.shots.emplace(std::move(key), framing).second)
+                return reject();
+        }
+    }
+    if (version >= 10) {
+        const uint32_t count = r.readBudgetedCount(budget, sizeof(std::string) + nodeOverhead, 4);
+        if (!r.ok()) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            auto key = r.readString(budget);
+            if (!r.ok() || !pending.direct.exceptions.insert(std::move(key)).second) return reject();
+        }
+    } else if (version < 9) {
+        // Older projects had no picture-source setting. A template can contain
+        // sample framing or a workflow without ever having rendered this script.
+        // Keep existing renders on their lines and default the rest to recordings.
+        for (const auto& [key, shot] : pending.shots) {
+            if (shot.renders.empty()) continue;
+            const size_t bytes = sizeof(std::string) + nodeOverhead + key.size();
+            if (bytes > budget) return reject();
+            budget -= bytes;
+            pending.direct.set(key, false);
+        }
+    }
+    if (version >= 11) {
+        const auto hasLooks = r.readU8();
+        if (!r.ok() || hasLooks > 1) return reject();
+        if (hasLooks) {
+            DirectFraming looks;
+            looks.wide = readFraming(r, true);
+            looks.closeUp = readFraming(r, true);
+            looks.sideOffsetX = r.readF64();
+            if (!r.ok() || !std::isfinite(looks.sideOffsetX)) return reject();
+            pending.direct.looks = looks;
+        }
+    }
+    if (version >= 13) {
+        const auto flags = r.readU8();
+        if (flags > 3) return reject();
+        pending.noBackground = (flags & 1) != 0;
+        pending.noTemplate = (flags & 2) != 0;
+    }
     if (!r.ok() || r.remaining() != 0) return reject();
 
     *this = std::move(pending);
@@ -420,6 +656,17 @@ FillWidthPlacement fillWidthBottom(int srcW, int srcH, int outW, int outH)
     p.scale = static_cast<float>(widthFit / coverFit);
     const double scaledH = srcH * widthFit;
     p.posYPx = static_cast<float>((outH - scaledH) / 2.0);   // push down to the bottom edge
+    return p;
+}
+
+FramingPlacement placeFraming(int srcW, int srcH, const ShotFraming& framing, int outW, int outH)
+{
+    FramingPlacement p;
+    if (srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0) return p;
+    const double coverFit = std::max(static_cast<double>(outW) / srcW, static_cast<double>(outH) / srcH);
+    p.scale  = static_cast<float>(framing.scale / coverFit);
+    p.posXPx = static_cast<float>((0.5 - framing.centerX) * srcW * framing.scale);
+    p.posYPx = static_cast<float>((0.5 - framing.centerY) * srcH * framing.scale);
     return p;
 }
 

@@ -2511,6 +2511,43 @@ TEST(EffectControlsPanel, KeyframeAreaReachesIntoCrossDissolveHandles)
     EXPECT_EQ(outgoing->positionX().keyframe(0).time, 110000);
 }
 
+TEST(EffectControlsPanel, OutPointAndLastFrameToggleOnePositionDiamond)
+{
+    rt::VideoClip clip;
+    clip.setTimelineIn(123);
+    rt::Timeline timeline;
+    timeline.settings().setFrameRate(29.97);
+    const auto grid = timeline.settings().frameGrid();
+    const auto out = rt::frameIndexToTick(90, grid);
+    const auto last = rt::frameIndexToTick(89, grid);
+    clip.setDuration(out - clip.timelineIn());
+    rt::EffectControlsPanel panel;
+    panel.setTimeline(&timeline);
+    panel.setClip(&clip);
+    auto* row = findEffectPropertyRow(panel, QStringLiteral("Position"));
+    ASSERT_NE(row, nullptr);
+    auto* diamond = findKeyframeDiamond(row);
+    ASSERT_NE(diamond, nullptr);
+    timeline.setPlayheadPosition(out);
+    diamond->click();
+    ASSERT_EQ(clip.positionX().keyframeCount(), 1u);
+    ASSERT_EQ(clip.positionY().keyframeCount(), 1u);
+    EXPECT_EQ(clip.positionX().keyframe(0).time, last - clip.timelineIn());
+    EXPECT_EQ(clip.positionY().keyframe(0).time, last - clip.timelineIn());
+    timeline.setPlayheadPosition(last);
+    diamond->click();
+    EXPECT_EQ(clip.positionX().keyframeCount(), 0u);
+    EXPECT_EQ(clip.positionY().keyframeCount(), 0u);
+
+    // Opening an older project with keys on the cut must not create a
+    // second pair when the user toggles the final frame.
+    clip.positionX().addKeyframe(clip.duration(), 10.0f);
+    clip.positionY().addKeyframe(clip.duration(), 20.0f);
+    diamond->click();
+    EXPECT_EQ(clip.positionX().keyframeCount(), 0u);
+    EXPECT_EQ(clip.positionY().keyframeCount(), 0u);
+}
+
 TEST(EffectControlsPanel, PositionDiamondUsesLivePlayheadInsteadOfPaintedTime)
 {
     rt::VideoClip clip;
@@ -3532,6 +3569,79 @@ TEST(EffectControlsPanel, MaskScalarTimelineUndoSurvivesMaskVectorReallocation)
     EXPECT_EQ(maskIt->feather.keyframe(0).time, 10000);
     ASSERT_TRUE(stack.redo());
     EXPECT_EQ(maskIt->feather.keyframe(0).time, 20000);
+}
+
+TEST(EffectControlsPanel, DragPicksNearestEndKeyAndDoesNotSnapToItsOwnPreviousPosition)
+{
+    rt::VideoClip clip;
+    clip.setDuration(48000);
+    auto& track = clip.positionX();
+    track.addKeyframe(47500, 10.0f);
+    track.addKeyframe(48000, 20.0f);
+    track.keyframe(1).spatialInterp = rt::InterpMode::Bezier;
+    track.keyframe(1).spatialInX = 12.0f;
+    rt::PropertyRow row(QStringLiteral("Position X"), &track);
+    row.move(0, 100);
+    row.resize(200, 28);
+    row.show();
+    rt::CommandStack stack;
+    rt::KeyframeTimeline timeline;
+    timeline.setCommandStack(&stack);
+    timeline.resize(481, 240);
+    timeline.setClip(&clip);
+    timeline.setPropertyRows({&row});
+    timeline.show();
+    QApplication::processEvents();
+
+    QTest::mousePress(&timeline, Qt::LeftButton, Qt::NoModifier, QPoint(480, 114));
+    QTest::mouseMove(&timeline, QPoint(304, 114));
+    QTest::mouseMove(&timeline, QPoint(300, 114));
+    QTest::mouseRelease(&timeline, Qt::LeftButton, Qt::NoModifier, QPoint(300, 114));
+    ASSERT_EQ(track.keyframeCount(), 2u);
+    EXPECT_EQ(track.keyframe(0).time, 30000);
+    EXPECT_FLOAT_EQ(track.keyframe(0).value, 20.0f);
+    EXPECT_EQ(track.keyframe(0).spatialInterp, rt::InterpMode::Bezier);
+    EXPECT_FLOAT_EQ(track.keyframe(0).spatialInX, 12.0f);
+    EXPECT_EQ(track.keyframe(1).time, 47500);
+    ASSERT_TRUE(stack.undo());
+    ASSERT_EQ(track.keyframeCount(), 2u);
+    EXPECT_EQ(track.keyframe(0).time, 47500);
+    EXPECT_EQ(track.keyframe(1).time, 48000);
+    ASSERT_TRUE(stack.redo());
+    EXPECT_EQ(track.keyframe(0).time, 30000);
+}
+
+TEST(EffectControlsPanel, DragToRightEdgeAndBackLeavesOnlyOneKey)
+{
+    rt::VideoClip clip;
+    clip.setDuration(48000);
+    auto& track = clip.positionX();
+    track.addKeyframe(10000, 10.0f);
+    rt::PropertyRow row(QStringLiteral("Position X"), &track);
+    row.move(0, 100);
+    row.resize(200, 28);
+    row.show();
+    rt::Timeline sequence;
+    sequence.settings().setFrameRate(24.0);
+    rt::KeyframeTimeline timeline;
+    timeline.setTimeline(&sequence);
+    timeline.resize(481, 240);
+    timeline.setClip(&clip);
+    timeline.setPropertyRows({&row});
+    timeline.show();
+    QApplication::processEvents();
+
+    auto drag = [&](int from, int to) {
+        QTest::mousePress(&timeline, Qt::LeftButton, Qt::NoModifier, QPoint(from, 114));
+        QTest::mouseMove(&timeline, QPoint(to, 114));
+        QTest::mouseRelease(&timeline, Qt::LeftButton, Qt::NoModifier, QPoint(to, 114));
+    };
+    drag(100, 480);
+    ASSERT_EQ(track.keyframeCount(), 1u);
+    EXPECT_EQ(track.keyframe(0).time, 46000);
+    drag(460, 240);
+    ASSERT_EQ(track.keyframeCount(), 1u);
+    EXPECT_EQ(track.keyframe(0).time, 24000);
 }
 
 // Premiere: clicking or dragging a keyframe never moves the playhead. (It

@@ -982,6 +982,14 @@ TEST(ShotPipelineTest, StateRoundTrips)
     state.backgroundFramingRevision = 1;
     state.timelineTemplate = "C:/templates/show.json";
     state.segmentGapSec = 4.5;
+    state.noTemplate = true;
+    state.direct.shotHeights["welcome to gacha is suffering"] = 2560;
+    state.direct.enabled = false;
+    state.direct.set("needs retake", true);
+    state.direct.looks = DirectFraming{{0.3, 0.5, 0.45}, {0.6, 0.5, 0.3}, -500.0};
+    state.direct.recordings["C:/rec/avatar.mov"] = {ShotFraming{0.3, 0.5, 0.5}, ShotFraming{0.8, 0.5, 0.2}, -400.0, 2560};
+    state.direct.recordings["C:/rec/other.mov"].closeUp = ShotFraming{0.7, 0.4, 0.2};
+    state.direct.shots["welcome to gacha is suffering"] = ShotFraming{0.9, 0.4, 0.3};
     shot.seed = 987654321012LL;
     shot.renders.push_back({"C:/renders/001_v1.mp4", 153, "a smug grin", 16, 0.25, 1790000000});
     shot.renders.push_back({"C:/renders/001_v2.mp4", 777, "a big grin", 12, 0.33, 1790000100});
@@ -1046,6 +1054,25 @@ struct PipelineBlock
         if (version >= 6) { w.writeF64(-5.0); w.writeF64(4.0); }
         if (version >= 7) w.writeU32(3);
         if (version >= 8) w.writeString("recipe.json");
+        if (version >= 9) {
+            w.writeU8(1);
+            w.writeU32(1); w.writeString("avatar.mov");
+            w.writeF64(0.3); w.writeF64(0.5); w.writeF64(0.5);
+            w.writeF64(0.8); w.writeF64(0.5); w.writeF64(0.2);
+            w.writeF64(-400.0);
+            if (version >= 12) { w.writeU8(1 | 4); w.writeU32(1920); }
+            w.writeU32(1); w.writeString("line");
+            w.writeF64(0.9); w.writeF64(0.4); w.writeF64(0.3);
+            if (version >= 13) w.writeU32(2560);
+        }
+        if (version >= 10) { w.writeU32(1); w.writeString("line"); }
+        if (version >= 11) {
+            w.writeU8(1);
+            w.writeF64(0.4); w.writeF64(0.5); w.writeF64(0.5);
+            w.writeF64(0.7); w.writeF64(0.5); w.writeF64(0.2);
+            w.writeF64(-300.0);
+        }
+        if (version >= 13) w.writeU8(3);
     }
 };
 
@@ -1064,10 +1091,26 @@ void expectPipelineFailure(const std::vector<uint8_t>& bytes)
 
 } // namespace
 
-TEST(ShotPipelineTest, ReadsVersionsOneThroughEightWithOriginalDefaults)
+TEST(ShotPipelineTest, RecordingsAreDefaultAndExplicitSourceChoicesSurviveReopening)
 {
     ShowPipelineState state;
-    for (uint32_t version = 1; version <= 8; ++version) {
+    EXPECT_TRUE(state.direct.uses("new line"));
+    state.direct.setAll(false);
+    state.direct.set("recorded line", true);
+    BinaryWriter w;
+    state.write(w);
+    BinaryReader reader(w.data().data(), w.size());
+    ShowPipelineState restored;
+    restored.read(reader);
+    ASSERT_TRUE(reader.ok());
+    EXPECT_FALSE(restored.direct.uses("new line"));
+    EXPECT_TRUE(restored.direct.uses("recorded line"));
+}
+
+TEST(ShotPipelineTest, ReadsEveryVersionWithOriginalDefaults)
+{
+    ShowPipelineState state;
+    for (uint32_t version = 1; version <= 13; ++version) {
         SCOPED_TRACE(version);
         PipelineBlock block(version);
         state.timelineTemplate = "old";
@@ -1091,12 +1134,31 @@ TEST(ShotPipelineTest, ReadsVersionsOneThroughEightWithOriginalDefaults)
         EXPECT_DOUBLE_EQ(state.closeUpBackgroundOffsetX, version >= 6 ? -5.0 : 0.0);
         EXPECT_EQ(state.backgroundFramingRevision, version >= 7 ? 3u : 0u);
         EXPECT_EQ(state.timelineTemplate, version >= 8 ? "recipe.json" : "");
+        // v1 has framing but no renders. v2-v8 keep their rendered line
+        // without making ComfyUI the default for the rest of the script.
+        EXPECT_TRUE(state.direct.enabled);
+        EXPECT_TRUE(state.direct.uses("new line"));
+        EXPECT_EQ(state.direct.uses("line"), version == 1 || version == 9);
+        ASSERT_EQ(state.direct.recordings.size(), version >= 9 ? 1u : 0u);
+        if (version >= 9) {
+            EXPECT_DOUBLE_EQ(*state.direct.recordings.at("avatar.mov").sideOffsetX, -400.0);
+            EXPECT_EQ(state.direct.recordings.at("avatar.mov").closeUp.has_value(), version < 12);
+            EXPECT_EQ(state.direct.shots.at("line"), (ShotFraming{0.9, 0.4, 0.3}));
+        }
+        // A recording's own framing wins over the script's looks, at the height it was made for.
+        EXPECT_EQ(state.noBackground && state.noTemplate, version >= 13);
+        if (version >= 13)
+            EXPECT_DOUBLE_EQ(state.direct.framingFor("line", "avatar.mov", DirectShotType::Wide, 720, 1280).scale, 1.8);
+        EXPECT_EQ(state.direct.looks.has_value(), version >= 11);
+        if (version >= 9)
+            EXPECT_DOUBLE_EQ(state.direct.recordingFraming("avatar.mov", 2160, 3840).wide.scale,
+                             version >= 12 ? 0.15 : 0.3);
     }
 }
 
 TEST(ShotPipelineTest, RejectsEveryTruncationTrailingDataAndUnsupportedVersions)
 {
-    for (uint32_t version = 1; version <= 8; ++version) {
+    for (uint32_t version = 1; version <= 13; ++version) {
         SCOPED_TRACE(version);
         auto bytes = PipelineBlock(version).w.data();
         bytes.push_back(0x42);
@@ -1108,7 +1170,7 @@ TEST(ShotPipelineTest, RejectsEveryTruncationTrailingDataAndUnsupportedVersions)
             expectPipelineFailure(bytes);
         }
     }
-    for (const auto version : {uint8_t{0}, uint8_t{9}}) {
+    for (const auto version : {uint8_t{0}, uint8_t{14}}) {
         auto bytes = PipelineBlock(8).w.data();
         bytes[0] = version;
         expectPipelineFailure(bytes);
@@ -1197,10 +1259,11 @@ TEST(ShotPipelineTest, VersionSixBackgroundCanReceiveRevisedDefaults)
     state.backgroundFramingRevision = 1;
     BinaryWriter w;
     state.write(w);
-    // v6 predates the preset revision and the empty v8 template string.
+    // v6 predates the preset revision, the empty v8 template string and the
+    // empty v9 recording block (flag + two counts) v10 count, v11 and v13 flags.
     auto legacy = w.data();
     legacy[0] = 6;
-    legacy.resize(legacy.size() - 2 * sizeof(uint32_t));
+    legacy.resize(legacy.size() - 5 * sizeof(uint32_t) - 3 * sizeof(uint8_t));
     BinaryReader r(legacy.data(), legacy.size());
     ShowPipelineState back;
     back.read(r);
@@ -1290,6 +1353,113 @@ TEST(ShotPipelineTest, VersionFourProjectsLoadWithoutReviewFlags)
     EXPECT_EQ(state.background, "bg.mp4");
     EXPECT_DOUBLE_EQ(state.closeUpBackgroundOffsetX, 0.0);
     EXPECT_DOUBLE_EQ(state.closeUpBackgroundOffsetY, 0.0);
+}
+
+TEST(ShotPipelineTest, DirectFramingPlacesAPortraitRecording)
+{
+    constexpr int w = 2160, h = 3840;
+    // A clip's "cover" fit of 9:16 in 16:9 fills the width: 1920 / 2160.
+    const double cover = 1920.0 / w;
+    const auto defaults = DirectFraming::defaultsFor(w, h);
+    const auto wide = placeFraming(w, h, defaults.wide);
+    EXPECT_NEAR(wide.scale * cover * h, 1080.0, 0.01);   // the whole recording, top to bottom
+    EXPECT_FLOAT_EQ(wide.posXPx, 0.0f);
+    EXPECT_FLOAT_EQ(wide.posYPx, 0.0f);
+    // The episodes' CLOSE-UP, at any recording size: belt low and a little left.
+    for (const int height : {3840, 2560}) {
+        const int width = height * 9 / 16;
+        const auto framing = DirectFraming::defaultsFor(width, height).closeUp;
+        const auto onScreen = [&](double at, double centre, int size, double half) {
+            return half + (at - centre) * size * framing.scale;
+        };
+        EXPECT_NEAR(onScreen(2113.0 / 3840, framing.centerY, height, 540), 984.0, 2.0);
+        EXPECT_NEAR(onScreen(1088.0 / 2160, framing.centerX, width, 960), 915.0, 2.0);
+    }
+    // The point framed as the centre lands in the middle of the screen.
+    const auto close = placeFraming(w, h, {1.0, 0.5, 0.25});
+    EXPECT_NEAR(close.scale * cover, 1.0, 1e-6);
+    EXPECT_FLOAT_EQ(close.posYPx, 960.0f);   // 0.25 of 3840 below the top, i.e. 960 above the middle
+}
+
+TEST(ShotPipelineTest, LooksFitEveryRecordingAndCarryOverToTheNextScript)
+{
+    DirectRecordingState first;
+    first.recordings["old.mov"] = {ShotFraming{0.2, 0.5, 0.5}, ShotFraming{0.4, 0.5, 0.5}, 0.0};
+    first.setRecordingFraming("a.mov", DirectShotType::CloseUp, {0.6, 0.5, 0.3}, 2160, 3840);
+    // Every recording follows the new CLOSE-UP; what else one sets apart stays.
+    EXPECT_FALSE(first.recordings.at("old.mov").closeUp);
+    EXPECT_TRUE(first.recordings.at("old.mov").wide);
+    // The same picture on a smaller recording, and on one never seen before.
+    const auto smaller = first.framingFor("line", "b.mov", DirectShotType::CloseUp, 1440, 2560);
+    EXPECT_NEAR(smaller.scale * 2560, 0.6 * 3840, 1e-9);
+    EXPECT_DOUBLE_EQ(smaller.centerY, 0.3);
+
+    DirectFraming::setLastUsed(first.looks);
+    DirectRecordingState next;
+    EXPECT_EQ(next.framingFor("line", "c.mov", DirectShotType::CloseUp, 1440, 2560), smaller);
+    next.pinLooks();
+    DirectFraming::setLastUsed(std::nullopt);
+    EXPECT_EQ(next.framingFor("line", "c.mov", DirectShotType::CloseUp, 1440, 2560), smaller);
+    EXPECT_EQ(DirectFraming::defaultsFor(1440, 2560), DirectFraming::builtInFor(2560));
+}
+
+TEST(ShotPipelineTest, OneRecordingCanBeFramedApartFromTheOthers)
+{
+    using enum DirectShotType;
+    DirectRecordingState direct;
+    const auto of = [&](const char* file, DirectShotType type) { return direct.framingFor("line", file, type, 2160, 3840); };
+    direct.setRecordingFraming("a.mov", CloseUp, {0.6, 0.5, 0.3}, 2160, 3840);
+    const auto wide = of("a.mov", Wide);
+
+    direct.setRecordingFraming("b.mov", CloseUp, {0.8, 0.4, 0.2}, 2160, 3840, LookScope::ThisRecording);
+    EXPECT_EQ(of("a.mov", CloseUp), (ShotFraming{0.6, 0.5, 0.3}));
+    EXPECT_EQ(of("b.mov", CloseUp), (ShotFraming{0.8, 0.4, 0.2}));
+    EXPECT_EQ(of("new.mov", CloseUp), (ShotFraming{0.6, 0.5, 0.3}));
+    EXPECT_TRUE(direct.recordingHasOwn("b.mov", CloseUp));
+    EXPECT_FALSE(direct.recordingHasOwn("b.mov", Wide));
+    // Its WIDE still follows the script, and a smaller copy of it looks the same.
+    direct.setRecordingFraming("a.mov", Wide, {0.35, 0.5, 0.45}, 2160, 3840);
+    EXPECT_NE(of("b.mov", Wide), wide);
+    EXPECT_EQ(of("b.mov", Wide), of("a.mov", Wide));
+    EXPECT_DOUBLE_EQ(direct.framingFor("line", "b.mov", CloseUp, 1080, 1920).scale, 1.6);
+
+    // Framed on b.mov for every video: only what was changed spreads.
+    direct.setRecordingFraming("b.mov", Wide, {0.3, 0.5, 0.5}, 2160, 3840);
+    EXPECT_EQ(of("a.mov", CloseUp), (ShotFraming{0.6, 0.5, 0.3}));
+    EXPECT_EQ(of("b.mov", CloseUp), (ShotFraming{0.8, 0.4, 0.2}));
+    direct.clearRecordingFraming("b.mov", CloseUp);
+    EXPECT_EQ(of("b.mov", CloseUp), of("a.mov", CloseUp));
+    EXPECT_TRUE(direct.recordings.empty());
+}
+
+TEST(ShotPipelineTest, DirectSideWidesShareZoomAndHeightButNotPosition)
+{
+    constexpr int w = 2160, h = 3840;
+    DirectRecordingState direct;
+    const std::string file = "avatar.mov";
+    const auto onScreenX = [&](DirectShotType type) {
+        return placeFraming(w, h, direct.framingFor("line", file, type, w, h)).posXPx;
+    };
+    EXPECT_NEAR(onScreenX(DirectShotType::WideSide), DirectFraming{}.sideOffsetX, 0.01);
+
+    // Reframing a side shot: zoom and height reach every WIDE, its place only its own kind.
+    ShotFraming side = direct.framingFor("line", file, DirectShotType::WideSide, w, h);
+    side.scale = 0.4;
+    side.centerY = 0.45;
+    side.centerX = 0.5 + 300.0 / (w * 0.4);
+    direct.setRecordingFraming(file, DirectShotType::WideSide, side, w, h);
+    const auto wide = direct.framingFor("line", file, DirectShotType::Wide, w, h);
+    EXPECT_DOUBLE_EQ(wide.scale, 0.4);
+    EXPECT_DOUBLE_EQ(wide.centerY, 0.45);
+    EXPECT_DOUBLE_EQ(wide.centerX, 0.5);
+    EXPECT_NEAR(onScreenX(DirectShotType::WideSide), -300.0, 0.01);
+    // Zooming every WIDE keeps the side shots where they are on screen.
+    direct.setRecordingFraming(file, DirectShotType::Wide, {0.5, 0.5, 0.45}, w, h);
+    EXPECT_NEAR(onScreenX(DirectShotType::WideSide), -300.0, 0.01);
+
+    // One shot's own framing wins.
+    direct.shots["line"] = ShotFraming{1.0, 0.5, 0.5};
+    EXPECT_NEAR(onScreenX(DirectShotType::WideSide), 0.0, 0.01);
 }
 
 TEST(ShotPipelineTest, RenderFillsWidthOnTheBottomEdge)

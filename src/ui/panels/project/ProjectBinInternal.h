@@ -26,12 +26,7 @@
 
 namespace rt {
 
-// Thumbnail data roles for list-view items (shared across ProjectBin TUs)
-inline constexpr int kThumbPixmapRole   = Qt::UserRole + 20;   // QPixmap (static thumb)
-inline constexpr int kScrubPixmapRole   = Qt::UserRole + 21;   // QPixmap (hover-scrub frame)
-inline constexpr int kMediaTypeRole     = Qt::UserRole + 22;   // int (MediaType enum)
-inline constexpr int kFrameCountRole    = Qt::UserRole + 23;   // qint64 (total frames)
-inline constexpr int kHoverNormRole     = Qt::UserRole + 24;   // float (hover position 0..1, -1 = not hovering)
+// Data roles of list-view items (shared across ProjectBin TUs)
 inline constexpr int kMediaHandleRole   = Qt::UserRole + 1;    // uint64_t (media handle)
 inline constexpr int kBinItemIdRole     = Qt::UserRole + 30;   // quint64 (ThumbnailItem::itemId, per-instance identity)
 

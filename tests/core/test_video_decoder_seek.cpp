@@ -40,7 +40,9 @@ constexpr int kW = 64, kH = 64, kFps = 30, kFrames = 120, kBits = 7, kGop = 45;
 
 #ifdef ROUNDTABLE_HAS_FFMPEG
 /// 64x64 MPEG-4 mp4: GOP 45 with 2 B-frames; frame i shows i in binary.
-bool writeIndexedVideo(const std::string& path)
+/// `allIntra`: keyframes only.
+bool writeIndexedVideo(const std::string& path, bool allIntra = false,
+                       bool finalKeyframe = false)
 {
     const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
     if (!codec) return false;
@@ -53,8 +55,8 @@ bool writeIndexedVideo(const std::string& path)
     enc->pix_fmt = AV_PIX_FMT_YUV420P;
     enc->time_base = AVRational{1, kFps};
     enc->framerate = AVRational{kFps, 1};
-    enc->gop_size = kGop;
-    enc->max_b_frames = 2;
+    enc->gop_size = allIntra ? 1 : kGop;
+    enc->max_b_frames = allIntra ? 0 : 2;
     enc->bit_rate = 2'000'000;
     if (fmt->oformat->flags & AVFMT_GLOBALHEADER) enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     bool ok = avcodec_open2(enc, codec, nullptr) >= 0 &&
@@ -92,6 +94,8 @@ bool writeIndexedVideo(const std::string& path)
                 frame->data[2][y * frame->linesize[2] + x] = 128;
             }
         frame->pts = i;
+        if (finalKeyframe && i == kFrames - 1)
+            frame->pict_type = AV_PICTURE_TYPE_I;
         ok = ok && drain(frame);
     }
     ok = ok && drain(nullptr) && av_write_trailer(fmt) >= 0;
@@ -243,6 +247,25 @@ TEST_P(VideoDecoderSeekTest, KeyframeIndexIsNeverAheadOfTheKeyframe)
     EXPECT_EQ(next(), 0);   // building the index left the decoder at the start
 }
 
+TEST_P(VideoDecoderSeekTest, ShortFinalGopKeepsTheLastKeyframeInBounds)
+{
+#ifdef ROUNDTABLE_HAS_FFMPEG
+    // Force an I-frame at the end, where fewer B-frames can precede
+    // its presentation than the preceding GOPs predict.
+    m_decoder.close();
+    ASSERT_TRUE(writeIndexedVideo(m_path, false, /*finalKeyframe=*/true));
+    ASSERT_TRUE(m_decoder.open(m_path, /*forceSoftware=*/true, GetParam()));
+    const auto shown = shownKeyframes(m_path);
+    ASSERT_FALSE(shown.empty());
+    ASSERT_EQ(shown.back(), kFrames - 1);
+    ASSERT_NE(m_decoder.info().keyframes, nullptr);
+    const auto& listed = m_decoder.info().keyframes->frames;
+    ASSERT_FALSE(listed.empty());
+    EXPECT_EQ(listed.back(), shown.back());
+    EXPECT_EQ(preciseSeek(static_cast<int>(listed.back())), kFrames - 1);
+#endif
+}
+
 TEST_P(VideoDecoderSeekTest, ForwardToKeyframeNeverUsesPicturesFromBeforeTheJump)
 {
     // Regression: the jump keeps the decoder's reference pictures. 44 and 88
@@ -261,3 +284,31 @@ TEST_P(VideoDecoderSeekTest, ForwardToKeyframeNeverUsesPicturesFromBeforeTheJump
 }
 
 INSTANTIATE_TEST_SUITE_P(Threads, VideoDecoderSeekTest, ::testing::Values(1, 4));
+
+TEST_P(VideoDecoderSeekTest, OnlyAFileOfNothingButKeyframesIsAllIntra)
+{
+#ifdef ROUNDTABLE_HAS_FFMPEG
+    EXPECT_FALSE(m_decoder.info().allIntra);
+    m_decoder.close();
+    ASSERT_TRUE(writeIndexedVideo(m_path, /*allIntra=*/true));
+    ASSERT_TRUE(m_decoder.open(m_path, /*forceSoftware=*/true, GetParam()));
+    EXPECT_TRUE(m_decoder.info().allIntra);
+    EXPECT_EQ(m_decoder.info().keyframes, nullptr);
+
+    // Any frame, in any order, and decoding goes on from there.
+    for (int target : {40, 62, 0, 1, 2, 45, 7, 100, 119, 60}) {
+        EXPECT_EQ(preciseSeek(target), target);
+        if (target < kFrames - 1) {
+            EXPECT_EQ(next(), target + 1);
+        }
+    }
+    // The jump that keeps the decoder, as scrubbing forward does.
+    if (!m_decoder.isFrameThreaded()) {
+        ASSERT_EQ(preciseSeek(3), 3);
+        for (int target : {5, 9, 70, 118}) {
+            ASSERT_TRUE(m_decoder.seek(target / double(kFps), SeekMode::ForwardToKeyframe));
+            EXPECT_EQ(next(), target);
+        }
+    }
+#endif
+}
